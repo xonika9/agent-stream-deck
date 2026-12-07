@@ -7,6 +7,23 @@ import type { UsageSnapshot, UsageWindow, UsageWindowKind } from "#agents";
 const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 export const CODEX_BAR_FRESH_MS = 5 * 60 * 1_000;
 const FUTURE_SKEW_MS = 60_000;
+const CACHE_LIMIT = 8;
+
+interface SnapshotEntry {
+  observedAt: number;
+  windows: UsageWindow[];
+}
+
+interface SnapshotCacheEntry {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  entries: SnapshotEntry[];
+}
+
+const snapshotCache = new Map<string, SnapshotCacheEntry>();
 
 export function codexBarSnapshotCandidates(home = homedir()): string[] {
   return [
@@ -38,10 +55,34 @@ async function readCandidate(path: string, now: number): Promise<UsageSnapshot |
       metadata.size > MAX_SNAPSHOT_BYTES ||
       (uid != null && metadata.uid !== uid) ||
       (metadata.mode & 0o022) !== 0
-    )
+    ) {
+      snapshotCache.delete(path);
       return;
-    const value = JSON.parse(await handle.readFile("utf8")) as unknown;
-    return parseCodexBarUsage(value, now);
+    }
+    const cached = snapshotCache.get(path);
+    let entries: SnapshotEntry[];
+    if (
+      cached &&
+      cached.dev === metadata.dev &&
+      cached.ino === metadata.ino &&
+      cached.size === metadata.size &&
+      cached.mtimeMs === metadata.mtimeMs &&
+      cached.ctimeMs === metadata.ctimeMs
+    ) {
+      entries = cached.entries;
+    } else {
+      const value = JSON.parse(await handle.readFile("utf8")) as unknown;
+      entries = projectCodexBarEntries(value);
+      rememberProjection(path, {
+        dev: metadata.dev,
+        ino: metadata.ino,
+        size: metadata.size,
+        mtimeMs: metadata.mtimeMs,
+        ctimeMs: metadata.ctimeMs,
+        entries,
+      });
+    }
+    return selectNewestEntry(entries, now);
   } catch {
     return;
   } finally {
@@ -49,12 +90,25 @@ async function readCandidate(path: string, now: number): Promise<UsageSnapshot |
   }
 }
 
+function rememberProjection(path: string, entry: SnapshotCacheEntry): void {
+  snapshotCache.delete(path);
+  snapshotCache.set(path, entry);
+  if (snapshotCache.size > CACHE_LIMIT) {
+    const oldest = snapshotCache.keys().next();
+    if (!oldest.done) snapshotCache.delete(oldest.value);
+  }
+}
+
 export function parseCodexBarUsage(value: unknown, now = Date.now()): UsageSnapshot | undefined {
-  if (!record(value) || !Array.isArray(value.entries)) return;
-  const entries = value.entries.flatMap((entry) => {
+  return selectNewestEntry(projectCodexBarEntries(value), now);
+}
+
+function projectCodexBarEntries(value: unknown): SnapshotEntry[] {
+  if (!record(value) || !Array.isArray(value.entries)) return [];
+  return value.entries.flatMap((entry) => {
     if (!record(entry) || !isCodexProvider(entry.provider)) return [];
     const observedAt = dateMillis(entry.updatedAt);
-    if (observedAt == null || observedAt > now + FUTURE_SKEW_MS || now - observedAt > CODEX_BAR_FRESH_MS) return [];
+    if (observedAt == null) return [];
     const rows = Array.isArray(entry.usageRows) ? entry.usageRows : [];
     const rowWindows = rows.flatMap((row, index) => parseUsageRow(row, index));
     const fallbackWindows = [entry.primary, entry.secondary, entry.tertiary].flatMap((window, index) =>
@@ -63,10 +117,15 @@ export function parseCodexBarUsage(value: unknown, now = Date.now()): UsageSnaps
     const windows = deduplicateWindows(rowWindows.length ? rowWindows : fallbackWindows);
     return windows.length ? [{ observedAt, windows }] : [];
   });
-  const newest = entries.sort((left, right) => right.observedAt - left.observedAt)[0];
+}
+
+function selectNewestEntry(entries: SnapshotEntry[], now: number): UsageSnapshot | undefined {
+  const newest = entries
+    .filter((entry) => entry.observedAt <= now + FUTURE_SKEW_MS && now - entry.observedAt <= CODEX_BAR_FRESH_MS)
+    .sort((left, right) => right.observedAt - left.observedAt)[0];
   return newest
     ? {
-        windows: newest.windows,
+        windows: newest.windows.map((window) => ({ ...window })),
         observedAt: newest.observedAt,
         resetCreditsAvailable: null,
         resetCreditsApplicable: null,
