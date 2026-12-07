@@ -152,6 +152,7 @@ test("remote Python deadline stops a continuously readable shell and closes the 
 exec(json.load(sys.stdin)["reader"])
 origin = "http://127.0.0.1:12345"
 closed = False
+requested = []
 class Response:
  def __enter__(self): return self
  def __exit__(self, *args):
@@ -166,8 +167,16 @@ opener = Opener()
 def test_deadline(*args): raise RuntimeError("reader exceeded its own deadline")
 signal.signal(signal.SIGALRM, test_deadline)
 signal.setitimer(signal.ITIMER_REAL, 10)
+# Record the deadline the reader asks for and deliver that same alarm sooner, so the
+# timeout and response close run through a real SIGALRM without a 7 s wait.
+real_setitimer = signal.setitimer
+def setitimer(which, seconds):
+ if seconds <= 0: return real_setitimer(which, seconds)
+ requested.append(seconds)
+ return real_setitimer(which, 0.25)
+signal.setitimer = setitimer
 try: read_shell("fixture-token", 0)
-except TimeoutError: print(json.dumps({"deadline": True, "closed": closed}))
+except TimeoutError: print(json.dumps({"deadline": True, "closed": closed, "requested": requested}))
 `;
   const result = await new Promise<string>((resolve, reject) => {
     const child = childProcess.spawn("python3", ["-c", program], {
@@ -186,5 +195,5 @@ except TimeoutError: print(json.dumps({"deadline": True, "closed": closed}))
     child.on("close", (code) => (code === 0 ? resolve(output) : reject(new Error(error))));
     child.stdin.end(JSON.stringify({ reader: REMOTE_SHELL_READER }));
   });
-  assert.deepEqual(JSON.parse(result), { deadline: true, closed: true });
+  assert.deepEqual(JSON.parse(result), { deadline: true, closed: true, requested: [7] });
 });
