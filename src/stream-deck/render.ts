@@ -167,8 +167,8 @@ export function renderAgentSvg(
   }
   const titleMarkup = titleLayout
     .map(
-      ({ value, y, maximum, minimum, letterSpacing }) =>
-        `<text x="72" y="${y}" text-anchor="middle" font-size="${fitTitleFont(value, maximum, minimum)}" font-weight="650" letter-spacing="${letterSpacing}" fill="${surface.title}">${escapeXml(value)}</text>`,
+      ({ value, y, maximum, minimum }) =>
+        `<text x="72" y="${y}" font-size="${fitTitleFont(value, maximum, minimum)}" fill="${surface.title}">${escapeXml(value)}</text>`,
     )
     .join("");
 
@@ -200,7 +200,7 @@ export function renderAgentSvg(
     (hostBadge
       ? `<g data-agent-host="${escapeXml(hostBadge)}"><rect x="${badgeCenter - 10}" y="16" width="20" height="18" rx="7" fill="${surface.title}" fill-opacity=".11"/><text x="${badgeCenter}" y="29" text-anchor="middle" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" fill="${surface.title}" fill-opacity=".82">${escapeXml(hostBadge)}</text></g>`
       : ``) +
-    `<g font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif">${titleMarkup}</g>` +
+    `<g font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" text-anchor="middle" font-weight="650" letter-spacing="${titleLayout[0]!.letterSpacing}">${titleMarkup}</g>` +
     statusMark +
     `</svg>`
   );
