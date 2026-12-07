@@ -194,7 +194,9 @@ export function renderAgentSvg(
     `<rect x="9" y="9" width="126" height="126" rx="14" fill="url(#stateBloom)"/>` +
     (selected ? `<rect x="9" y="9" width="126" height="126" rx="14" fill="url(#selectedBloom)"/>` : ``) +
     `<rect x="12" y="12" width="120" height="120" rx="12" fill="url(#frost)" stroke="${surface.innerBorder}" opacity="${theme === "dark" ? ".86" : ".72"}"/>` +
-    `<path d="M18 21C46 12 99 12 126 23" fill="none" stroke="${surface.sheen}" stroke-width="6" stroke-linecap="round" opacity="${theme === "dark" ? "0" : ".68"}"/>` +
+    (theme === "dark"
+      ? ``
+      : `<path d="M18 21C46 12 99 12 126 23" fill="none" stroke="${surface.sheen}" stroke-width="6" stroke-linecap="round" opacity=".68"/>`) +
     renderHostHealthMark(hostHealth, theme) +
     (contextRingShown ? renderContextRing(contextUsedPercent, theme, surface) : ``) +
     (hostBadge
