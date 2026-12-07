@@ -305,6 +305,16 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
       import { syncBuiltinESMExports } from "node:module";
       import { writeFileSync } from "node:fs";
       import { join } from "node:path";
+      // A service that never confirms startup is polled until the real 15 s deadline.
+      // Advance the launcher's clock and shorten the poll delay so that loop still
+      // exhausts its deadline and reports the same failure without a 15 s pause.
+      if (process.env.INSTALL_SCENARIO === "no-ready") {
+        const startedAt = Date.now();
+        let reads = 0;
+        Date.now = () => startedAt + 1_000 * ++reads;
+        const settle = globalThis.setTimeout;
+        globalThis.setTimeout = (callback, _delay, ...rest) => settle(callback, 0, ...rest);
+      }
       let watcher;
       process.on("beforeExit", () => {
         if (!watcher) return;
