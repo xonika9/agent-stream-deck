@@ -275,7 +275,13 @@ test("native bridge releases an unowned handshake attempt before retry", async (
     script,
     `
     import assert from "node:assert/strict";
-    import { CodexMicroRendererBridge } from ${JSON.stringify(new URL("../src/codex/index.ts", import.meta.url).href)};
+    // The bridge bounds an unowned handshake attempt with a multi-second wall-clock
+    // timer. Deliver long safety timers sooner so the cancel-and-retry path still
+    // runs through the same timer without waiting the full bound.
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (callback, delay, ...rest) =>
+      realSetTimeout(callback, typeof delay === "number" && delay >= 1_000 ? 250 : delay, ...rest);
+    const { CodexMicroRendererBridge } = await import(${JSON.stringify(new URL("../src/codex/index.ts", import.meta.url).href)});
     const bridge = new CodexMicroRendererBridge(() => {});
     try {
       await assert.rejects(bridge.refresh(), /Zeitüberschreitung/);

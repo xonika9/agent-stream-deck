@@ -37,6 +37,7 @@ type UsageServer = {
     pongs: number;
     authorizations: string[];
     wsTickets: string[];
+    wsClosed: number;
     redirectHits: number;
   };
   close: () => Promise<void>;
@@ -51,6 +52,7 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
     pongs: 0,
     authorizations: [] as string[],
     wsTickets: [] as string[],
+    wsClosed: 0,
     redirectHits: 0,
   };
   const redirectTarget = createServer((_req, res) => {
@@ -125,6 +127,9 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
   wss.on("connection", (socket, req) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     state.wsTickets.push(url.searchParams.get("wsTicket") ?? "");
+    socket.on("close", () => {
+      state.wsClosed++;
+    });
     socket.on("message", (raw) => {
       let frame: { _tag?: string; tag?: string } | undefined;
       try {
@@ -173,6 +178,19 @@ async function writeConnection(root: string, origin: string): Promise<{ configPa
   await writeFile(configPath, JSON.stringify({ origin, token: "fixture-token" }), { mode: 0o600 });
   await writeFile(runtimePath, JSON.stringify({ version: 1, pid: process.pid, origin }));
   return { configPath, runtimePath };
+}
+
+/** Waits for an observable marker without fixed sleeps or real timers. */
+async function waitForMarker(check: () => void): Promise<void> {
+  for (let turn = 0; turn < 5_000; turn++) {
+    try {
+      check();
+      return;
+    } catch {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  check();
 }
 
 function secretFree(logs: string[]): void {
@@ -374,7 +392,35 @@ test("T3 usage reader keeps the previous snapshot on timeout", {
     assert.equal(reader.health.state, "ready");
     const kept = reader.snapshots;
     usage.state.wsMode = "hang";
-    await reader.refresh();
+    // The reader bounds each poll with a real 5 s request timeout. Observe the
+    // hanging socket first, then fire that same timer instead of sleeping 5 s.
+    const connections = usage.state.wsTickets.length;
+    const releases = usage.state.wsClosed;
+    // The reader bounds each poll with a real 5 s request timeout. Hold that single
+    // deadline until the test has seen the hanging socket, then fire it, so the
+    // timeout runs through the reader's own timer without a 5 s wait.
+    const realSetTimeout = globalThis.setTimeout;
+    let deadline: { timer: NodeJS.Timeout; fire: () => void } | undefined;
+    globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      if (!deadline && typeof delay === "number" && delay >= 1_000 && delay <= 10_000) {
+        const timer = realSetTimeout(() => undefined, 600_000);
+        deadline = { timer, fire: () => callback(...args) };
+        return timer;
+      }
+      return realSetTimeout(callback as () => void, delay, ...args);
+    }) as typeof setTimeout;
+    const pending = reader.refresh();
+    await waitForMarker(() =>
+      assert.equal(usage.state.wsTickets.length, connections + 1, "the reader must reach the server"),
+    );
+    assert.ok(deadline, "the reader must schedule its request deadline");
+    globalThis.setTimeout = realSetTimeout;
+    clearTimeout(deadline.timer);
+    deadline.fire();
+    await pending;
+    await waitForMarker(() =>
+      assert.equal(usage.state.wsClosed, releases + 1, "the timed-out socket must be released"),
+    );
     assert.equal(reader.health.state, "degraded");
     assert.equal(reader.snapshots, kept, "the last good snapshot is retained");
     assert.deepEqual(logs, ["T3 usage connection unavailable: request timed out."]);
