@@ -392,8 +392,6 @@ test("T3 usage reader keeps the previous snapshot on timeout", {
     assert.equal(reader.health.state, "ready");
     const kept = reader.snapshots;
     usage.state.wsMode = "hang";
-    // The reader bounds each poll with a real 5 s request timeout. Observe the
-    // hanging socket first, then fire that same timer instead of sleeping 5 s.
     const connections = usage.state.wsTickets.length;
     const releases = usage.state.wsClosed;
     // The reader bounds each poll with a real 5 s request timeout. Hold that single
@@ -412,7 +410,9 @@ test("T3 usage reader keeps the previous snapshot on timeout", {
     const pending = reader.refresh();
     await waitForMarker(() =>
       assert.equal(usage.state.wsTickets.length, connections + 1, "the reader must reach the server"),
-    );
+    ).finally(() => {
+      globalThis.setTimeout = realSetTimeout;
+    });
     assert.ok(deadline, "the reader must schedule its request deadline");
     globalThis.setTimeout = realSetTimeout;
     clearTimeout(deadline.timer);
