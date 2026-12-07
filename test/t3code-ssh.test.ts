@@ -54,13 +54,15 @@ test("remote Python reader filters growing history before SSH and fails closed o
   let payload = JSON.stringify({ schemaVersion: 2, threads: [...history, ...ignored, ...active] });
   assert.ok(Buffer.byteLength(payload) > 8 * 1024 * 1024);
   let status = 200;
+  // Queued bodies let independent snapshots be read concurrently instead of one SSH round trip at a time.
+  const queued: string[] = [];
   const server = createServer((request, response) => {
     // T3 skips building the settled threads and idle subagents that keys never show.
     assert.equal(request.url, "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1");
     assert.equal(request.headers.authorization, "Bearer fixture-token");
     assert.equal(request.headers["x-t3-orchestration-protocol"], "2");
     response.writeHead(status, { "content-type": "application/json" });
-    response.end(payload);
+    response.end(queued.shift() ?? payload);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -113,7 +115,7 @@ test("remote Python reader filters growing history before SSH and fails closed o
     });
     assert.equal(JSON.stringify(result).includes("must-not-cross-ssh"), false);
     assert.ok(Buffer.byteLength(JSON.stringify(result)) < 4096);
-    for (const invalid of [
+    const invalidSnapshots = [
       '{"schemaVersion":2}',
       '{"schemaVersion":[2],"threads":[]}',
       '{"schemaVersion":2,"threads":[],"threads":[]}',
@@ -127,10 +129,9 @@ test("remote Python reader filters growing history before SSH and fails closed o
         schemaVersion: 2,
         threads: Array.from({ length: 9000 }, () => thread("large", "running", { title: "x".repeat(1200) })),
       }),
-    ]) {
-      payload = invalid;
-      await assert.rejects(collect(), /T3 SSH unavailable/u);
-    }
+    ];
+    queued.push(...invalidSnapshots);
+    await Promise.all(invalidSnapshots.map(() => assert.rejects(collect(), /T3 SSH unavailable/u)));
     payload = JSON.stringify({ schemaVersion: 2, threads: active });
     status = 401;
     await assert.rejects(collect(), /T3 SSH credential rejected/u);
