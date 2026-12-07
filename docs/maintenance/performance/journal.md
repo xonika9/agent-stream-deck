@@ -1460,3 +1460,18 @@ SQLite (`PRAGMA quick_check` — `ok`) и архив вложений. Отбо�
 поэтому точный вклад по времени шумный; объём и число тредов от нагрузки
 не зависят). Время загрузки чатов на iPhone не мерили. Новые субагенты
 продолжат накапливаться; штатной автоматической очистки в T3 нет.
+
+
+## 2026-12-07 — ночная волна `x9-optimize` (5 параллельных треков)
+
+База: `c62b957`, слияние в `main`: 19 линейных коммитов (`afb874a..2ced06a`) из пяти непересекающихся `worktree`-чатов OpenCode (`opencode-go/deepseek-v4.1-flash`, `variant: high`). Подробные протоколы, сырые серии, отклонённые гипотезы и пути к логам сохранены в `audits/2026-12-07-overnight-x9-optimize.md`.
+
+| Трек | Файлы | Подтверждено До → После | Дельта | Статус |
+|---|---|---|---|---|
+| SVG data-URI payload | `src/stream-deck/render.ts`, `provider-marks.ts` | 745 355 → 398 775 байт (146 кейсов) | −46,50% | `PLATEAU` (`DEGRADED, NOT_PROVEN`) |
+| T3 `readShell` | `src/t3code/shell-reader.ts` | 14,01 → 8,80 мс (2 000 тредов; holdout −32,5%) | −36,64% | `PLATEAU` (`DEGRADED, NOT_PROVEN`) |
+| Codex холодный хвост | `src/codex/session-ownership.ts` | 108,70 → 4,43 мс (64×580 КиБ; RSS рост 216–260 → 109–146 МБ) | −93,48% | `PLATEAU` (`DEGRADED, NOT_PROVEN`) |
+| `npm test` wall-clock | 4 тест-файла (`macos-launcher`, `t3code-ssh`, `dependency-runtime`, `t3code-usage`) | 17,96 → 3,05 с (414/412/2 сохранены) | −83,0% | `PLATEAU` (`DEGRADED`) |
+| CodexBar повторные чтения | `src/usage/codex-bar.ts`, `test/codex-bar-usage.test.ts` | 29,65 → 3,51 мс (50×3×150 КиБ; holdout 1 МиБ: 113,05 → 3,38 мс) | −86,81% | `PLATEAU` (`DEGRADED, NOT_PROVEN`) |
+
+Оговорки: все попытки шли inline (`DEGRADED`); замеры локальные синтетические (`NOT_PROVEN` для живого приложения, Windows, Fedora и физического Stream Deck). Для `4ad413b` (минимальное экранирование `data:image/svg+xml`) перед релизом требуется проверка живым приложением Stream Deck.
