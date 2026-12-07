@@ -2,6 +2,22 @@
 
 Versions through `0.7.0.2` below are the historical upstream releases by Dazer. Starting with `1.0.0`, releases belong to the xonika9 fork and use its own plugin identity. Releases after `2.2.2` use calendar versions `YY.M.D.N` (Moscow date, daily release number).
 
+## 26.12.8.1 - 2026-12-08
+
+### Highlights
+
+- **Lighter Stream Deck key images:** SVG data-URI payloads are roughly 46% smaller across agent, usage, and host keys (for example, a dark animated agent key drops from 6.7 KB to 3.6 KB) by removing formatting whitespace, unused `<defs>`, SVG defaults, and unnecessary percent-encoding while keeping rendered keys visually equivalent.
+- **Faster cold Codex session scanning:** `CodexSessionOwnershipIndex` now scans session tail buffers backwards for relevant event markers instead of decoding and JSON-parsing every line, cutting cold scans on 64 large session files from ~95–109 ms to ~4 ms and halving peak RSS growth.
+- **Cached CodexBar usage reads:** repeated `readCodexBarUsage` polls reuse validated entries keyed by file identity (`dev`, `ino`, `size`, `mtime`, `ctime`) while still running every `O_NOFOLLOW`, ownership, permission, and freshness check on each poll.
+- **Faster T3 Code shell streaming:** `readShell` uses numeric char-code loops, `indexOf('"')` string scanning, and deferred byte-length accounting, reducing parse time on a 2,000-thread stream from 14.0 ms to 8.8 ms (−36.6%).
+- **Faster local and CI test suite:** `npm test` wall-clock time drops from ~18 s to ~3.1–3.4 s (−83%) without removing or weakening any assertions, and macOS state-root path tests now compare POSIX paths consistently on every runner.
+
+### Compatibility
+
+- Key data URIs still use the `data:image/svg+xml;charset=utf8,` prefix with minimal percent-encoding (escaping `%`, `#`, `?`, C0 controls, and non-ASCII characters).
+- Profiles, saved settings, existing Codex / OpenCode / T3 Code connections, launcher files, and plugin/action UUIDs are unchanged. No launcher reinstall is required.
+- Windows runtime execution and physical Stream Deck hardware were not separately re-tested for this release; macOS live Stream Deck plugin restart and rendering were checked locally.
+
 ## 26.11.27.2 - 2026-11-27
 
 ### Highlights
