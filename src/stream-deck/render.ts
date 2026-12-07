@@ -310,7 +310,7 @@ export function renderHostTargetKey(label: "WIN" | "MAC", health: HostHealthStat
     health === "ready" ? "READY" : health === "degraded" ? "DEGRADED" : health === "offline" ? "OFFLINE" : "CONNECT";
   const glow = health === "degraded" || health === "offline";
   return toDataUrl(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144" text-anchor="middle" font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" font-weight="700">` +
       `<defs>` +
       `<linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>` +
       `<radialGradient id="hostBloom" cy="100%" r="78%"><stop stop-color="${signal}" stop-opacity=".36"/><stop offset="1" stop-color="${signal}" stop-opacity="0"/></radialGradient>` +
@@ -323,9 +323,9 @@ export function renderHostTargetKey(label: "WIN" | "MAC", health: HostHealthStat
       (glow
         ? `<rect x="8" y="8" width="128" height="128" rx="15" fill="none" stroke="${signal}" stroke-width="7" stroke-opacity=".24" filter="url(#hostGlow)"/>`
         : ``) +
-      `<text x="72" y="69" text-anchor="middle" font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="1.4" fill="${surface.title}">${label}</text>` +
+      `<text x="72" y="69" font-size="27" letter-spacing="1.4" fill="${surface.title}">${label}</text>` +
       `<circle cx="72" cy="91" r="5" fill="${signal}"/><circle cx="72" cy="91" r="11" fill="${signal}" fill-opacity=".10"/>` +
-      `<text x="72" y="116" text-anchor="middle" font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" font-size="${health === "degraded" ? 11 : 12}" font-weight="700" letter-spacing="1" fill="${signal}">${status}</text>` +
+      `<text x="72" y="116" font-size="${health === "degraded" ? 11 : 12}" letter-spacing="1" fill="${signal}">${status}</text>` +
       `</svg>`,
   );
 }
@@ -355,7 +355,7 @@ export function renderUsageLimitKey(
   const markMarkup = mark ? renderProviderMark(mark, 13, 11, 22) : "";
   const glow = health === "degraded" || health === "offline";
   return toDataUrl(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-weight="700">` +
       `<defs>` +
       `<linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>` +
       `<radialGradient id="usageBloom" cy="52%" r="52%"><stop stop-color="${signal}" stop-opacity=".13"/><stop offset=".76" stop-color="${signal}" stop-opacity=".02"/><stop offset="1" stop-color="${signal}" stop-opacity="0"/></radialGradient>` +
@@ -374,9 +374,9 @@ export function renderUsageLimitKey(
         ? `<circle cx="72" cy="70" r="48" fill="none" stroke="${signal}" stroke-width="4" stroke-opacity=".13" filter="url(#usageGlow)"/>`
         : ``) +
       (shown == null
-        ? `<text x="72" y="80" text-anchor="middle" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="31" font-weight="700" fill="${signal}">—</text>`
-        : `<text data-usage-value="${shown}" x="${numberX}" y="80" text-anchor="middle" fill="${surface.title}" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="${fontSize}" font-weight="700">${shown}</text><g data-usage-percent="vector" transform="translate(87 57)" fill="none" stroke="${signal}" stroke-width="2.4" stroke-linecap="round"><circle cx="2.5" cy="2.5" r="1.7"/><circle cx="10" cy="12" r="1.7"/><path d="M11 1L1.5 13.5"/></g>`) +
-      `<text x="72" y="126" text-anchor="middle" fill="${surface.title}" fill-opacity=".62" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="1.2">${label}</text>` +
+        ? `<text x="72" y="80" text-anchor="middle" font-size="31" fill="${signal}">—</text>`
+        : `<text data-usage-value="${shown}" x="${numberX}" y="80" text-anchor="middle" fill="${surface.title}" font-size="${fontSize}">${shown}</text><g data-usage-percent="vector" transform="translate(87 57)" fill="none" stroke="${signal}" stroke-width="2.4" stroke-linecap="round"><circle cx="2.5" cy="2.5" r="1.7"/><circle cx="10" cy="12" r="1.7"/><path d="M11 1L1.5 13.5"/></g>`) +
+      `<text x="72" y="126" text-anchor="middle" fill="${surface.title}" fill-opacity=".62" font-size="11" letter-spacing="1.2">${label}</text>` +
       markMarkup +
       `</svg>`,
   );
