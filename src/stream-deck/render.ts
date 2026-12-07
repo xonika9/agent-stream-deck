@@ -172,30 +172,36 @@ export function renderAgentSvg(
     )
     .join("");
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
-    <defs>
-      <linearGradient id="keycap" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".48" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>
-      <linearGradient id="frost" x1="0" y1="0" x2="1" y2="1"><stop stop-color="${surface.frostTop}" stop-opacity="${theme === "dark" ? ".12" : ".74"}"/><stop offset=".5" stop-color="${surface.frostTop}" stop-opacity="${theme === "dark" ? ".035" : ".12"}"/><stop offset="1" stop-color="${surface.frostEnd}" stop-opacity="${theme === "dark" ? ".28" : ".16"}"/></linearGradient>
-      <linearGradient id="stateWash" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${glowColor}" stop-opacity="0"/><stop offset=".48" stop-color="${glowColor}" stop-opacity="${(surfaceOpacity * 0.28).toFixed(3)}"/><stop offset="1" stop-color="${glowColor}" stop-opacity="${surfaceOpacity.toFixed(3)}"/></linearGradient>
-      <radialGradient id="stateBloom" cx="50%" cy="100%" r="82%"><stop stop-color="${glowColor}" stop-opacity="${(surfaceOpacity * 1.22).toFixed(3)}"/><stop offset=".55" stop-color="${glowColor}" stop-opacity="${(surfaceOpacity * 0.35).toFixed(3)}"/><stop offset="1" stop-color="${glowColor}" stop-opacity="0"/></radialGradient>
-      <radialGradient id="selectedBloom" cx="8%" cy="8%" r="90%"><stop stop-color="${surface.selected}" stop-opacity="${theme === "dark" ? ".32" : ".25"}"/><stop offset=".54" stop-color="${surface.selected}" stop-opacity=".06"/><stop offset="1" stop-color="${surface.selected}" stop-opacity="0"/></radialGradient>
-      <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="4.2"/></filter>
-    </defs>
-    <rect data-theme="${theme}" x="4.5" y="4.5" width="135" height="135" rx="20" fill="${surface.outer}" fill-opacity=".96"/>
-    <rect data-agent-status-band="${status}" x="7" y="7" width="130" height="130" rx="17" fill="none" stroke="${glowColor}" stroke-width="8" stroke-opacity="${glowOpacity.toFixed(3)}" filter="url(#softGlow)"/>
-    ${selected ? `<rect x="7" y="7" width="130" height="130" rx="17" fill="none" stroke="${surface.selected}" stroke-width="7" stroke-opacity=".34" filter="url(#softGlow)"/>` : ""}
-    <rect x="9" y="9" width="126" height="126" rx="14" fill="url(#keycap)" stroke="${surface.border}" stroke-width="1.5" stroke-opacity="${theme === "dark" ? ".92" : ".88"}"/>
-    <rect x="9" y="9" width="126" height="126" rx="14" fill="url(#stateWash)"/>
-    <rect x="9" y="9" width="126" height="126" rx="14" fill="url(#stateBloom)"/>
-    ${selected ? `<rect x="9" y="9" width="126" height="126" rx="14" fill="url(#selectedBloom)"/>` : ""}
-    <rect x="12" y="12" width="120" height="120" rx="12" fill="url(#frost)" stroke="${surface.innerBorder}" stroke-width="1" opacity="${theme === "dark" ? ".86" : ".72"}"/>
-    <path d="M18 21C46 12 99 12 126 23" fill="none" stroke="${surface.sheen}" stroke-width="6" stroke-linecap="round" opacity="${theme === "dark" ? "0" : ".68"}"/>
-    ${renderHostHealthMark(hostHealth, theme)}
-    ${contextRingShown ? renderContextRing(contextUsedPercent, theme, surface) : ""}
-    ${hostBadge ? `<g data-agent-host="${escapeXml(hostBadge)}"><rect x="${badgeCenter - 10}" y="16" width="20" height="18" rx="7" fill="${surface.title}" fill-opacity=".11"/><text x="${badgeCenter}" y="29" text-anchor="middle" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" fill="${surface.title}" fill-opacity=".82">${escapeXml(hostBadge)}</text></g>` : ""}
-    <g font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif">${titleMarkup}</g>
-    ${statusMark}
-  </svg>`;
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">` +
+    `<defs>` +
+    `<linearGradient id="keycap" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".48" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>` +
+    `<linearGradient id="frost" x1="0" y1="0" x2="1" y2="1"><stop stop-color="${surface.frostTop}" stop-opacity="${theme === "dark" ? ".12" : ".74"}"/><stop offset=".5" stop-color="${surface.frostTop}" stop-opacity="${theme === "dark" ? ".035" : ".12"}"/><stop offset="1" stop-color="${surface.frostEnd}" stop-opacity="${theme === "dark" ? ".28" : ".16"}"/></linearGradient>` +
+    `<linearGradient id="stateWash" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${glowColor}" stop-opacity="0"/><stop offset=".48" stop-color="${glowColor}" stop-opacity="${(surfaceOpacity * 0.28).toFixed(3)}"/><stop offset="1" stop-color="${glowColor}" stop-opacity="${surfaceOpacity.toFixed(3)}"/></linearGradient>` +
+    `<radialGradient id="stateBloom" cx="50%" cy="100%" r="82%"><stop stop-color="${glowColor}" stop-opacity="${(surfaceOpacity * 1.22).toFixed(3)}"/><stop offset=".55" stop-color="${glowColor}" stop-opacity="${(surfaceOpacity * 0.35).toFixed(3)}"/><stop offset="1" stop-color="${glowColor}" stop-opacity="0"/></radialGradient>` +
+    `<radialGradient id="selectedBloom" cx="8%" cy="8%" r="90%"><stop stop-color="${surface.selected}" stop-opacity="${theme === "dark" ? ".32" : ".25"}"/><stop offset=".54" stop-color="${surface.selected}" stop-opacity=".06"/><stop offset="1" stop-color="${surface.selected}" stop-opacity="0"/></radialGradient>` +
+    `<filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="4.2"/></filter>` +
+    `</defs>` +
+    `<rect data-theme="${theme}" x="4.5" y="4.5" width="135" height="135" rx="20" fill="${surface.outer}" fill-opacity=".96"/>` +
+    `<rect data-agent-status-band="${status}" x="7" y="7" width="130" height="130" rx="17" fill="none" stroke="${glowColor}" stroke-width="8" stroke-opacity="${glowOpacity.toFixed(3)}" filter="url(#softGlow)"/>` +
+    (selected
+      ? `<rect x="7" y="7" width="130" height="130" rx="17" fill="none" stroke="${surface.selected}" stroke-width="7" stroke-opacity=".34" filter="url(#softGlow)"/>`
+      : ``) +
+    `<rect x="9" y="9" width="126" height="126" rx="14" fill="url(#keycap)" stroke="${surface.border}" stroke-width="1.5" stroke-opacity="${theme === "dark" ? ".92" : ".88"}"/>` +
+    `<rect x="9" y="9" width="126" height="126" rx="14" fill="url(#stateWash)"/>` +
+    `<rect x="9" y="9" width="126" height="126" rx="14" fill="url(#stateBloom)"/>` +
+    (selected ? `<rect x="9" y="9" width="126" height="126" rx="14" fill="url(#selectedBloom)"/>` : ``) +
+    `<rect x="12" y="12" width="120" height="120" rx="12" fill="url(#frost)" stroke="${surface.innerBorder}" stroke-width="1" opacity="${theme === "dark" ? ".86" : ".72"}"/>` +
+    `<path d="M18 21C46 12 99 12 126 23" fill="none" stroke="${surface.sheen}" stroke-width="6" stroke-linecap="round" opacity="${theme === "dark" ? "0" : ".68"}"/>` +
+    renderHostHealthMark(hostHealth, theme) +
+    (contextRingShown ? renderContextRing(contextUsedPercent, theme, surface) : ``) +
+    (hostBadge
+      ? `<g data-agent-host="${escapeXml(hostBadge)}"><rect x="${badgeCenter - 10}" y="16" width="20" height="18" rx="7" fill="${surface.title}" fill-opacity=".11"/><text x="${badgeCenter}" y="29" text-anchor="middle" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" fill="${surface.title}" fill-opacity=".82">${escapeXml(hostBadge)}</text></g>`
+      : ``) +
+    `<g font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif">${titleMarkup}</g>` +
+    statusMark +
+    `</svg>`
+  );
 }
 
 // The consumer percent-decodes the payload, so only code points that would change how the
@@ -286,19 +292,23 @@ export function renderHostTargetKey(label: "WIN" | "MAC", health: HostHealthStat
           : SIGNAL_COLORS[theme].empty;
   const status =
     health === "ready" ? "READY" : health === "degraded" ? "DEGRADED" : health === "offline" ? "OFFLINE" : "CONNECT";
-  return toDataUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
-    <defs>
-      <linearGradient id="keycap" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>
-      <radialGradient id="hostBloom" cx="50%" cy="100%" r="78%"><stop stop-color="${signal}" stop-opacity=".36"/><stop offset="1" stop-color="${signal}" stop-opacity="0"/></radialGradient>
-      <filter id="hostGlow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>
-    </defs>
-    <rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>
-    <rect data-host-health="${health}" x="7.5" y="7.5" width="129" height="129" rx="15" fill="url(#hostBloom)" stroke="${signal}" stroke-width="2" stroke-opacity="${health === "ready" ? ".34" : ".82"}"/>
-    ${health === "degraded" || health === "offline" ? `<rect x="8" y="8" width="128" height="128" rx="15" fill="none" stroke="${signal}" stroke-width="7" stroke-opacity=".24" filter="url(#hostGlow)"/>` : ""}
-    <text x="72" y="69" text-anchor="middle" font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="1.4" fill="${surface.title}">${label}</text>
-    <circle cx="72" cy="91" r="5" fill="${signal}"/><circle cx="72" cy="91" r="11" fill="${signal}" fill-opacity=".10"/>
-    <text x="72" y="116" text-anchor="middle" font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" font-size="${health === "degraded" ? 11 : 12}" font-weight="700" letter-spacing="1" fill="${signal}">${status}</text>
-  </svg>`);
+  return toDataUrl(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">` +
+      `<defs>` +
+      `<linearGradient id="keycap" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>` +
+      `<radialGradient id="hostBloom" cx="50%" cy="100%" r="78%"><stop stop-color="${signal}" stop-opacity=".36"/><stop offset="1" stop-color="${signal}" stop-opacity="0"/></radialGradient>` +
+      `<filter id="hostGlow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>` +
+      `</defs>` +
+      `<rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>` +
+      `<rect data-host-health="${health}" x="7.5" y="7.5" width="129" height="129" rx="15" fill="url(#hostBloom)" stroke="${signal}" stroke-width="2" stroke-opacity="${health === "ready" ? ".34" : ".82"}"/>` +
+      (health === "degraded" || health === "offline"
+        ? `<rect x="8" y="8" width="128" height="128" rx="15" fill="none" stroke="${signal}" stroke-width="7" stroke-opacity=".24" filter="url(#hostGlow)"/>`
+        : ``) +
+      `<text x="72" y="69" text-anchor="middle" font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="1.4" fill="${surface.title}">${label}</text>` +
+      `<circle cx="72" cy="91" r="5" fill="${signal}"/><circle cx="72" cy="91" r="11" fill="${signal}" fill-opacity=".10"/>` +
+      `<text x="72" y="116" text-anchor="middle" font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" font-size="${health === "degraded" ? 11 : 12}" font-weight="700" letter-spacing="1" fill="${signal}">${status}</text>` +
+      `</svg>`,
+  );
 }
 
 export function renderUsageLimitKey(
@@ -324,26 +334,30 @@ export function renderUsageLimitKey(
   const fontSize = digits >= 3 ? 27 : 30;
   const mark = providerMarkForSource(source);
   const markMarkup = mark ? renderProviderMark(mark, 13, 11, 22) : "";
-  return toDataUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
-    <defs>
-      <linearGradient id="keycap" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>
-      <radialGradient id="usageBloom" cx="50%" cy="52%" r="52%"><stop stop-color="${signal}" stop-opacity=".13"/><stop offset=".76" stop-color="${signal}" stop-opacity=".02"/><stop offset="1" stop-color="${signal}" stop-opacity="0"/></radialGradient>
-      <filter id="usageGlow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>
-    </defs>
-    <rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>
-    <rect x="7.5" y="7.5" width="129" height="129" rx="15" fill="none" stroke="${surface.innerBorder}" stroke-width="1"/>
-    <circle cx="72" cy="70" r="55" fill="url(#usageBloom)"/>
-    <circle cx="72" cy="70" r="40" fill="none" stroke="${track}" stroke-width="7"/>
-    ${shown == null ? "" : `<circle data-usage-${valueName}="${shown}" cx="72" cy="70" r="40" fill="none" stroke="${signal}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}" transform="rotate(-90 72 70)"/>`}
-    ${health === "degraded" || health === "offline" ? `<circle cx="72" cy="70" r="48" fill="none" stroke="${signal}" stroke-width="4" stroke-opacity=".13" filter="url(#usageGlow)"/>` : ""}
-    ${
-      shown == null
+  return toDataUrl(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">` +
+      `<defs>` +
+      `<linearGradient id="keycap" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>` +
+      `<radialGradient id="usageBloom" cx="50%" cy="52%" r="52%"><stop stop-color="${signal}" stop-opacity=".13"/><stop offset=".76" stop-color="${signal}" stop-opacity=".02"/><stop offset="1" stop-color="${signal}" stop-opacity="0"/></radialGradient>` +
+      `<filter id="usageGlow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>` +
+      `</defs>` +
+      `<rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>` +
+      `<rect x="7.5" y="7.5" width="129" height="129" rx="15" fill="none" stroke="${surface.innerBorder}" stroke-width="1"/>` +
+      `<circle cx="72" cy="70" r="55" fill="url(#usageBloom)"/>` +
+      `<circle cx="72" cy="70" r="40" fill="none" stroke="${track}" stroke-width="7"/>` +
+      (shown == null
+        ? ``
+        : `<circle data-usage-${valueName}="${shown}" cx="72" cy="70" r="40" fill="none" stroke="${signal}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}" transform="rotate(-90 72 70)"/>`) +
+      (health === "degraded" || health === "offline"
+        ? `<circle cx="72" cy="70" r="48" fill="none" stroke="${signal}" stroke-width="4" stroke-opacity=".13" filter="url(#usageGlow)"/>`
+        : ``) +
+      (shown == null
         ? `<text x="72" y="80" text-anchor="middle" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="31" font-weight="700" fill="${signal}">—</text>`
-        : `<text data-usage-value="${shown}" x="${numberX}" y="80" text-anchor="middle" fill="${surface.title}" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="${fontSize}" font-weight="700">${shown}</text><g data-usage-percent="vector" transform="translate(87 57)" fill="none" stroke="${signal}" stroke-width="2.4" stroke-linecap="round"><circle cx="2.5" cy="2.5" r="1.7"/><circle cx="10" cy="12" r="1.7"/><path d="M11 1L1.5 13.5"/></g>`
-    }
-    <text x="72" y="126" text-anchor="middle" fill="${surface.title}" fill-opacity=".62" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="1.2">${label}</text>
-    ${markMarkup}
-  </svg>`);
+        : `<text data-usage-value="${shown}" x="${numberX}" y="80" text-anchor="middle" fill="${surface.title}" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="${fontSize}" font-weight="700">${shown}</text><g data-usage-percent="vector" transform="translate(87 57)" fill="none" stroke="${signal}" stroke-width="2.4" stroke-linecap="round"><circle cx="2.5" cy="2.5" r="1.7"/><circle cx="10" cy="12" r="1.7"/><path d="M11 1L1.5 13.5"/></g>`) +
+      `<text x="72" y="126" text-anchor="middle" fill="${surface.title}" fill-opacity=".62" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="1.2">${label}</text>` +
+      markMarkup +
+      `</svg>`,
+  );
 }
 
 export function renderUsageOverviewKey(
@@ -596,17 +610,21 @@ function renderHostHealthMark(health: HostHealthState, theme: ThemeMode): string
 
 function renderContextRing(value: number | undefined, theme: ThemeMode, surface: SurfacePalette): string {
   if (value == null || !Number.isFinite(value)) {
-    return `<g data-context-used="unknown" aria-label="Context usage pending">
-      <circle cx="116" cy="25" r="9" fill="${surface.keyMiddle}" fill-opacity=".58" stroke="${surface.title}" stroke-width="3" stroke-opacity=".18"/>
-    </g>`;
+    return (
+      `<g data-context-used="unknown" aria-label="Context usage pending">` +
+      `<circle cx="116" cy="25" r="9" fill="${surface.keyMiddle}" fill-opacity=".58" stroke="${surface.title}" stroke-width="3" stroke-opacity=".18"/>` +
+      `</g>`
+    );
   }
   const percent = Math.max(0, Math.min(100, value));
   const radius = 9;
   const circumference = 2 * Math.PI * radius;
   const dash = (circumference * percent) / 100;
   const color = percent >= 92 ? SIGNAL_COLORS[theme].error : percent >= 80 ? SIGNAL_COLORS[theme].input : surface.title;
-  return `<g data-context-used="${Math.round(percent)}" aria-label="Context usage ${Math.round(percent)} percent">
-    <circle cx="116" cy="25" r="${radius}" fill="${surface.keyMiddle}" fill-opacity=".58" stroke="${surface.title}" stroke-width="3" stroke-opacity=".14"/>
-    <circle cx="116" cy="25" r="${radius}" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}" transform="rotate(-90 116 25)"/>
-  </g>`;
+  return (
+    `<g data-context-used="${Math.round(percent)}" aria-label="Context usage ${Math.round(percent)} percent">` +
+    `<circle cx="116" cy="25" r="${radius}" fill="${surface.keyMiddle}" fill-opacity=".58" stroke="${surface.title}" stroke-width="3" stroke-opacity=".14"/>` +
+    `<circle cx="116" cy="25" r="${radius}" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}" transform="rotate(-90 116 25)"/>` +
+    `</g>`
+  );
 }
