@@ -42,7 +42,7 @@ class ShellReader {
   private emptyAllowed = true;
   // A token opens in a mode, finishes the same way, and may span chunks; `start` marks its first character.
   private mode = STRUCTURE;
-  private escaped = false;
+  private priorBackslashes = 0;
   private depth = 0;
   private parts: string[] = [];
   private chars = 0;
@@ -166,30 +166,35 @@ class ShellReader {
       }
 
       if (mode === STRING || mode === CONTAINER_STRING) {
-        // A trailing backslash ends the chunk without consuming its escaped character.
-        if (this.escaped) {
-          this.escaped = false;
-          i++;
-        }
+        // Only backslash parity can hide a closing quote, so jump quote to quote.
         let end = -1;
-        while (i < length) {
-          const code = chunk.charCodeAt(i);
-          if (code === QUOTE) {
-            end = i;
+        let pos = i;
+        while (pos < length) {
+          const quote = chunk.indexOf('"', pos);
+          if (quote < 0) break;
+          let run = 0;
+          let back = quote - 1;
+          while (back >= start && chunk.charCodeAt(back) === BACKSLASH) {
+            run++;
+            back--;
+          }
+          if (back < start) run += this.priorBackslashes;
+          if (run % 2 === 0) {
+            end = quote;
             break;
           }
-          if (code === BACKSLASH) {
-            if (i + 1 === length) {
-              this.escaped = true;
-              i = length;
-              break;
-            }
-            i += 2;
-            continue;
-          }
-          i++;
+          pos = quote + 1;
         }
-        if (end < 0) break;
+        if (end < 0) {
+          let run = 0;
+          let back = length - 1;
+          while (back >= start && chunk.charCodeAt(back) === BACKSLASH) {
+            run++;
+            back--;
+          }
+          this.priorBackslashes = back < start ? this.priorBackslashes + run : run;
+          break;
+        }
         i = end + 1;
         if (mode === CONTAINER_STRING) {
           this.mode = CONTAINER;
@@ -228,7 +233,7 @@ class ShellReader {
       }
       if (string) {
         this.mode = CONTAINER_STRING;
-        this.escaped = false;
+        this.priorBackslashes = 0;
         continue;
       }
       if (end < 0) break;
@@ -253,7 +258,7 @@ class ShellReader {
   private beginValue(code: number): void {
     if (code === QUOTE) {
       this.mode = STRING;
-      this.escaped = false;
+      this.priorBackslashes = 0;
     } else if (code === OPEN_BRACE || code === OPEN_BRACKET) {
       this.mode = CONTAINER;
       this.depth = 1;
