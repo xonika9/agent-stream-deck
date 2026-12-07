@@ -282,6 +282,140 @@ function sessionFileSignature(info: Stats): string {
   return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
 }
 
+const EVENT_RECORD_MARKER = Buffer.from('"event_msg"');
+const RESPONSE_RECORD_MARKER = Buffer.from('"response_item"');
+const USER_MESSAGE_MARKER = Buffer.from('"user_message"');
+const TOKEN_COUNT_MARKER = Buffer.from('"type":"token_count"');
+const STATE_RECORD_MARKERS = [EVENT_RECORD_MARKER, RESPONSE_RECORD_MARKER];
+
+type SessionTailLine = { start: number; end: number };
+type SessionTailEvent = {
+  type?: string;
+  timestamp?: string;
+  payload?: { type?: string; role?: string };
+};
+type SessionTailState = {
+  lifecycle?: "idle" | "working" | "complete";
+  completionRevision?: number;
+  activityAt?: number;
+  workStartedAt?: number;
+  workStartRevision?: number;
+};
+
+/**
+ * Locates the line containing the last occurrence of any marker at or after
+ * `minimumStart` and before `position`. Scanning the tail from its end finds
+ * the last state-bearing record after decoding a handful of lines instead of
+ * the whole bounded window.
+ */
+function previousMarkedLine(
+  buffer: Buffer,
+  markers: readonly Buffer[],
+  position: number,
+  minimumStart: number,
+): SessionTailLine | null {
+  if (position <= minimumStart) return null;
+  let markerAt = -1;
+  for (const marker of markers) {
+    const found = buffer.lastIndexOf(marker, position - 1);
+    if (found > markerAt) markerAt = found;
+  }
+  if (markerAt < minimumStart) return null;
+  const start = markerAt === 0 ? 0 : buffer.lastIndexOf(0x0a, markerAt - 1) + 1;
+  const newline = buffer.indexOf(0x0a, markerAt);
+  return { start, end: newline < 0 ? buffer.length : newline };
+}
+
+function parseTailLine(buffer: Buffer, line: SessionTailLine): SessionTailEvent | null {
+  try {
+    return JSON.parse(buffer.toString("utf8", line.start, line.end)) as SessionTailEvent;
+  } catch {
+    /* Ignore a truncated or malformed JSONL record. */
+    return null;
+  }
+}
+
+function classifyTailLine(event: SessionTailEvent | null, line: SessionTailLine, baseOffset: number): SessionTailState {
+  if (!event) return {};
+  const eventType = event.type === "event_msg" ? event.payload?.type : undefined;
+  const responseType = event.type === "response_item" ? event.payload?.type : undefined;
+  const eventTime = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+  if (eventType === "user_message" && Number.isFinite(eventTime) && eventTime > 0) {
+    return { workStartedAt: eventTime, workStartRevision: baseOffset + line.start };
+  }
+  if (eventType === "task_started" || eventType === "agent_reasoning" || eventType === "function_call") {
+    return { lifecycle: "working", ...(Number.isFinite(eventTime) ? { activityAt: eventTime } : {}) };
+  }
+  if (eventType === "task_complete") {
+    return {
+      lifecycle: "complete",
+      completionRevision: baseOffset + line.start,
+      ...(Number.isFinite(eventTime) ? { activityAt: eventTime } : {}),
+    };
+  }
+  if (eventType === "turn_aborted") return { lifecycle: "idle" };
+  if (
+    ["reasoning", "custom_tool_call", "custom_tool_call_output"].includes(responseType ?? "") ||
+    (responseType === "message" && event.payload?.role === "assistant")
+  ) {
+    // Current Codex builds record active reasoning and tool work as
+    // response_item entries. Long-lived threads can push the original
+    // task_started record beyond this bounded tail read.
+    return { lifecycle: "working", ...(Number.isFinite(eventTime) ? { activityAt: eventTime } : {}) };
+  }
+  return {};
+}
+
+/**
+ * The last state-bearing record decides the lifecycle; an unreadable timestamp
+ * does not erase an earlier readable activity time. The latest user_message
+ * keeps its byte offset as the work-start revision.
+ */
+function readTailSessionState(buffer: Buffer, baseOffset: number): SessionTailState {
+  const minimumStart = baseOffset === 0 ? 0 : Math.max(0, buffer.indexOf(0x0a) + 1);
+  let lifecycle: SessionTailState["lifecycle"];
+  let completionRevision: number | undefined;
+  let activityAt: number | undefined;
+  let stateStart = minimumStart;
+  for (let position = buffer.length; lifecycle === undefined; ) {
+    const line = previousMarkedLine(buffer, STATE_RECORD_MARKERS, position, minimumStart);
+    if (!line) break;
+    position = line.start;
+    stateStart = line.start;
+    const state = classifyTailLine(parseTailLine(buffer, line), line, baseOffset);
+    if (!state.lifecycle) continue;
+    lifecycle = state.lifecycle;
+    completionRevision = state.completionRevision;
+    activityAt = state.activityAt;
+  }
+  if ((lifecycle === "working" || lifecycle === "complete") && activityAt == null) {
+    for (let position = stateStart; ; ) {
+      const line = previousMarkedLine(buffer, STATE_RECORD_MARKERS, position, minimumStart);
+      if (!line) break;
+      position = line.start;
+      const state = classifyTailLine(parseTailLine(buffer, line), line, baseOffset);
+      if (state.lifecycle && state.activityAt != null) {
+        activityAt = state.activityAt;
+        break;
+      }
+    }
+  }
+  let workStartedAt: number | undefined;
+  let workStartRevision: number | undefined;
+  for (let position = buffer.length; ; ) {
+    const line = previousMarkedLine(buffer, [USER_MESSAGE_MARKER], position, minimumStart);
+    if (!line) break;
+    position = line.start;
+    const state = classifyTailLine(parseTailLine(buffer, line), line, baseOffset);
+    if (state.workStartedAt != null) {
+      workStartedAt = state.workStartedAt;
+      workStartRevision = state.workStartRevision;
+      break;
+    }
+  }
+  return { lifecycle, completionRevision, activityAt, workStartedAt, workStartRevision };
+}
+
 async function readRecentSessionStatus(path: string): Promise<CachedSessionStatus | null> {
   try {
     const handle = await open(path, "r");
@@ -290,56 +424,12 @@ async function readRecentSessionStatus(path: string): Promise<CachedSessionStatu
       const length = Math.min(info.size, 512 * 1024);
       const buffer = Buffer.alloc(length);
       const { bytesRead } = await handle.read(buffer, 0, length, Math.max(0, info.size - length));
-      const tail = buffer.toString("utf8");
       const baseOffset = info.size - length;
-      let lifecycle: "idle" | "working" | "complete" | undefined;
-      let completionRevision: number | undefined;
-      let activityAt: number | undefined;
-      let workStartedAt: number | undefined;
-      let workStartRevision: number | undefined;
-      let lineStart = baseOffset === 0 ? 0 : buffer.indexOf(0x0a) + 1;
-      while (lineStart < buffer.length) {
-        const newline = buffer.indexOf(0x0a, lineStart);
-        const lineEnd = newline < 0 ? buffer.length : newline;
-        try {
-          const event = JSON.parse(buffer.subarray(lineStart, lineEnd).toString("utf8")) as {
-            type?: string;
-            timestamp?: string;
-            payload?: { type?: string; role?: string };
-          };
-          const eventType = event.type === "event_msg" ? event.payload?.type : undefined;
-          const responseType = event.type === "response_item" ? event.payload?.type : undefined;
-          const eventTime = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
-          if (eventType === "user_message" && Number.isFinite(eventTime) && eventTime > 0) {
-            workStartedAt = eventTime;
-            workStartRevision = baseOffset + lineStart;
-          }
-          if (eventType === "task_started" || eventType === "agent_reasoning" || eventType === "function_call") {
-            lifecycle = "working";
-            if (Number.isFinite(eventTime)) activityAt = eventTime;
-          } else if (eventType === "task_complete") {
-            lifecycle = "complete";
-            completionRevision = baseOffset + lineStart;
-            if (Number.isFinite(eventTime)) activityAt = eventTime;
-          } else if (eventType === "turn_aborted") {
-            lifecycle = "idle";
-          } else if (
-            ["reasoning", "custom_tool_call", "custom_tool_call_output"].includes(responseType ?? "") ||
-            (responseType === "message" && event.payload?.role === "assistant")
-          ) {
-            // Current Codex builds record active reasoning and tool work as
-            // response_item entries. Long-lived threads can push the original
-            // task_started record beyond this bounded tail read.
-            lifecycle = "working";
-            if (Number.isFinite(eventTime)) activityAt = eventTime;
-          }
-        } catch {
-          /* Ignore a truncated first or last JSONL record. */
-        }
-        if (newline < 0) break;
-        lineStart = newline + 1;
-      }
-      const contextUsedPercent = readContextUsedPercent(tail);
+      const { lifecycle, completionRevision, activityAt, workStartedAt, workStartRevision } = readTailSessionState(
+        buffer,
+        baseOffset,
+      );
+      const contextUsedPercent = readContextUsedPercent(buffer);
       const workStart = workStartedAt != null && workStartRevision != null ? { workStartedAt, workStartRevision } : {};
       // A short read can race a truncation. Preserve the current result but
       // force another read next time rather than retaining the partial tail.
@@ -419,14 +509,13 @@ function reconcileOwnedStatus(nativeStatus: string, sessionStatus: HostSessionPr
   return "idle";
 }
 
-function readContextUsedPercent(tail: string): number | null {
-  let offset = tail.lastIndexOf('"type":"token_count"');
-  while (offset >= 0) {
-    const start = tail.lastIndexOf("\n", offset) + 1;
-    const nextLine = tail.indexOf("\n", offset);
-    const end = nextLine < 0 ? tail.length : nextLine;
+function readContextUsedPercent(buffer: Buffer): number | null {
+  for (let position = buffer.length; ; ) {
+    const line = previousMarkedLine(buffer, [TOKEN_COUNT_MARKER], position, 0);
+    if (!line) return null;
+    position = line.start;
     try {
-      const event = JSON.parse(tail.slice(start, end)) as {
+      const event = JSON.parse(buffer.toString("utf8", line.start, line.end)) as {
         type?: string;
         payload?: {
           type?: string;
@@ -450,7 +539,5 @@ function readContextUsedPercent(tail: string): number | null {
     } catch {
       /* Ignore a truncated first or last JSONL record. */
     }
-    offset = tail.lastIndexOf('"type":"token_count"', start - 1);
   }
-  return null;
 }
