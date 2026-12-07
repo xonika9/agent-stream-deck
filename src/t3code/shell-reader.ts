@@ -49,10 +49,18 @@ class ShellReader {
   private schemaVersion?: number;
   private readonly threads: RecordValue[] = [];
   private retainedBytes = 0;
+  private pendingBytes: string[] = [];
+  private pendingChars = 0;
+  private pendingStream = 0;
+  private exactBytes = false;
 
   constructor(private readonly keep: (thread: RecordValue) => boolean) {}
 
   write(chunk: string): void {
+    if (this.pendingBytes.length > 0) {
+      this.pendingStream += chunk.length;
+      if (this.pendingStream > MAX_RETAINED_BYTES) this.measurePendingBytes();
+    }
     const length = chunk.length;
     let start = 0;
     let i = 0;
@@ -273,6 +281,18 @@ class ShellReader {
     this.parts.push(part);
   }
 
+  // A UTF-16 unit is at most three UTF-8 bytes, so byte counting can wait until the
+  // cheap character total proves the limit could be reached; the stream span keeps the
+  // deferred records (and their parent chunks) bounded.
+  private measurePendingBytes(): void {
+    this.exactBytes = true;
+    for (const raw of this.pendingBytes) this.retainedBytes += Buffer.byteLength(raw);
+    this.pendingBytes = [];
+    this.pendingChars = 0;
+    this.pendingStream = 0;
+    if (this.retainedBytes > MAX_RETAINED_BYTES) throw new Error("Active threads too large");
+  }
+
   private complete(): void {
     const raw = this.parts.length === 1 ? this.parts[0]! : this.parts.join("");
     const value: unknown = JSON.parse(raw);
@@ -290,8 +310,15 @@ class ShellReader {
         if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid thread");
         const thread = value as RecordValue;
         if (this.keep(thread)) {
-          this.retainedBytes += Buffer.byteLength(raw);
-          if (this.retainedBytes > MAX_RETAINED_BYTES) throw new Error("Active threads too large");
+          if (this.exactBytes) {
+            this.retainedBytes += Buffer.byteLength(raw);
+            if (this.retainedBytes > MAX_RETAINED_BYTES) throw new Error("Active threads too large");
+          } else {
+            if (this.pendingBytes.length === 0) this.pendingStream = 0;
+            this.pendingBytes.push(raw);
+            this.pendingChars += raw.length;
+            if (this.pendingChars > MAX_RETAINED_BYTES / 3) this.measurePendingBytes();
+          }
           if (this.threads.length >= MAX_RETAINED_THREADS) throw new Error("Too many active threads");
           this.threads.push(thread);
         }
