@@ -3,6 +3,26 @@ const MAX_VALUE_CHARS = 256 * 1024;
 const MAX_RETAINED_THREADS = 10_000;
 const MAX_RETAINED_BYTES = 8 * 1024 * 1024;
 
+const TAB = 9;
+const LF = 10;
+const CR = 13;
+const SPACE = 32;
+const QUOTE = 34;
+const COMMA = 44;
+const COLON = 58;
+const OPEN_BRACKET = 91;
+const BACKSLASH = 92;
+const CLOSE_BRACKET = 93;
+const OPEN_BRACE = 123;
+const CLOSE_BRACE = 125;
+
+// One active scanner per record kind keeps the per-character loops monomorphic.
+const STRUCTURE = 0;
+const PRIMITIVE = 1;
+const STRING = 2;
+const CONTAINER = 3;
+const CONTAINER_STRING = 4;
+
 // The HTTP shell has no history filter. Bound each JSON record, not the accumulated history.
 export async function readShell(
   body: AsyncIterable<Uint8Array>,
@@ -20,8 +40,8 @@ class ShellReader {
   private key = "";
   private readonly keys = new Set<string>();
   private emptyAllowed = true;
-  private token?: "string" | "container" | "primitive";
-  private quoted = false;
+  // A token opens in a mode, finishes the same way, and may span chunks; `start` marks its first character.
+  private mode = STRUCTURE;
   private escaped = false;
   private depth = 0;
   private parts: string[] = [];
@@ -33,97 +53,213 @@ class ShellReader {
   constructor(private readonly keep: (thread: RecordValue) => boolean) {}
 
   write(chunk: string): void {
+    const length = chunk.length;
     let start = 0;
-    for (let i = 0; i < chunk.length; i++) {
-      const char = chunk[i]!;
-      if (this.token) {
-        if (this.token === "primitive") {
-          if (!/[ \t\r\n,}\]]/u.test(char)) continue;
-          this.append(chunk.slice(start, i));
-          this.complete();
-          i--;
+    let i = 0;
+    while (i < length) {
+      const mode = this.mode;
+      if (mode === STRUCTURE) {
+        const code = chunk.charCodeAt(i);
+        if (code === SPACE || code === TAB || code === CR || code === LF) {
+          i++;
           continue;
         }
-        if (this.quoted) {
-          if (this.escaped) this.escaped = false;
-          else if (char === "\\") this.escaped = true;
-          else if (char === '"') this.quoted = false;
-        } else if (char === '"') this.quoted = true;
-        else if (char === "{" || char === "[") {
-          if (++this.depth > 64) throw new Error("Shell record too deep");
-        } else if (char === "}" || char === "]") this.depth--;
-        if (this.quoted || (this.token === "container" && this.depth !== 0)) continue;
-        this.append(chunk.slice(start, i + 1));
-        this.complete();
-        continue;
-      }
-      if (/[ \t\r\n]/u.test(char)) continue;
-      switch (this.state) {
-        case "start":
-          if (char !== "{") throw new Error("Invalid shell");
-          this.state = "key";
-          break;
-        case "key":
-          if (char === "}" && this.emptyAllowed) this.state = "end";
-          else {
-            if (char !== '"') throw new Error("Invalid shell key");
-            this.begin(char);
+        switch (this.state) {
+          case "start":
+            if (code !== OPEN_BRACE) throw new Error("Invalid shell");
+            this.state = "key";
+            i++;
+            continue;
+          case "key":
+            if (code === CLOSE_BRACE && this.emptyAllowed) {
+              this.state = "end";
+              i++;
+              continue;
+            }
+            if (code !== QUOTE) throw new Error("Invalid shell key");
             start = i;
-          }
-          break;
-        case "colon":
-          if (char !== ":") throw new Error("Invalid shell separator");
-          this.state = "value";
-          break;
-        case "value":
-          if (char === "[") {
-            this.state = "array";
-            this.emptyAllowed = true;
+            this.beginValue(code);
+            i++;
+            continue;
+          case "colon":
+            if (code !== COLON) throw new Error("Invalid shell separator");
+            this.state = "value";
+            i++;
+            continue;
+          case "value":
+            if (code === OPEN_BRACKET) {
+              this.state = "array";
+              this.emptyAllowed = true;
+              i++;
+              continue;
+            }
+            if (this.key === "threads") throw new Error("Invalid threads");
+            start = i;
+            this.beginValue(code);
+            i++;
+            continue;
+          case "array":
+            if (code === CLOSE_BRACKET && this.emptyAllowed) {
+              this.state = "delimiter";
+              i++;
+              continue;
+            }
+            start = i;
+            this.beginValue(code);
+            i++;
+            continue;
+          case "arrayDelimiter":
+            if (code === CLOSE_BRACKET) {
+              this.state = "delimiter";
+              i++;
+              continue;
+            }
+            if (code === COMMA) {
+              this.state = "array";
+              this.emptyAllowed = false;
+              i++;
+              continue;
+            }
+            throw new Error("Invalid array separator");
+          case "delimiter":
+            if (code === CLOSE_BRACE) {
+              this.state = "end";
+              i++;
+              continue;
+            }
+            if (code === COMMA) {
+              this.state = "key";
+              this.emptyAllowed = false;
+              i++;
+              continue;
+            }
+            throw new Error("Invalid shell separator");
+          case "end":
+            throw new Error("Trailing shell data");
+        }
+      }
+
+      if (mode === PRIMITIVE) {
+        let end = -1;
+        while (i < length) {
+          const code = chunk.charCodeAt(i);
+          if (
+            code === SPACE ||
+            code === TAB ||
+            code === CR ||
+            code === LF ||
+            code === COMMA ||
+            code === CLOSE_BRACE ||
+            code === CLOSE_BRACKET
+          ) {
+            end = i;
             break;
           }
-          if (this.key === "threads") throw new Error("Invalid threads");
-          this.begin(char);
-          start = i;
-          break;
-        case "array":
-          if (char === "]" && this.emptyAllowed) this.state = "delimiter";
-          else {
-            this.begin(char);
-            start = i;
-          }
-          break;
-        case "arrayDelimiter":
-          if (char === "]") this.state = "delimiter";
-          else if (char === ",") {
-            this.state = "array";
-            this.emptyAllowed = false;
-          } else throw new Error("Invalid array separator");
-          break;
-        case "delimiter":
-          if (char === "}") this.state = "end";
-          else if (char === ",") {
-            this.state = "key";
-            this.emptyAllowed = false;
-          } else throw new Error("Invalid shell separator");
-          break;
-        case "end":
-          throw new Error("Trailing shell data");
+          i++;
+        }
+        if (end < 0) break;
+        this.append(chunk.slice(start, end));
+        this.complete();
+        start = end;
+        i = end;
+        continue;
       }
+
+      if (mode === STRING || mode === CONTAINER_STRING) {
+        // A trailing backslash ends the chunk without consuming its escaped character.
+        if (this.escaped) {
+          this.escaped = false;
+          i++;
+        }
+        let end = -1;
+        while (i < length) {
+          const code = chunk.charCodeAt(i);
+          if (code === QUOTE) {
+            end = i;
+            break;
+          }
+          if (code === BACKSLASH) {
+            if (i + 1 === length) {
+              this.escaped = true;
+              i = length;
+              break;
+            }
+            i += 2;
+            continue;
+          }
+          i++;
+        }
+        if (end < 0) break;
+        i = end + 1;
+        if (mode === CONTAINER_STRING) {
+          this.mode = CONTAINER;
+          continue;
+        }
+        this.append(chunk.slice(start, end + 1));
+        this.complete();
+        start = i;
+        continue;
+      }
+
+      let end = -1;
+      let string = false;
+      while (i < length) {
+        const code = chunk.charCodeAt(i);
+        if (code === QUOTE) {
+          string = true;
+          i++;
+          break;
+        }
+        if (code === OPEN_BRACE || code === OPEN_BRACKET) {
+          if (++this.depth > 64) throw new Error("Shell record too deep");
+          i++;
+          continue;
+        }
+        if (code === CLOSE_BRACE || code === CLOSE_BRACKET) {
+          this.depth--;
+          i++;
+          if (this.depth === 0) {
+            end = i;
+            break;
+          }
+          continue;
+        }
+        i++;
+      }
+      if (string) {
+        this.mode = CONTAINER_STRING;
+        this.escaped = false;
+        continue;
+      }
+      if (end < 0) break;
+      this.append(chunk.slice(start, end));
+      this.complete();
+      start = end;
     }
-    if (this.token) this.append(chunk.slice(start));
+    if (this.mode !== STRUCTURE) this.append(chunk.slice(start));
   }
 
   finish(): { schemaVersion: number; threads: RecordValue[] } {
-    if (this.token || this.state !== "end" || this.schemaVersion === undefined || !this.keys.has("threads"))
+    if (
+      this.mode !== STRUCTURE ||
+      this.state !== "end" ||
+      this.schemaVersion === undefined ||
+      !this.keys.has("threads")
+    )
       throw new Error("Incomplete shell");
     return { schemaVersion: this.schemaVersion, threads: this.threads };
   }
 
-  private begin(char: string): void {
-    this.token = char === '"' ? "string" : char === "{" || char === "[" ? "container" : "primitive";
-    this.quoted = this.token === "string";
-    this.escaped = false;
-    this.depth = this.token === "container" ? 1 : 0;
+  private beginValue(code: number): void {
+    if (code === QUOTE) {
+      this.mode = STRING;
+      this.escaped = false;
+    } else if (code === OPEN_BRACE || code === OPEN_BRACKET) {
+      this.mode = CONTAINER;
+      this.depth = 1;
+    } else {
+      this.mode = PRIMITIVE;
+    }
   }
 
   private append(part: string): void {
@@ -133,9 +269,9 @@ class ShellReader {
   }
 
   private complete(): void {
-    const raw = this.parts.join("");
+    const raw = this.parts.length === 1 ? this.parts[0]! : this.parts.join("");
     const value: unknown = JSON.parse(raw);
-    this.token = undefined;
+    this.mode = STRUCTURE;
     this.parts = [];
     this.chars = 0;
     if (this.state === "key") {
