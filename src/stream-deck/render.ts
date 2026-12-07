@@ -198,8 +198,15 @@ export function renderAgentSvg(
   </svg>`;
 }
 
+// The consumer percent-decodes the payload, so only code points that would change how the
+// URI is split or decoded need escaping: `%` (decode marker), `#`/`?` (fragment and query
+// delimiters), C0 controls and everything above ASCII. Markup characters stay literal, which
+// keeps the key image roughly a third smaller than encodeURIComponent output.
+const DATA_URL_PREFIX = "data:image/svg+xml;charset=utf8,";
+const DATA_URL_ESCAPES = /[%#?]|[^\x20-\x7E]/gu;
+
 export function toDataUrl(svg: string): string {
-  return `data:image/svg+xml;charset=utf8,${encodeURIComponent(svg)}`;
+  return `${DATA_URL_PREFIX}${svg.replace(DATA_URL_ESCAPES, (character) => encodeURIComponent(character))}`;
 }
 
 export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): string {
