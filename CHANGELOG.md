@@ -2,6 +2,21 @@
 
 Versions through `0.7.0.2` below are the historical upstream releases by Dazer. Starting with `1.0.0`, releases belong to the xonika9 fork and use its own plugin identity. Releases after `2.2.2` use calendar versions `YY.M.D.N` (Moscow date, daily release number).
 
+## 26.12.8.2 - 2026-12-08
+
+### Highlights
+
+- **Long-lived T3 Code sessions (local and SSH):** `npm run connect:t3` and `npm run connect:t3:ssh` now use `t3 auth session issue --scope orchestration:read --ttl 3650d` instead of 30-day pairing exchanges, so local and remote Linux T3 Code connections no longer expire every 30 days.
+- **Server-verified read-only scope:** both connectors verify `sessionMethod === "bearer-access-token"` and strictly `scopes: ["orchestration:read"]` against the running server's `/api/auth/session` and `/api/orchestration/shell` endpoints before writing `t3code.json`.
+- **In-place SSH reconnection:** `npm run connect:t3:ssh -- --replace <ssh-alias>` replaces an existing saved SSH session in place without manually editing `t3code.json`.
+
+### Compatibility
+
+- Existing saved `t3code.json` connections (including 30-day sessions) and legacy one-time pairing (`t3 auth pairing create`) remain supported until you reconnect.
+- To upgrade existing 30-day T3 Code sessions to 10-year sessions, reconnect locally with `t3 auth session issue --scope orchestration:read --ttl 3650d --label AgentDeck --json | npm run connect:t3` and remotely with `npm run connect:t3:ssh -- --replace <ssh-alias>`.
+- Profiles, saved settings, Codex and OpenCode connections, launcher files, and plugin/action UUIDs are unchanged. No launcher reinstall is required.
+- Live verification covered local macOS and remote Linux (`x9-fedora`) T3 Code `0.1.15-nightly.20261207.5851`; Windows runtime execution and physical Stream Deck hardware were not separately re-tested for this release.
+
 ## 26.12.8.1 - 2026-12-08
 
 ### Highlights
