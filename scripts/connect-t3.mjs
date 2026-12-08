@@ -4,38 +4,69 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { t3StateRoot, withT3ConfigLock } from "./t3-config-lock.mjs";
 
-async function connect() {
-  // A pairing credential arrives through stdin, never argv, logs, or Stream Deck global settings.
-  if (process.platform !== "darwin") throw new Error("T3 Code task collection is currently supported on macOS.");
-  let input = "";
-  for await (const chunk of process.stdin) {
-    input += chunk;
-    if (input.length > 8192) throw new Error("Token input is too large.");
+const TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]{1,8192}={0,2}$/u;
+const REQUIRED_SCOPE = "orchestration:read";
+
+function isReadOnlyScopes(scopes) {
+  return Array.isArray(scopes) && scopes.length === 1 && scopes[0] === REQUIRED_SCOPE;
+}
+
+function parseStdin(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) {
+    if (!TOKEN_PATTERN.test(trimmed)) throw new Error("Expected a T3 session or pairing credential on stdin.");
+    return { kind: "pairing", credential: trimmed };
   }
-  const credential = input.trim().startsWith("{") ? JSON.parse(input).credential : input.trim();
-  if (typeof credential !== "string" || !/^[A-Za-z0-9._~+/-]{1,8192}={0,2}$/u.test(credential))
-    throw new Error("Expected a T3 pairing credential on stdin.");
-  const runtime = JSON.parse(await readFile(join(homedir(), ".t3", "userdata", "server-runtime.json"), "utf8"));
-  const url = new URL(runtime.origin);
-  if (
-    runtime.version !== 1 ||
-    url.protocol !== "http:" ||
-    !["127.0.0.1", "[::1]"].includes(url.hostname) ||
-    url.origin !== runtime.origin
-  )
-    throw new Error("A running local T3 Code server is required.");
-  process.kill(runtime.pid, 0);
-  const exchange = await fetch(`${url.origin}/oauth/token`, {
+  const parsed = JSON.parse(trimmed);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new Error("Expected a T3 session or pairing credential on stdin.");
+  if ("token" in parsed && !("credential" in parsed)) {
+    if (
+      parsed.method !== "bearer-access-token" ||
+      !isReadOnlyScopes(parsed.scopes) ||
+      typeof parsed.token !== "string" ||
+      !TOKEN_PATTERN.test(parsed.token)
+    )
+      throw new Error("Expected a read-only bearer session JSON on stdin.");
+    return { kind: "session", token: parsed.token };
+  }
+  if ("credential" in parsed && !("token" in parsed)) {
+    if (typeof parsed.credential !== "string" || !TOKEN_PATTERN.test(parsed.credential))
+      throw new Error("Expected a T3 pairing credential on stdin.");
+    return { kind: "pairing", credential: parsed.credential };
+  }
+  throw new Error("Expected a T3 session or pairing credential on stdin.");
+}
+
+async function resolveToken(origin, input) {
+  if (input.kind === "session") {
+    // Verify with the live server that the pre-issued token is strictly read-only.
+    const check = await fetch(`${origin}/api/auth/session`, {
+      headers: { authorization: `Bearer ${input.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!check.ok) throw new Error("T3 Code rejected the session; configuration was not changed.");
+    const verified = await check.json();
+    if (
+      verified?.authenticated !== true ||
+      verified?.sessionMethod !== "bearer-access-token" ||
+      !isReadOnlyScopes(verified?.scopes)
+    )
+      throw new Error("T3 Code session is not a read-only bearer token.");
+    return input.token;
+  }
+  const exchange = await fetch(`${origin}/oauth/token`, {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(4000),
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-      subject_token: credential,
+      subject_token: input.credential,
       subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
       requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
-      scope: "orchestration:read",
+      scope: REQUIRED_SCOPE,
       client_label: "AgentDeck",
       client_device_type: "desktop",
       client_os: "macOS",
@@ -46,11 +77,34 @@ async function connect() {
   const token = session.access_token;
   if (
     session.token_type !== "Bearer" ||
-    session.scope !== "orchestration:read" ||
+    session.scope !== REQUIRED_SCOPE ||
     typeof token !== "string" ||
-    !/^[A-Za-z0-9._~+/-]{1,8192}={0,2}$/u.test(token)
+    !TOKEN_PATTERN.test(token)
   )
     throw new Error("T3 Code did not issue a read-only session.");
+  return token;
+}
+
+async function connect() {
+  // A session or pairing credential arrives through stdin, never argv, logs, or Stream Deck global settings.
+  if (process.platform !== "darwin") throw new Error("T3 Code task collection is currently supported on macOS.");
+  let input = "";
+  for await (const chunk of process.stdin) {
+    input += chunk;
+    if (input.length > 8192) throw new Error("Token input is too large.");
+  }
+  const credentialInput = parseStdin(input);
+  const runtime = JSON.parse(await readFile(join(homedir(), ".t3", "userdata", "server-runtime.json"), "utf8"));
+  const url = new URL(runtime.origin);
+  if (
+    runtime.version !== 1 ||
+    url.protocol !== "http:" ||
+    !["127.0.0.1", "[::1]"].includes(url.hostname) ||
+    url.origin !== runtime.origin
+  )
+    throw new Error("A running local T3 Code server is required.");
+  process.kill(runtime.pid, 0);
+  const token = await resolveToken(url.origin, credentialInput);
   const response = await fetch(`${url.origin}/api/orchestration/shell`, {
     headers: { authorization: `Bearer ${token}`, "x-t3-orchestration-protocol": "2" },
     redirect: "error",
@@ -99,7 +153,7 @@ try {
   await withT3ConfigLock(connect);
 } catch {
   console.error(
-    "T3 Code connection failed. Check the running local server and create a fresh pairing credential; existing configuration was preserved unless pairing succeeded.",
+    "T3 Code connection failed. Check the running local server and issue a read-only session; existing configuration was preserved unless connection succeeded.",
   );
   process.exitCode = 1;
 }

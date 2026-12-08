@@ -27,8 +27,10 @@ Launcher updates preflight the autonomous runtime and Node.js 24 before stopping
 
 ## T3 Code source
 
-The macOS adapter uses a separately paired `orchestration:read` bearer session,
-stored in a current-user-owned regular file with mode `0600`. It rejects symlinks
+The macOS adapter uses a separately issued `orchestration:read` bearer session
+(verified against the running server's `/api/auth/session` before saving; legacy
+one-time pairing remains supported), stored in a current-user-owned regular file
+with mode `0600`. It rejects symlinks
 and group/other-readable configuration. The saved origin must be loopback HTTP
 and match T3 runtime registration with a live process. Redirects are rejected,
 requests are bounded, and credentials are never logged or put in Stream Deck
@@ -48,8 +50,9 @@ for shared Macs (for example, verifying port ownership) needs a separate decisio
 
 T3 remote monitoring accepts explicitly configured SSH aliases only. It uses
 non-interactive SSH with strict existing host-key checking and disables local
-commands and forwarding. A setup command pairs a separate read-only session using
-the already-running Linux server executable; polling checks its registered runtime
+commands and forwarding. A setup command issues a separate read-only session
+using the already-running Linux server executable and verifies its scope against
+`/api/auth/session` before saving; polling checks its registered runtime
 and saved environment identity and performs loopback HTTP inside that SSH host.
 Tokens pass through stdin, never argv or logs. Responses are bounded and each
 failed environment loses its stale cards without erasing successful snapshots.

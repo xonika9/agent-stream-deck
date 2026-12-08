@@ -5,9 +5,16 @@ import { agentDeckStateRoot } from "../src/runtime/paths.js";
 import { withT3ConfigLock } from "./t3-config-lock.mjs";
 import { t3SshRequest, validateSshConnection, validateSshHost } from "#t3code";
 
+function parseArgs(argv: string[]): { host: string; replace: boolean } {
+  if (argv.length === 1) return { host: argv[0]!, replace: false };
+  if (argv.length === 2 && argv[0] === "--replace") return { host: argv[1]!, replace: true };
+  if (argv.length === 2 && argv[1] === "--replace") return { host: argv[0]!, replace: true };
+  throw new Error("Expected one SSH alias and optional --replace flag");
+}
+
 async function connect() {
-  if (process.platform !== "darwin" || process.argv.length !== 3) throw new Error("Expected one SSH alias");
-  const host = process.argv[2]!;
+  if (process.platform !== "darwin") throw new Error("T3 Code SSH connection is supported on macOS only");
+  const { host, replace } = parseArgs(process.argv.slice(2));
   validateSshHost(host);
   const root = agentDeckStateRoot("darwin");
   const path = join(root, "t3code.json");
@@ -28,16 +35,18 @@ async function connect() {
   const saved = config.sshConnections ?? [];
   if (!Array.isArray(saved) || saved.length > 8) throw new Error("Invalid saved connections");
   const connections = saved.map(validateSshConnection);
-  // Reuse an already authenticated session; do not create duplicates on retries.
-  const existing = connections.find((connection) => connection.host === host);
-  if (existing) await t3SshRequest(host, existing, new AbortController().signal);
-  else {
-    if (connections.length >= 8) throw new Error("Connection limit");
+  // Reuse an already authenticated session unless --replace explicitly asks for a fresh one.
+  const existingIndex = connections.findIndex((connection) => connection.host === host);
+  if (existingIndex >= 0 && !replace) {
+    await t3SshRequest(host, connections[existingIndex]!, new AbortController().signal);
+  } else {
+    if (existingIndex < 0 && connections.length >= 8) throw new Error("Connection limit");
     const paired = await t3SshRequest(host, { pair: true }, new AbortController().signal);
     const connection = validateSshConnection({ ...(paired as object), host });
-    if (connections.some((item) => item.environmentId === connection.environmentId))
+    if (connections.some((item, index) => index !== existingIndex && item.environmentId === connection.environmentId))
       throw new Error("Duplicate environment");
-    connections.push(connection);
+    if (existingIndex >= 0) connections[existingIndex] = connection;
+    else connections.push(connection);
   }
   await mkdir(root, { recursive: true, mode: 0o700 });
   const contents = `${JSON.stringify({ ...config, sshConnections: connections })}\n`;

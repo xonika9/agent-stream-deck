@@ -16,27 +16,30 @@ The setup commands below run from a source checkout of this repository with Node
 24 or newer and dependencies installed with `npm ci`. They are setup tools; the
 installed Stream Deck plugin continues polling without that checkout process running.
 
-Start T3 Code normally. Create a one-time pairing credential with its own CLI,
-then pipe the JSON directly into the connector:
+Start T3 Code normally. Issue a long-lived read-only bearer session with its own
+CLI, then pipe the JSON directly into the connector:
 
 ```sh
-t3 auth pairing create --label AgentDeck --json | npm run connect:t3
+t3 auth session issue --scope orchestration:read --ttl 3650d --label AgentDeck --json | npm run connect:t3
 ```
 
 If `t3` is not installed on PATH, use the CLI bundled with the desktop app.
 For the characterized nightly macOS application:
 
 ```sh
-ELECTRON_RUN_AS_NODE=1 '/Applications/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly)' '/Applications/T3 Code (Nightly).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs' auth pairing create --label AgentDeck --json | npm run connect:t3
+ELECTRON_RUN_AS_NODE=1 '/Applications/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly)' '/Applications/T3 Code (Nightly).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs' auth session issue --scope orchestration:read --ttl 3650d --label AgentDeck --json | npm run connect:t3
 ```
 
-Running this command creates a separate T3 client session. The connector
-exchanges the one-time credential for only `orchestration:read`, verifies the
-shell endpoint, and stores the bearer token in the current user's
-`~/Library/Application Support/AgentDeck/t3code.json` with mode `0600`
-(`CodexDeck` until the launcher's `install` step has moved that folder).
-Do not paste credentials into chat or Stream Deck settings. Expired or revoked
-sessions require connecting again. The plugin never issues credentials itself.
+Running this command creates a separate 10-year (`3650d`) T3 bearer session
+scoped strictly to `orchestration:read`. The connector verifies the session
+method and read-only scope against the running server's `/api/auth/session`
+endpoint, verifies the shell endpoint, and stores the bearer token in the
+current user's `~/Library/Application Support/AgentDeck/t3code.json` with mode
+`0600` (`CodexDeck` until the launcher's `install` step has moved that folder).
+Legacy one-time pairing credentials (`t3 auth pairing create`) and previously
+saved sessions remain supported until reconnected. Do not paste credentials into
+chat or Stream Deck settings. Expired or revoked sessions require connecting
+again. The plugin never issues credentials itself.
 
 The adapter reads `~/.t3/userdata/server-runtime.json`, checks that the recorded
 process is alive and its origin matches the connection, and sends only loopback
@@ -48,14 +51,16 @@ folders remain unsupported. Remote Linux T3 servers can be added over SSH as des
 With T3 already running remotely and the SSH host saved in your SSH configuration,
 run `npm run connect:t3:ssh -- <ssh-alias>`. Python 3 must be available on the remote
 host; its existing host key must already be trusted. The connector uses non-interactive
-SSH with strict host-key checking, discovers the already-running T3 executable, and
-creates a separate `orchestration:read` session through its official pairing CLI.
+SSH with strict host-key checking, discovers the already-running T3 executable,
+issues a separate 10-year (`3650d`) `orchestration:read` bearer session through
+`t3 auth session issue`, and verifies its scope against `/api/auth/session` and
+the shell endpoint before saving.
 Both setup commands serialize configuration updates with a user-private lock, so
 concurrent connections cannot overwrite each other. If a setup process is forcibly
 killed, confirm no setup command is running before removing the private
 `t3code-connect.lock` file and retrying. The connector preserves the local connection. Re-running for an already connected alias checks
-and reuses that session. To replace a revoked session, remove only its entry from the
-private `sshConnections` array and reconnect. Up to eight remote connections are supported.
+and reuses that session. To replace an older 30-day or revoked session in place,
+run `npm run connect:t3:ssh -- --replace <ssh-alias>`. Up to eight remote connections are supported.
 
 The plugin polls each saved environment over SSH. Credentials travel through stdin,
 never command arguments, desktop credential decryption, or public HTTP. The remote

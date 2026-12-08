@@ -23,11 +23,10 @@ const T3_REMOTE_SCRIPT = `import json, os, stat, sys, subprocess, urllib.error, 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self, *args): raise ValueError("redirect")
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-def request(path, token=None, body=None):
+def request(path, token=None):
  headers = {"x-t3-orchestration-protocol":"2"}
  if token: headers["Authorization"] = "Bearer " + token
- if body is not None: headers["Content-Type"] = "application/x-www-form-urlencoded"
- with opener.open(urllib.request.Request(origin + path, data=body, headers=headers), timeout=7) as response:
+ with opener.open(urllib.request.Request(origin + path, headers=headers), timeout=7) as response:
   raw = response.read(${MAX_RESPONSE_BYTES + 1})
   if len(raw) > ${MAX_RESPONSE_BYTES}: raise ValueError("size")
   return json.loads(raw)
@@ -50,12 +49,12 @@ try:
   if os.stat(process_dir).st_uid != os.getuid(): raise ValueError("owner")
   executable = os.readlink(process_dir + "/exe")
   if os.path.basename(executable) != "t3": raise ValueError("executable")
-  paired = subprocess.run([executable, "auth", "pairing", "create", "--label", "AgentDeck", "--json"], capture_output=True, timeout=5, check=True)
-  credential = json.loads(paired.stdout)["credential"]
-  body = urllib.parse.urlencode({"grant_type":"urn:ietf:params:oauth:grant-type:token-exchange", "subject_token":credential, "subject_token_type":"urn:t3:params:oauth:token-type:environment-bootstrap", "requested_token_type":"urn:ietf:params:oauth:token-type:access_token", "scope":"orchestration:read", "client_label":"AgentDeck", "client_device_type":"desktop", "client_os":"macOS"}).encode()
-  session = request("/oauth/token", body=body)
-  if session["token_type"] != "Bearer" or session["scope"] != "orchestration:read": raise ValueError("scope")
-  token = session["access_token"]
+  issued = subprocess.run([executable, "auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "3650d", "--label", "AgentDeck", "--json"], capture_output=True, timeout=5, check=True)
+  session = json.loads(issued.stdout)
+  if session.get("method") != "bearer-access-token" or session.get("scopes") != ["orchestration:read"]: raise ValueError("scope")
+  token = session["token"]
+  verified = request("/api/auth/session", token=token)
+  if not verified.get("authenticated") or verified.get("sessionMethod") != "bearer-access-token" or verified.get("scopes") != ["orchestration:read"]: raise ValueError("scope")
   read_shell(token, data["observedAt"])
   print(json.dumps({"environmentId":identity, "token":token}))
  else:

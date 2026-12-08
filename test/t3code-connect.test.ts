@@ -83,6 +83,98 @@ test("T3 connector requests only read access, saves a protected token, and never
   }
 });
 
+test("T3 connector accepts a pre-issued read-only bearer session and rejects broader scopes", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), "deck-t3-session-"));
+  let serverScopes: string[] = ["orchestration:read"];
+  const server = createServer((request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/auth/session") {
+      assert.equal(request.headers.authorization, "Bearer session-fixture");
+      response.end(
+        JSON.stringify({
+          authenticated: true,
+          sessionMethod: "bearer-access-token",
+          scopes: serverScopes,
+          expiresAt: "2036-12-05T08:41:20.750Z",
+        }),
+      );
+    } else {
+      assert.equal(request.url, "/api/orchestration/shell");
+      assert.equal(request.headers.authorization, "Bearer session-fixture");
+      assert.equal(request.headers["x-t3-orchestration-protocol"], "2");
+      response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const run = (input: string) =>
+    new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [connector.pathname], {
+        env: { ...process.env, HOME: home },
+        stdio: "pipe",
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, output }));
+      child.stdin.end(input);
+    });
+  try {
+    await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+    await writeFile(
+      join(home, ".t3", "userdata", "server-runtime.json"),
+      JSON.stringify({ version: 1, origin, pid: process.pid }),
+    );
+    const issued = {
+      sessionId: "fixture-session-id",
+      token: "session-fixture",
+      method: "bearer-access-token",
+      scopes: ["orchestration:read"],
+      expiresAt: "2036-12-05T08:41:20.750Z",
+    };
+    const result = await run(JSON.stringify(issued));
+    assert.equal(result.code, 0, result.output);
+    assert.match(result.output, /T3 Code connected/u);
+    assert.doesNotMatch(result.output, /session-fixture/u);
+    const configPath = join(home, "Library", "Application Support", "AgentDeck", "t3code.json");
+    const saved = await readFile(configPath, "utf8");
+    assert.deepEqual(JSON.parse(saved), { origin, token: "session-fixture" });
+    assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+
+    // Reject broader scopes in stdin JSON before contacting the server.
+    const broadStdin = await run(
+      JSON.stringify({
+        ...issued,
+        token: "broad-stdin-token",
+        scopes: ["orchestration:read", "orchestration:operate"],
+      }),
+    );
+    assert.equal(broadStdin.code, 1);
+    assert.doesNotMatch(broadStdin.output, /broad-stdin-token/u);
+    assert.equal(await readFile(configPath, "utf8"), saved);
+
+    // Reject a token when the live server reports broader scopes than stdin claimed.
+    serverScopes = ["orchestration:read", "settings:write"];
+    const broadServer = await run(JSON.stringify(issued));
+    assert.equal(broadServer.code, 1);
+    assert.doesNotMatch(broadServer.output, /session-fixture/u);
+    assert.equal(await readFile(configPath, "utf8"), saved);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("T3 SSH monitoring rejects command syntax and SSH options before starting a connection", async () => {
   const { t3SshRequest, validateSshConnection } = await import("#t3code");
   for (const host of ["-oProxyCommand=command", "host;command", "host\ncommand", "ssh user@host", "$(command)"]) {
