@@ -58,8 +58,8 @@ Shared defaults from the `x9-context-files-generator` template. Repository-speci
 
 ### Local
 
-- `PRODUCT.md` — product scope; `docs/ARCHITECTURE.md` — module responsibilities and import boundaries; `CONTRIBUTING.md`, `SECURITY.md`, and `TESTING.md` — contribution, security, and testing contracts.
-- `docs/plans/` and `docs/maintenance/` (excluding `docs/maintenance/performance/`) — historical plans, audits, and delivery evidence, not current specifications.
+- `PRODUCT.md` — product scope.
+- Completed plans in `docs/plans/` and audits/evidence in `docs/maintenance/` (excluding `docs/maintenance/performance/`) are historical; an accepted plan for a stage in progress is that stage's contract, and proposal documents remain unapproved until accepted.
 <!-- x9-context-files-generator:sources-of-truth:end -->
 
 <!-- x9-context-files-generator:documentation:start -->
