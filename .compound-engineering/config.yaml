@@ -1,0 +1,26 @@
+autonomous_profile: hands-off
+autonomous_motions: [main-red, bugs, backlog, stack, security, climb, create]
+autonomous_landing: direct
+autonomous_ci: if-running
+autonomous_trusted_authors:
+  - xonika9
+autonomous_checks:
+  - { run: "[ -d node_modules ] || npm ci" }
+  - { run: "npm run lint" }
+  - { run: "npm run check:boundaries" }
+  - { run: "npm run check" }
+  - { run: "npm run check:version" }
+  - { run: "npm test" }
+  - { run: "npm run validate" }
+autonomous_judges:
+  - biome.json
+  - tsconfig.json
+autonomous_landing_steps:
+  - Report automated, live-app, and physical-device validation separately; never describe fixture, compile, build, or package validation as physical-device testing
+  - Update compatibility notes when renderer integration behavior changes
+autonomous_rules:
+  - Develop primarily for Mac and preserve standalone Windows installation, startup, existing actions, local OpenCode, and saved Fedora SSH connections
+  - Do not reintroduce the iPhone app or separate Codex relay, remove supported functions, add hotkey or task-database fallbacks to the native bridge, or change read-only usage actions without a separate decision
+  - Keep the Codex Chrome DevTools endpoint bound to loopback and never commit proprietary OpenAI or Elgato assets, private runtime state, logs, tokens, or release bundles
+  - Never weaken an assertion, add a skip, or delete a test only to get green
+autonomous_open_pr_cap: 5
