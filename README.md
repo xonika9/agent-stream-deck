@@ -44,7 +44,7 @@ Choose the global task sources in any **Agent** action's Stream Deck property in
 
 Completed or failed results leave the queue when the source reports them viewed or when their key is pressed. OpenCode results, and T3 Code results that were never opened or were delegated by an agent, also leave after five minutes; results in T3 Code conversations you have opened before wait until you read or settle them. A newer result from the same conversation can appear again. T3 acknowledgements remain local to the plugin; OpenCode also attempts to report the result viewed through its supported API. With both sources selected, OpenCode sessions started by T3 Code appear only through T3 Code.
 
-T3 setup runs from a source checkout with Node.js 24 or newer and `npm ci`. It creates a separate read-only session; follow the [connection guide](docs/T3CODE_COMPATIBILITY.md) for local pairing or `npm run connect:t3:ssh -- <ssh-alias>`. The installed plugin then polls without a checkout process running. Native Micro action, joystick, encoder, reasoning, and new-task controls apply to Codex.
+T3 setup runs from a source checkout with Node.js 24 or newer and `npm ci`. It creates a separate read-only session; follow the [connection guide](docs/T3CODE_COMPATIBILITY.md) for local connection or `npm run connect:t3:ssh -- <ssh-alias>`. The installed plugin then polls without a checkout process running. Native Micro action, joystick, encoder, reasoning, and new-task controls apply to Codex.
 
 ## Requirements
 
@@ -203,6 +203,7 @@ npm ci
 npm run lint
 npm run check:boundaries
 npm run check
+npm run check:version
 npm test
 npm run validate
 npm run pack
@@ -224,7 +225,7 @@ number starting at 1. The same string is used in `package.json`,
 keep their numbers. `npm run release:prepare -- --next-version` prints the next
 number from the fetched tags.
 
-Nothing is published automatically. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Nothing is published automatically. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
 ## Acknowledgements
 
