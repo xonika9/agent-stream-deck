@@ -1,6 +1,6 @@
 # Release gate
 
-Run from the repository root with Node.js 24 or newer:
+Run from the repository root with Node.js 24 or newer. `release:prepare` rebuilds `dist/com.xonika9.codex-deck.sdPlugin` and clears its logs; when that directory is linked to the live Stream Deck plugin, follow the isolated-copy rule in `AGENTS.md` and take every `outputs/release-vYY.M.D.N/` path below, including the publishing assets, from that copy.
 
 ```bash
 npm ci
@@ -34,6 +34,6 @@ When preparing on macOS or including a supplied macOS archive, also run:
 unzip -t outputs/release-vYY.M.D.N/agent-deck-launcher-macos-vYY.M.D.N.zip
 ```
 
-The macOS archive must be built on macOS, or supplied from a macOS build, because executable modes are part of that artifact's contract. The iPhone product and its source have been removed in 2.0.0. Do not require an iOS build for that deletion; validate absence from maintained entry points and release artifacts.
+The macOS archive must be built on macOS, or supplied from a macOS build, because executable modes are part of that artifact's contract.
 
 Record each command and result. A missing executable, dependency, credential, artifact, or permission blocks the gate; do not silently skip it.
