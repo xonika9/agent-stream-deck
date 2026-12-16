@@ -1,8 +1,28 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { createServer } from "node:net";
+import { Readable } from "node:stream";
 import nodeTest, { type TestContext } from "node:test";
 import { setImmediate as yieldIO } from "node:timers/promises";
-import { OpenCodeCollector, type OpenCodeCollectorDependencies, type OpenCodeProcess } from "#opencode";
-import { findOrphanedTunnels, sshCommonArgs, sshTunnelArgs, TUNNEL_FORWARD_PLACEHOLDER } from "../src/opencode/ssh.js";
+import type { CodexHost } from "#agents";
+import {
+  OpenCodeCollector,
+  type OpenCodeCollectorDependencies,
+  type OpenCodeProcess,
+  OpenCodeSource,
+  openCodeTaskSlot,
+} from "#opencode";
+import { AuthenticatedOpenCodeClient } from "../src/opencode/client.js";
+import {
+  findOrphanedTunnels,
+  spawnProcess,
+  sshCommonArgs,
+  sshTunnelArgs,
+  TUNNEL_FORWARD_PLACEHOLDER,
+  waitForLoopbackPort,
+} from "../src/opencode/ssh.js";
 
 // OpenCode collection is macOS-only (`shouldCollectOpenCode` returns false on Windows), so its tests skip there.
 const OPENCODE_PLATFORM_SKIP = process.platform === "win32" ? "OpenCode collection runs only on macOS" : false;
@@ -23,6 +43,7 @@ type CapturedRequest = {
   authorization?: string;
   contentType?: string;
   body?: string;
+  signal?: AbortSignal;
 };
 type RouteEntry = Response | ((request: CapturedRequest) => Response | Promise<Response>);
 
@@ -105,6 +126,7 @@ function fixture(input: {
         authorization: headers.get("authorization") ?? undefined,
         contentType: headers.get("content-type") ?? undefined,
         body: typeof init?.body === "string" ? init.body : undefined,
+        signal: init?.signal ?? undefined,
       };
       requests.push(request);
       const parsed = new URL(url);
@@ -167,6 +189,123 @@ function basicRoutes(now = 1_000_000): Record<string, RouteEntry> {
 async function startAndRefresh(collector: OpenCodeCollector) {
   await collector.start();
   return collector.refresh();
+}
+
+test("releases response bodies rejected by malformed or oversized length headers", async () => {
+  for (const length of ["12x", "9"]) {
+    let cancels = 0;
+    let pulls = 0;
+    const setup = fixture({});
+    setup.dependencies.fetch = async () =>
+      new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              pulls++;
+              controller.enqueue(new Uint8Array([123]));
+            },
+            cancel() {
+              cancels++;
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        { headers: { "content-length": length } },
+      );
+    const client = new AuthenticatedOpenCodeClient(setup.dependencies);
+    await assert.rejects(
+      client.fetchResponse("http://127.0.0.1:4096", "/probe", undefined, 8),
+      /response-size/u,
+      length,
+    );
+    await yieldIO();
+    assert.equal(cancels, 1, length);
+    assert.equal(pulls, 0, `${length} does not consume a body byte`);
+  }
+});
+
+test("streams valid chunked responses and cancels bodies that overflow during streaming", async () => {
+  const setup = fixture({});
+  const client = new AuthenticatedOpenCodeClient(setup.dependencies);
+  const chunks = ["abc", "def"];
+  let index = 0;
+  let cancels = 0;
+  setup.dependencies.fetch = async () =>
+    new Response(
+      new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (index < chunks.length) controller.enqueue(new TextEncoder().encode(chunks[index++]!));
+            else controller.close();
+          },
+          cancel() {
+            cancels++;
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+      { headers: { "transfer-encoding": "chunked" } },
+    );
+  assert.deepEqual(await client.fetchResponse("http://127.0.0.1:4096", "/probe", undefined, 6), {
+    status: 200,
+    body: "abcdef",
+  });
+  assert.equal(cancels, 0);
+
+  let pulls = 0;
+  let overflowCancels = 0;
+  setup.dependencies.fetch = async () =>
+    new Response(
+      new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            pulls++;
+            controller.enqueue(new TextEncoder().encode("abcde"));
+          },
+          cancel() {
+            overflowCancels++;
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+    );
+  await assert.rejects(client.fetchResponse("http://127.0.0.1:4096", "/probe", undefined, 8), /response-size/u);
+  await yieldIO();
+  assert.equal(overflowCancels, 1);
+  assert.equal(pulls, 2, "streamed overflow stops without reading another chunk");
+});
+
+async function beforeDeadline<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("deadline")), milliseconds);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function pendingReadinessProbe(
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  onFinish: () => void,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let timer: NodeJS.Timeout | undefined;
+    const finish = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve(false);
+      onFinish();
+    };
+    timer = setTimeout(finish, timeoutMs);
+    if (signal?.aborted) finish();
+    else signal?.addEventListener("abort", finish, { once: true });
+  });
 }
 
 test("shares pending ancestor reads only within one connection refresh and retries changed or failed data", async () => {
@@ -243,6 +382,74 @@ test("shares pending ancestor reads only within one connection refresh and retri
     assert.equal(parentReads().length, 8);
   } finally {
     await collector.stop();
+  }
+});
+
+test("rejects a mismatched ancestor session identity without affecting a sibling connection", async () => {
+  for (const mismatchedId of ["ses_other", "SES_PARENT"]) {
+    const now = 1_000_000;
+    let mismatched = true;
+    const routes = basicRoutes(now);
+    routes["/api/permission/request"] = response({ data: [{ sessionID: "ses_child" }] });
+    routes["/api/session?parentID=null&order=desc&limit=100"] = response({ data: [], cursor: {} });
+    routes["/api/session/ses_child"] = response({ data: session("ses_child", now, { parentID: "ses_parent" }) });
+    routes["127.0.0.1:4096/api/session/ses_parent"] = () =>
+      response({ data: session(mismatched ? mismatchedId : "ses_parent", now, { title: "Shared ancestor" }) });
+    routes["/api/session/ses_parent"] = response({ data: session("ses_parent", now, { title: "Shared ancestor" }) });
+    const setup = fixture({
+      now,
+      files: {
+        [`${STATE}/service.one.json`]: { body: localRegistration({ id: "one" }) },
+        [`${STATE}/service.two.json`]: { body: localRegistration({ id: "two", url: "http://127.0.0.1:4097" }) },
+      },
+      routes,
+    });
+    const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+    try {
+      const first = await startAndRefresh(collector);
+      assert.equal(first.connections.length, 2, mismatchedId);
+      assert.equal(
+        first.connections.some((connection) => connection.tasks.some((task) => task.sessionId === mismatchedId)),
+        false,
+        mismatchedId,
+      );
+      assert.deepEqual(
+        first.connections
+          .map(
+            (connection) => [connection.health, connection.tasks.map((task) => [task.sessionId, task.status])] as const,
+          )
+          .sort((left, right) => left[0].localeCompare(right[0])),
+        [
+          ["ready", [["ses_parent", "attention"]]],
+          ["unavailable", []],
+        ],
+        mismatchedId,
+      );
+      assert.equal(
+        new Set(
+          setup.requests
+            .filter((request) => new URL(request.url).pathname === "/api/session/ses_parent")
+            .map((request) => new URL(request.url).port),
+        ).size,
+        2,
+        mismatchedId,
+      );
+      mismatched = false;
+      const recovered = await collector.refresh();
+      assert.deepEqual(
+        recovered.connections.map((connection) => [
+          connection.health,
+          connection.tasks.map((task) => [task.sessionId, task.status]),
+        ]),
+        [
+          ["ready", [["ses_parent", "attention"]]],
+          ["ready", [["ses_parent", "attention"]]],
+        ],
+        mismatchedId,
+      );
+    } finally {
+      await collector.stop();
+    }
   }
 });
 
@@ -695,6 +902,136 @@ test("publishes the acknowledged terminal revision through the official session 
   assert.deepEqual(collector.snapshot().connections[0]!.tasks, []);
 });
 
+test("cancels a pending view post when its connection retires and keeps the acknowledgement dismissed", async () => {
+  const now = 3_000_000;
+  const idleA = now - 500;
+  const idleB = now - 600;
+  const routes: Record<string, RouteEntry> = {};
+  for (const [port, pid, sessionId, idle] of [
+    [4101, 101, "ses_a", idleA],
+    [4102, 102, "ses_b", idleB],
+  ] as const) {
+    const prefix = `127.0.0.1:${port}`;
+    routes[`${prefix}/api/info`] = ({ authorization }) =>
+      authorization ? response({ version: "2.0.10", pid }) : response({}, 401);
+    routes[`${prefix}/api/session/active`] = response({ data: {} });
+    routes[`${prefix}/api/permission/request`] = response({ data: [] });
+    routes[`${prefix}/api/form`] = response({ data: [] });
+    routes[`${prefix}/api/session?parentID=null&order=desc&limit=100`] = response({
+      data: [session(sessionId, idle, { outcome: "succeeded", idle })],
+      cursor: {},
+    });
+  }
+  const signals = new Map<string, AbortSignal | undefined>();
+  let arriveA!: () => void;
+  let arriveB!: () => void;
+  const arrivedA = new Promise<void>((resolve) => {
+    arriveA = resolve;
+  });
+  const arrivedB = new Promise<void>((resolve) => {
+    arriveB = resolve;
+  });
+  let releaseB = () => {};
+  routes["127.0.0.1:4101/api/session/ses_a/view"] = (request) => {
+    signals.set("a", request.signal);
+    arriveA();
+    assert.equal(request.method, "POST");
+    assert.equal(request.authorization, `Basic ${Buffer.from("opencode:a-password").toString("base64")}`);
+    assert.deepEqual(JSON.parse(request.body ?? "null"), { idle: idleA });
+    return new Promise<Response>((_, reject) => {
+      const abort = () => reject(new Error("aborted"));
+      if (request.signal?.aborted) abort();
+      else request.signal?.addEventListener("abort", abort, { once: true });
+    });
+  };
+  routes["127.0.0.1:4102/api/session/ses_b/view"] = (request) => {
+    signals.set("b", request.signal);
+    arriveB();
+    assert.equal(request.authorization, `Basic ${Buffer.from("opencode:b-password").toString("base64")}`);
+    assert.deepEqual(JSON.parse(request.body ?? "null"), { idle: idleB });
+    return new Promise<Response>((resolve) => {
+      releaseB = () => resolve(new Response(null, { status: 204 }));
+    });
+  };
+  const files: Record<string, FileEntry> = {
+    [`${STATE}/service-a.json`]: {
+      body: localRegistration({
+        id: "a",
+        url: "http://127.0.0.1:4101",
+        password: "a-password",
+        version: "2.0.10",
+        pid: 101,
+      }),
+    },
+    [`${STATE}/service-b.json`]: {
+      body: localRegistration({
+        id: "b",
+        url: "http://127.0.0.1:4102",
+        password: "b-password",
+        version: "2.0.10",
+        pid: 102,
+      }),
+    },
+  };
+  const setup = fixture({ now, files, routes });
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  let pendingA: Promise<boolean> | undefined;
+  let pendingB: Promise<boolean> | undefined;
+  try {
+    const first = await startAndRefresh(collector);
+    const taskA = first.connections
+      .flatMap((connection) => connection.tasks)
+      .find((task) => task.sessionId === "ses_a")!;
+    const taskB = first.connections
+      .flatMap((connection) => connection.tasks)
+      .find((task) => task.sessionId === "ses_b")!;
+    assert.equal(collector.acknowledgeTask(taskA.connectionId, taskA.sessionId, taskA.terminalAt!), true);
+    assert.equal(collector.acknowledgeTask(taskB.connectionId, taskB.sessionId, taskB.terminalAt!), true);
+    pendingA = collector.publishTaskViewed(taskA.connectionId, taskA.sessionId);
+    pendingB = collector.publishTaskViewed(taskB.connectionId, taskB.sessionId);
+    await Promise.all([arrivedA, arrivedB]);
+    assert.equal(signals.get("a")?.aborted, false);
+    assert.equal(signals.get("b")?.aborted, false);
+
+    files[`${STATE}/service-a.json`]!.body = localRegistration({
+      id: "a",
+      url: "http://127.0.0.1:4101",
+      password: "a-rotated",
+      version: "2.0.10",
+      pid: 101,
+    });
+    const after = await collector.refresh();
+    assert.equal(signals.get("a")?.aborted, true);
+    assert.equal(signals.get("b")?.aborted, false);
+    assert.equal(await pendingA, false);
+    assert.deepEqual(
+      after.connections.map((connection) => [connection.health, connection.tasks]),
+      [
+        ["ready", []],
+        ["ready", []],
+      ],
+    );
+
+    releaseB();
+    assert.equal(await pendingB, true);
+    assert.equal(signals.get("b")?.aborted, false);
+    assert.equal(
+      setup.requests.filter((request) => request.url === "http://127.0.0.1:4101/api/session/ses_a/view").length,
+      1,
+    );
+    assert.equal(
+      collector
+        .snapshot()
+        .connections.some((connection) => connection.tasks.some((task) => task.sessionId === "ses_a")),
+      false,
+    );
+  } finally {
+    releaseB();
+    await collector.stop();
+    await Promise.allSettled([pendingA, pendingB]);
+  }
+});
+
 test("keeps the local acknowledgement when the session view route is unavailable", async () => {
   const now = 3_000_000;
   const idle = now - 1_000;
@@ -782,6 +1119,113 @@ test("does not acknowledge a newer terminal revision through a stale displayed a
     [current.terminalAt],
   );
   await collector.stop();
+});
+
+test("a delayed working press leaves a same-time completion unviewed until that completion is pressed", async () => {
+  const now = 3_000_000;
+  const created = now - 1_100;
+  const updated = now - 1_000;
+  const routes = basicRoutes(now);
+  routes["/api/session/active"] = response({ data: { ses_switch: { type: "running" } } });
+  routes["/api/session?parentID=null&order=desc&limit=100"] = response({
+    data: [session("ses_switch", updated)],
+    cursor: {},
+  });
+  const views: unknown[] = [];
+  routes["/api/session/ses_switch/view"] = (request) => {
+    views.push(JSON.parse(request.body ?? "null"));
+    return new Response(null, { status: 204 });
+  };
+  const setup = fixture({
+    now,
+    files: { [`${STATE}/service.json`]: { body: localRegistration() } },
+    routes,
+  });
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  const host: CodexHost = { hostId: "fixture-host", hostName: "Fixture host", platform: "darwin" };
+  let releaseForeground!: () => void;
+  const foregroundGate = new Promise<void>((resolve) => {
+    releaseForeground = resolve;
+  });
+  let foregrounds = 0;
+  const source = new OpenCodeSource(
+    () => {},
+    async () => {
+      foregrounds++;
+      await foregroundGate;
+    },
+  );
+  source.openCodeCollector = collector;
+  try {
+    const first = await startAndRefresh(collector);
+    const working = first.connections[0]!.tasks[0]!;
+    assert.equal(working.status, "working");
+    const workingSlot = openCodeTaskSlot(working, 0, first.observedAt, host);
+    assert.equal(workingSlot.activityAt, created);
+
+    const press = source.open(workingSlot, new AbortController().signal);
+    assert.equal(foregrounds, 1, "a valid working press still foregrounds OpenCode");
+
+    routes["/api/session/active"] = response({ data: {} });
+    routes["/api/session?parentID=null&order=desc&limit=100"] = response({
+      data: [session("ses_switch", updated, { outcome: "succeeded", idle: created })],
+      cursor: {},
+    });
+    const refreshed = await collector.refresh();
+    const terminal = refreshed.connections[0]!.tasks[0]!;
+    assert.equal(terminal.status, "complete");
+    assert.equal(terminal.terminalAt, created);
+    assert.equal(terminal.terminalAt, workingSlot.activityAt);
+
+    releaseForeground();
+    assert.equal(await press, false);
+    assert.deepEqual(
+      collector.snapshot().connections[0]!.tasks.map((task) => [task.sessionId, task.status, task.terminalAt]),
+      [["ses_switch", "complete", created]],
+      "the completion remains after the delayed working press",
+    );
+    assert.deepEqual(views, []);
+    assert.equal(
+      setup.requests.some((request) => new URL(request.url).pathname.endsWith("/view")),
+      false,
+    );
+
+    const terminalSlot = openCodeTaskSlot(terminal, 0, refreshed.observedAt, host);
+    assert.equal(await source.open(terminalSlot, new AbortController().signal), true);
+    for (let attempt = 0; attempt < 100 && views.length === 0; attempt++) await yieldIO();
+    assert.deepEqual(views, [{ idle: created }]);
+    assert.deepEqual(collector.snapshot().connections[0]!.tasks, []);
+    assert.equal(setup.requests.filter((request) => new URL(request.url).pathname.endsWith("/view")).length, 1);
+  } finally {
+    releaseForeground();
+    await collector.stop();
+  }
+});
+
+test("an already aborted OpenCode open does not foreground", async () => {
+  let foregrounds = 0;
+  const source = new OpenCodeSource(
+    () => {},
+    async () => {
+      foregrounds++;
+    },
+  );
+  const host: CodexHost = { hostId: "fixture-host", hostName: "Fixture host", platform: "darwin" };
+  const slot = openCodeTaskSlot(
+    {
+      source: "opencode",
+      connectionId: "opaque-connection",
+      sessionId: "opaque-session",
+      label: "Task",
+      status: "complete",
+      terminalAt: 100,
+    },
+    0,
+    100,
+    host,
+  );
+  assert.equal(await source.open(slot, AbortSignal.abort()), false);
+  assert.equal(foregrounds, 0);
 });
 
 test("keeps a healthy connection visible when another connection fails", async () => {
@@ -917,6 +1361,188 @@ test("discovers a CLI-managed SSH service through bounded pair output", async ()
   assert.match(discoveryInput, /\/api\/info/u);
 });
 
+test("cancels tunnel readiness when the owned tunnel exits early without authenticating", async () => {
+  let resolveExit!: (code: number | null) => void;
+  const tunnel: OpenCodeProcess = {
+    pid: 7302,
+    stdout: "",
+    stderr: "",
+    exited: new Promise((resolve) => {
+      resolveExit = resolve;
+    }),
+    write() {},
+    end() {},
+    kill() {},
+  };
+  const setup = fixture({
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes: basicRoutes(),
+    processes: [sshProcesses(7301, 7302)[0]!, tunnel],
+  });
+  let probes = 0;
+  let probeStarted!: () => void;
+  const probing = new Promise<void>((resolve) => {
+    probeStarted = resolve;
+  });
+  setup.dependencies.waitForLoopbackPort = (_port, timeoutMs, signal) => {
+    probes++;
+    probeStarted();
+    return pendingReadinessProbe(timeoutMs, signal, () => undefined);
+  };
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const starting = collector.start();
+    await probing;
+    assert.equal(probes, 1);
+    const refreshed = collector.refresh();
+    const began = Date.now();
+    resolveExit(255);
+    const snapshot = await beforeDeadline(refreshed, 1_000);
+    assert.ok(Date.now() - began < 1_000, "readiness settled before the five-second startup deadline");
+    assert.equal(snapshot.connections[0]?.health, "unavailable");
+    assert.equal(setup.requests.length, 0, "no authentication after the tunnel exits");
+    assert.equal(probes, 1, "no later readiness probe after settlement");
+    assert.deepEqual(setup.terminated, [7302]);
+    await starting;
+  } finally {
+    resolveExit(255);
+    await collector.stop();
+  }
+});
+
+test("cancels a pending tunnel readiness probe when its environment retires", async () => {
+  for (const mode of ["stop", "settings"] as const) {
+    let resolveExit!: (code: number | null) => void;
+    const tunnel: OpenCodeProcess = {
+      pid: 7312,
+      stdout: "",
+      stderr: "",
+      exited: new Promise((resolve) => {
+        resolveExit = resolve;
+      }),
+      write() {},
+      end() {},
+      kill() {},
+    };
+    const files: Record<string, FileEntry> = {
+      [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } },
+    };
+    const setup = fixture({
+      files,
+      routes: basicRoutes(),
+      processes: [sshProcesses(7311, 7312)[0]!, tunnel],
+    });
+    let probes = 0;
+    let probeStarted!: () => void;
+    const probing = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let probeFinished!: () => void;
+    const probeSettled = new Promise<void>((resolve) => {
+      probeFinished = resolve;
+    });
+    setup.dependencies.waitForLoopbackPort = (_port, timeoutMs, signal) => {
+      probes++;
+      probeStarted();
+      return pendingReadinessProbe(timeoutMs, signal, probeFinished);
+    };
+    const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+    try {
+      const starting = collector.start();
+      await probing;
+      assert.equal(probes, 1, mode);
+      const began = Date.now();
+      let settled: Promise<unknown>;
+      if (mode === "stop") {
+        settled = collector.stop();
+      } else {
+        files[SETTINGS]!.body = { "ssh.servers": [] };
+        settled = collector.refresh();
+      }
+      await beforeDeadline(Promise.all([settled, probeSettled]), 1_000);
+      assert.ok(Date.now() - began < 1_000, mode);
+      assert.equal(setup.requests.length, 0, mode);
+      assert.equal(probes, 1, mode);
+      assert.deepEqual(setup.terminated, [7312], mode);
+      await starting;
+    } finally {
+      resolveExit(255);
+      await collector.stop();
+    }
+  }
+});
+
+test("waitForLoopbackPort releases its active probe and pending delay when aborted", async () => {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (typeof address !== "object" || !address) throw new Error("loopback address");
+  const port = address.port;
+  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  const controller = new AbortController();
+  const waiting = waitForLoopbackPort(port, 5_000, controller.signal);
+  controller.abort();
+  assert.equal(await beforeDeadline(waiting, 1_000), false);
+});
+
+test("keeps the full startup budget for a living tunnel and authenticates after readiness", async () => {
+  const tunnel: OpenCodeProcess = {
+    pid: 7402,
+    stdout: "",
+    stderr: "",
+    exited: new Promise(() => undefined),
+    write() {},
+    end() {},
+    kill() {},
+  };
+  const routes = basicRoutes();
+  routes["/api/info"] = ({ authorization }) =>
+    authorization ? response({ version: "2.0.5", pid: 77 }) : response({}, 401);
+  const setup = fixture({
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes,
+    processes: [sshProcesses(7401, 7402)[0]!, tunnel],
+  });
+  let seenTimeout: number | undefined;
+  let seenSignal: AbortSignal | undefined;
+  let resolveProbe!: (ready: boolean) => void;
+  let probeStarted!: () => void;
+  const probing = new Promise<void>((resolve) => {
+    probeStarted = resolve;
+  });
+  setup.dependencies.waitForLoopbackPort = (_port, timeoutMs, signal) => {
+    seenTimeout = timeoutMs;
+    seenSignal = signal;
+    return new Promise<boolean>((resolve) => {
+      resolveProbe = resolve;
+      probeStarted();
+    });
+  };
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const starting = collector.start();
+    await probing;
+    assert.equal(seenTimeout, 5_000);
+    assert.equal(seenSignal?.aborted, false);
+    assert.equal(setup.requests.length, 0, "no authentication before the tunnel is ready");
+    const refreshed = collector.refresh();
+    resolveProbe(true);
+    const snapshot = await beforeDeadline(refreshed, 1_000);
+    assert.equal(snapshot.connections[0]?.health, "ready");
+    assert.deepEqual(
+      setup.requests
+        .filter((request) => new URL(request.url).pathname === "/api/info")
+        .map((request) => request.authorization === undefined),
+      [true, false, false],
+    );
+    assert.equal(seenSignal?.aborted, false);
+    await starting;
+  } finally {
+    resolveProbe(true);
+    await collector.stop();
+  }
+});
+
 test("stop tears down every SSH process group", async () => {
   let tunnelKilled = false;
   const discovery: OpenCodeProcess = {
@@ -988,6 +1614,256 @@ function sshProcesses(discoveryPid: number, tunnelPid: number, servicePid = 77):
     { pid: tunnelPid, stdout: "", stderr: "", exited: new Promise(() => undefined), write() {}, end() {}, kill() {} },
   ];
 }
+
+test("contains two deterministic stdin error events on a fake spawned discovery without leaking secrets", async (context) => {
+  const remotePassword = "private-fake-ssh-password";
+  const discoveryOutput = `OPENCODE_SERVICE_STATUS=http://0.0.0.0:4096\nOPENCODE_REGISTRATION_BEGIN\n${JSON.stringify(localRegistration({ url: "http://0.0.0.0:4096", password: remotePassword, pid: 77 }))}\nOPENCODE_REGISTRATION_END\n`;
+  const routes = basicRoutes();
+  routes["127.0.0.1:43123/api/info"] = ({ authorization }) =>
+    authorization ? response({ version: "2.0.5", pid: 77 }) : response({}, 401);
+  const setup = fixture({
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes,
+  });
+  setup.dependencies.spawn = spawnProcess;
+  let spawnCount = 0;
+  let stdinErrorsEmitted = 0;
+  const writes: string[] = [];
+  const spawned: string[] = [];
+  context.mock.method(childProcess, "spawn", ((command: string, args: string[]) => {
+    spawnCount++;
+    const discovery = spawnCount === 1;
+    spawned.push(command, ...args);
+    const stdin = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      writable: true,
+      write(data: string, callback?: (error?: Error | null) => void) {
+        writes.push(String(data));
+        if (discovery) {
+          queueMicrotask(() => {
+            for (let index = 0; index < 2; index++) {
+              stdinErrorsEmitted++;
+              const error = Object.assign(new Error(`write EPIPE ${remotePassword}`), { code: "EPIPE" });
+              stdin.emit("error", error);
+            }
+            callback?.(null);
+          });
+        } else callback?.(null);
+        return false;
+      },
+      end(callback?: () => void) {
+        callback?.();
+        return stdin;
+      },
+    });
+    const child = Object.assign(new EventEmitter(), {
+      pid: discovery ? 7301 : 7302,
+      stdin,
+      stdout: Readable.from(discovery ? [Buffer.from(discoveryOutput)] : []),
+      stderr: Readable.from([]),
+      kill() {
+        return true;
+      },
+    });
+    queueMicrotask(() => {
+      child.emit("spawn");
+      if (discovery) setImmediate(() => child.emit("close", 0));
+    });
+    return child;
+  }) as never);
+  syncBuiltinESMExports();
+  const uncaught: unknown[] = [];
+  const onUncaught = (error: unknown) => {
+    uncaught.push(error);
+  };
+  process.on("uncaughtException", onUncaught);
+  try {
+    const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+    try {
+      const snapshot = await startAndRefresh(collector);
+      await yieldIO();
+      assert.equal(spawnCount, 2);
+      assert.equal(stdinErrorsEmitted, 2);
+      assert.equal(
+        writes.some((value) => value.includes(remotePassword)),
+        false,
+      );
+      assert.equal(
+        spawned.some((value) => value.includes(remotePassword)),
+        false,
+      );
+      assert.deepEqual(
+        snapshot.connections.map((connection) => connection.health),
+        ["ready"],
+      );
+      assert.equal(JSON.stringify(snapshot).includes(remotePassword), false);
+      assert.deepEqual(uncaught, []);
+    } finally {
+      await collector.stop();
+    }
+  } finally {
+    process.off("uncaughtException", onUncaught);
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("contains failed discovery stdin writes within that SSH connection", async () => {
+  const remotePassword = "private-failed-write-password";
+  const routes = basicRoutes();
+  routes["127.0.0.1:43123/api/info"] = ({ authorization }) =>
+    authorization ? response({ version: "2.0.5", pid: 77 }) : response({}, 401);
+  const discovery = sshProcesses(7311, 7312)[0]!;
+  discovery.write = () => {
+    throw new Error(`stdin closed ${remotePassword}`);
+  };
+  const tunnel = sshProcesses(7311, 7312)[1]!;
+  const setup = fixture({
+    files: {
+      [`${STATE}/service.json`]: { body: localRegistration() },
+      [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } },
+    },
+    routes,
+    processes: [discovery, tunnel],
+  });
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const snapshot = await startAndRefresh(collector);
+    assert.deepEqual(snapshot.connections.map((connection) => connection.health).sort(), ["ready", "unavailable"]);
+    assert.deepEqual(setup.terminated, [7311]);
+    assert.equal(setup.spawnCalls.length, 1);
+    assert.equal(JSON.stringify(snapshot).includes(remotePassword), false);
+  } finally {
+    await collector.stop();
+  }
+});
+
+function backpressuredTunnelOutput(
+  marker: string,
+  onChunk: () => void,
+  onComplete: () => void,
+): AsyncIterable<Uint8Array> {
+  return {
+    [Symbol.asyncIterator]() {
+      let sent = 0;
+      return {
+        async next() {
+          if (sent < 4) {
+            sent++;
+            onChunk();
+            return { value: Buffer.from(`${marker}-${sent}-${"x".repeat(16 * 1024)}`), done: false };
+          }
+          onComplete();
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+}
+
+test("drains backpressured tunnel stdout and stderr without storing their output", async () => {
+  const stdoutMarker = "TUNNEL_STDOUT_PRIVATE";
+  const stderrMarker = "TUNNEL_STDERR_PRIVATE";
+  let stdoutChunks = 0;
+  let stderrChunks = 0;
+  let stdoutDone!: () => void;
+  let stderrDone!: () => void;
+  const completion = new Promise<void>((resolve) => {
+    let remaining = 2;
+    const finish = () => {
+      remaining--;
+      if (remaining === 0) resolve();
+    };
+    stdoutDone = finish;
+    stderrDone = finish;
+  });
+  const processes = sshProcesses(7401, 7402);
+  processes[1] = {
+    pid: 7402,
+    stdout: backpressuredTunnelOutput(
+      stdoutMarker,
+      () => stdoutChunks++,
+      () => stdoutDone(),
+    ),
+    stderr: backpressuredTunnelOutput(
+      stderrMarker,
+      () => stderrChunks++,
+      () => stderrDone(),
+    ),
+    exited: new Promise(() => undefined),
+    write() {},
+    end() {},
+    kill() {},
+  };
+  const setup = fixture({
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes: {
+      ...basicRoutes(),
+      "/api/info": ({ authorization }) => (authorization ? response({ version: "2.0.5", pid: 77 }) : response({}, 401)),
+    },
+    processes,
+  });
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    const snapshot = await startAndRefresh(collector);
+    await Promise.race([
+      completion,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("tunnel streams were not drained")), 1_000);
+      }),
+    ]);
+    assert.equal(stdoutChunks, 4);
+    assert.equal(stderrChunks, 4);
+    const serialized = JSON.stringify(snapshot);
+    assert.equal(serialized.includes(stdoutMarker), false);
+    assert.equal(serialized.includes(stderrMarker), false);
+    assert.equal(JSON.stringify(setup.spawnCalls).includes(stdoutMarker), false);
+    assert.equal(JSON.stringify(setup.spawnCalls).includes(stderrMarker), false);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    await collector.stop();
+  }
+});
+
+test("SSH discovery rejects overflowing stdout and stderr without leaking credentials or spawning a tunnel", async () => {
+  const remotePassword = "private-overflow-password";
+  const validOutput = `OPENCODE_SERVICE_STATUS=http://0.0.0.0:4096\nOPENCODE_REGISTRATION_BEGIN\n${JSON.stringify(localRegistration({ url: "http://0.0.0.0:4096", password: remotePassword, pid: 77 }))}\nOPENCODE_REGISTRATION_END\n`;
+  const cases: Array<{ label: string; stdout: string; stderr: string }> = [
+    { label: "stdout", stdout: `OPENCODE_OVERFLOW ${remotePassword} ${"o".repeat(128 * 1024)}`, stderr: "" },
+    { label: "stderr", stdout: validOutput, stderr: `SSH_WARNING ${remotePassword} ${"s".repeat(16 * 1024)}` },
+  ];
+  for (const overflow of cases) {
+    const discovery: OpenCodeProcess = {
+      pid: 7501,
+      stdout: overflow.stdout,
+      stderr: overflow.stderr,
+      exited: new Promise(() => undefined),
+      write() {},
+      end() {},
+      kill() {},
+    };
+    const setup = fixture({
+      files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+      routes: basicRoutes(),
+      processes: [discovery],
+    });
+    const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+    try {
+      const snapshot = await startAndRefresh(collector);
+      assert.deepEqual(
+        snapshot.connections.map((connection) => connection.health),
+        ["unavailable"],
+        overflow.label,
+      );
+      assert.deepEqual(setup.terminated, [7501], overflow.label);
+      assert.equal(setup.spawnCalls.length, 1, overflow.label);
+      assert.equal(JSON.stringify(snapshot).includes(remotePassword), false, overflow.label);
+    } finally {
+      await collector.stop();
+    }
+  }
+});
 
 test("SSH identity replacement evicts its tunnel and rediscovers without interrupting the local source", async () => {
   let pid = 77;
@@ -1144,6 +2020,36 @@ test("orphan detection accepts only reparented loopback tunnels of the current u
 
   assert.deepEqual(findOrphanedTunnels(ps, [template], 501), [101, 102]);
   assert.deepEqual(findOrphanedTunnels(ps, [], 501), []);
+});
+
+test("orphan detection rejects reserved, self, overflowing, and out-of-range records", () => {
+  const template = ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), TUNNEL_FORWARD_PLACEHOLDER, "x9-fedora")].join(
+    " ",
+  );
+  const command = (forward: string) =>
+    ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), forward, "x9-fedora")].join(" ");
+  const row = (pid: string, forward: string, ppid = "1", uid = "501") =>
+    `  ${pid}   ${ppid}   ${uid} ${command(forward)}`;
+  const ps = [
+    row("0", "127.0.0.1:50281:127.0.0.1:4096"),
+    row("1", "127.0.0.1:50282:127.0.0.1:4096"),
+    row(String(process.pid), "127.0.0.1:50283:127.0.0.1:4096"),
+    row("999999999999999999999", "127.0.0.1:50284:127.0.0.1:4096"),
+    row("2147483648", "127.0.0.1:50285:127.0.0.1:4096"),
+    row("301", "127.0.0.1:0:127.0.0.1:4096"),
+    row("302", "127.0.0.1:50287:127.0.0.1:0"),
+    row("303", "127.0.0.1:65536:127.0.0.1:4096"),
+    row("304", "127.0.0.1:50289:127.0.0.1:65536"),
+    row("305", "127.0.0.1:99999:127.0.0.1:4096"),
+    row("306", "127.0.0.1:050281:127.0.0.1:4096"),
+    row("307", "127.0.0.1:50291:127.0.0.1:4096", "2", "501"),
+    row("308", "127.0.0.1:50292:127.0.0.1:4096", "1", "502"),
+    row("309", "0.0.0.0:50293:127.0.0.1:4096"),
+    row("2", "127.0.0.1:1:127.0.0.1:1"),
+    row("2147483647", "127.0.0.1:65535:[::1]:65535"),
+  ].join("\n");
+
+  assert.deepEqual(findOrphanedTunnels(ps, [template], 501), [2, 2147483647]);
 });
 
 test("orphan detection matches user arguments with spaces and non-ASCII text, never control characters", () => {
@@ -1548,6 +2454,277 @@ test("three borrowed remote slots yield one local reserve while the other slots 
     free = true;
     for (const finish of releases.values()) finish();
     await collector.stop();
+  }
+});
+
+test("failed batch and ancestor reads cancel siblings and hold collection capacity until settlement", async () => {
+  for (const phase of ["batch", "ancestor"] as const) {
+    const ports = [4096, 4097, 4098, 4099];
+    const files: Record<string, FileEntry> = {};
+    for (let index = 0; index < ports.length; index++)
+      files[`${STATE}/service.${index}.json`] = {
+        body: localRegistration({ id: `local-${index}`, url: `http://127.0.0.1:${ports[index]}` }),
+      };
+    files[SETTINGS] = {
+      body: {
+        "ssh.servers": [0, 1, 2].map((index) => ({
+          id: `remote-${index}`,
+          target: `fixture-${index}`,
+          name: "Fixture",
+        })),
+      },
+    };
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
+    const gate = () => {
+      const pending = deferred();
+      return { promise: pending.promise, release: pending.resolve };
+    };
+    const events: string[] = [];
+    const aborted = new Set<string>();
+    const pendingByPort = new Map<number, number>();
+    let peakCollections = 0;
+    const begin = (port: number) => {
+      pendingByPort.set(port, (pendingByPort.get(port) ?? 0) + 1);
+      peakCollections = Math.max(peakCollections, pendingByPort.size);
+    };
+    const end = (port: number) => {
+      const remaining = (pendingByPort.get(port) ?? 1) - 1;
+      if (remaining > 0) pendingByPort.set(port, remaining);
+      else pendingByPort.delete(port);
+    };
+    const routes: Record<string, RouteEntry> = {};
+    for (const port of ports)
+      routes[`127.0.0.1:${port}/api/info`] = ({ authorization }) =>
+        authorization ? response({ version: "2.0.5", pid: 42 }) : response({}, 401);
+    const track =
+      (port: number, handler: (request: CapturedRequest) => Response | Promise<Response>): RouteEntry =>
+      async (request) => {
+        begin(port);
+        try {
+          return await handler(request);
+        } finally {
+          end(port);
+        }
+      };
+    const observeAbort = (request: CapturedRequest, name: string) => {
+      request.signal?.addEventListener(
+        "abort",
+        () => {
+          aborted.add(name);
+          events.push(`abort:${name}`);
+        },
+        { once: true },
+      );
+    };
+    const normalBatch = () => ({
+      active: () => response({ data: {} }),
+      permission: () => response({ data: [] }),
+      form: () => response({ data: [] }),
+      roots: () => response({ data: [], cursor: {} }),
+    });
+    const setBatch = (
+      port: number,
+      batch: {
+        active: (request: CapturedRequest) => Response | Promise<Response>;
+        permission: (request: CapturedRequest) => Response | Promise<Response>;
+        form: (request: CapturedRequest) => Response | Promise<Response>;
+        roots: (request: CapturedRequest) => Response | Promise<Response>;
+      },
+    ) => {
+      routes[`127.0.0.1:${port}/api/session/active`] = track(port, batch.active);
+      routes[`127.0.0.1:${port}/api/permission/request`] = track(port, batch.permission);
+      routes[`127.0.0.1:${port}/api/form`] = track(port, batch.form);
+      routes[`127.0.0.1:${port}/api/session?parentID=null&order=desc&limit=100`] = track(port, batch.roots);
+    };
+    const cleanup: Array<() => void> = [];
+    const holds = new Map<string, { promise: Promise<void>; release: () => void }>();
+    const hold = (name: string) => {
+      const pending = gate();
+      holds.set(name, pending);
+      cleanup.push(pending.release);
+      return pending.promise;
+    };
+    const arrived = new Set<string>();
+    const threeCollections = deferred();
+    const arrive = (name: string) => {
+      arrived.add(name);
+      if (arrived.size === 3) threeCollections.resolve();
+    };
+    for (const port of [4097, 4098]) {
+      const waiting = hold(String(port));
+      setBatch(port, {
+        ...normalBatch(),
+        active: async () => {
+          arrive(String(port));
+          await waiting;
+          return response({ data: {} });
+        },
+      });
+    }
+    const started4099 = deferred();
+    const waiting4099 = hold("4099");
+    setBatch(4099, {
+      ...normalBatch(),
+      active: async () => {
+        events.push("start:4099");
+        started4099.resolve();
+        await waiting4099;
+        return response({ data: {} });
+      },
+    });
+    const extraRequests: string[] = [];
+    if (phase === "batch") {
+      let siblingsStarted = 0;
+      const siblingsReady = deferred();
+      const sibling = (name: string, body: () => Response) => async (request: CapturedRequest) => {
+        observeAbort(request, name);
+        siblingsStarted++;
+        if (siblingsStarted === 3) siblingsReady.resolve();
+        await hold(name);
+        return body();
+      };
+      setBatch(4096, {
+        active: async () => {
+          arrive("4096");
+          await siblingsReady.promise;
+          await threeCollections.promise;
+          return response({}, 500);
+        },
+        permission: sibling("permission", () => response({ data: [] })),
+        form: sibling("form", () => response({ data: [] })),
+        roots: sibling("roots", () => response({ data: [], cursor: {} })),
+      });
+    } else {
+      const children = Array.from({ length: 6 }, (_, index) => `ses_fail${index}`);
+      let childrenStarted = 0;
+      const childrenReady = deferred();
+      for (const id of children) {
+        routes[`127.0.0.1:4096/api/session/${id}`] = track(4096, async (request) => {
+          if (id === "ses_fail4" || id === "ses_fail5") {
+            extraRequests.push(id);
+            return response({ data: session(id, 999_900) });
+          }
+          childrenStarted++;
+          if (childrenStarted === 4) childrenReady.resolve();
+          if (id === "ses_fail0") {
+            await childrenReady.promise;
+            return response({}, 500);
+          }
+          observeAbort(request, id);
+          await hold(id);
+          return response({ data: session(id, 999_900) });
+        });
+      }
+      setBatch(4096, {
+        ...normalBatch(),
+        active: async () => {
+          arrive("4096");
+          await threeCollections.promise;
+          return response({ data: {} });
+        },
+        permission: () => response({ data: children.map((sessionID) => ({ sessionID })) }),
+      });
+    }
+
+    const setup = fixture({ files, routes });
+    let discoverySpawns = 0;
+    let activeDiscoveries = 0;
+    let peakDiscoveries = 0;
+    const twoDiscoveries = deferred();
+    const threeDiscoveries = deferred();
+    const discoveryReleases: Array<(code: number) => void> = [];
+    setup.dependencies.spawn = async () => {
+      discoverySpawns++;
+      activeDiscoveries++;
+      peakDiscoveries = Math.max(peakDiscoveries, activeDiscoveries);
+      if (activeDiscoveries === 2) twoDiscoveries.resolve();
+      if (discoverySpawns === 3) threeDiscoveries.resolve();
+      let released = false;
+      let release: (code: number) => void = () => undefined;
+      const exited = new Promise<number>((resolve) => {
+        release = (code) => {
+          if (released) return;
+          released = true;
+          activeDiscoveries--;
+          resolve(code);
+        };
+      });
+      discoveryReleases.push(release);
+      return {
+        pid: 20_000 + discoverySpawns,
+        stdout: "",
+        stderr: "",
+        exited,
+        write() {},
+        end() {},
+        kill() {
+          release(1);
+        },
+      };
+    };
+    const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+    try {
+      await collector.start();
+      await Promise.all([threeCollections.promise, twoDiscoveries.promise]);
+      await yieldIO();
+      assert.equal(discoverySpawns, 2, `${phase}: two SSH discoveries fill the discovery limit`);
+      assert.equal(events.includes("start:4099"), false, `${phase}: a fourth collection waits for a free slot`);
+      assert.equal(peakCollections, 3, `${phase}: collection peak stays at three`);
+
+      const siblings = phase === "batch" ? ["permission", "form", "roots"] : ["ses_fail1", "ses_fail2", "ses_fail3"];
+      for (const name of siblings) assert.equal(aborted.has(name), true, `${phase}: ${name} is cancelled`);
+      assert.equal(events.includes("start:4099"), false, `${phase}: no slot reuse before sibling settlement`);
+
+      if (phase === "batch") {
+        const before = setup.requests.filter((request) => new URL(request.url).port === "4096").length;
+        holds.get("permission")!.release();
+        await yieldIO();
+        assert.equal(
+          events.includes("start:4099"),
+          false,
+          `${phase}: one settled sibling alone does not return capacity`,
+        );
+        holds.get("form")!.release();
+        await yieldIO();
+        assert.equal(events.includes("start:4099"), false, `${phase}: capacity waits for every sibling`);
+        assert.equal(
+          setup.requests.filter((request) => new URL(request.url).port === "4096").length,
+          before,
+          `${phase}: failed group starts no further reads`,
+        );
+        holds.get("roots")!.release();
+      } else {
+        holds.get("ses_fail1")!.release();
+        await yieldIO();
+        assert.deepEqual(extraRequests, [], `${phase}: no new ancestor read starts after one fails`);
+        assert.equal(events.includes("start:4099"), false, `${phase}: remaining siblings still hold capacity`);
+        holds.get("ses_fail2")!.release();
+        await yieldIO();
+        assert.equal(events.includes("start:4099"), false, `${phase}: capacity waits for every sibling`);
+        holds.get("ses_fail3")!.release();
+      }
+      await started4099.promise;
+      const start = events.indexOf("start:4099");
+      for (const name of siblings) {
+        const cancelledAt = events.indexOf(`abort:${name}`);
+        assert.ok(cancelledAt >= 0 && cancelledAt < start, `${phase}: cancellation precedes reuse for ${name}`);
+      }
+      assert.equal(peakCollections, 3, `${phase}: collection cap remains three`);
+      discoveryReleases[0]!(1);
+      await threeDiscoveries.promise;
+      assert.equal(discoverySpawns, 3, `${phase}: the freed discovery slot starts the third server`);
+      assert.equal(peakDiscoveries, 2, `${phase}: discovery cap remains two`);
+    } finally {
+      for (const release of cleanup) release();
+      for (const release of discoveryReleases) release(1);
+      await collector.stop();
+    }
   }
 });
 

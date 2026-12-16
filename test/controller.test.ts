@@ -117,7 +117,7 @@ function createT3Stub(foreground: () => Promise<void> = async () => {}): T3Stub 
 type Deck = {
   controller: DeckController;
   codex: CodexStub;
-  openCode: OfflineOpenCodeSource;
+  openCode: OpenCodeSource;
   t3Code: T3Stub;
   t3Usage: T3UsageStub;
 };
@@ -144,10 +144,16 @@ type T3UsageStub = {
 };
 
 function createDeck(
-  options: { foregroundOpenCode?: () => Promise<void>; foregroundT3Code?: () => Promise<void> } = {},
+  options: {
+    foregroundOpenCode?: () => Promise<void>;
+    foregroundT3Code?: () => Promise<void>;
+    realOpenCode?: boolean;
+  } = {},
 ): Deck {
   const codex = createCodexStub();
-  const openCode = new OfflineOpenCodeSource(() => {}, options.foregroundOpenCode);
+  const openCode = options.realOpenCode
+    ? new OpenCodeSource(() => {}, options.foregroundOpenCode)
+    : new OfflineOpenCodeSource(() => {}, options.foregroundOpenCode);
   const t3Code = createT3Stub(options.foregroundT3Code);
   const t3Usage = createT3UsageStub();
   const controller = new DeckController({
@@ -2069,6 +2075,123 @@ for (const cancel of ["demand", "stop"] as const) {
     assert.equal(source.openCodeHealth.state, "ready");
   });
 }
+
+test("OpenCode failed preparation retries once per 30 seconds on the controller clock and stop clears retired state", {
+  skip: process.platform === "win32" ? "OpenCode collection runs only on macOS" : false,
+}, async (context) => {
+  await isolateHome(context);
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const deck = createDeck({ realOpenCode: true });
+  let notifications = 0;
+  const unsubscribe = deck.openCode.subscribe(() => {
+    notifications++;
+  });
+  context.after(unsubscribe);
+  context.mock.method(streamDeck.settings, "getGlobalSettings", (async () => ({ taskSource: "OpenCode" })) as never);
+  const gates = [
+    defer<OpenCodeCollectorSnapshot>(),
+    defer<OpenCodeCollectorSnapshot>(),
+    defer<OpenCodeCollectorSnapshot>(),
+  ];
+  const snapshots = new WeakMap<OpenCodeCollector, OpenCodeCollectorSnapshot>();
+  const snapshotFor = (title: string): OpenCodeCollectorSnapshot => ({
+    version: 1,
+    observedAt: Date.now(),
+    connections: [
+      {
+        connectionId: "local",
+        health: "ready",
+        complete: true,
+        observedAt: Date.now(),
+        tasks: [{ source: "opencode", connectionId: "local", sessionId: title, label: title, status: "working" }],
+      },
+    ],
+  });
+  let starts = 0;
+  let active = 0;
+  let maximumActive = 0;
+  context.mock.method(OpenCodeCollector.prototype, "start", async function (this: OpenCodeCollector) {
+    const index = starts++;
+    active++;
+    maximumActive = Math.max(maximumActive, active);
+    try {
+      if (index === 0) throw new Error("fixture preparation failed");
+      const snapshot = await gates[index]!.promise;
+      snapshots.set(this, snapshot);
+      return snapshot;
+    } finally {
+      active--;
+    }
+  });
+  context.mock.method(OpenCodeCollector.prototype, "stop", async () => {});
+  context.mock.method(OpenCodeCollector.prototype, "snapshot", function (this: OpenCodeCollector) {
+    return snapshots.get(this) ?? { version: 1, observedAt: 0, connections: [] };
+  });
+  context.after(() => {
+    for (const gate of gates) gate.resolve(snapshotFor("cleanup"));
+    deck.controller.stop();
+  });
+  await deck.controller.start();
+  await eventually(() => assert.equal(deck.openCode.openCodeHealth.state, "degraded"));
+  assert.equal(starts, 1);
+  assert.equal(deck.openCode.openCodeSlots.length, 0);
+
+  const advance = async (count: number) => {
+    for (let tick = 0; tick < count; tick++) {
+      context.mock.timers.tick(1_200);
+      await drain();
+    }
+  };
+  await advance(24);
+  assert.equal(starts, 1, "a failed preparation waits for the 30-second boundary");
+  await advance(1);
+  await eventually(() => assert.equal(starts, 2));
+  assert.equal(deck.openCode.openCodeHealth.state, "connecting");
+  await advance(5);
+  assert.equal(starts, 2, "clock ticks share the held retry preparation");
+  assert.equal(maximumActive, 1, "preparations never overlap");
+  gates[1]!.resolve(snapshotFor("Recovered"));
+  await eventually(() => assert.equal(deck.openCode.openCodeHealth.state, "ready"));
+  assert.deepEqual(
+    deck.openCode.openCodeSlots.map((slot) => slot.title),
+    ["Recovered"],
+  );
+  await advance(5);
+  assert.equal(starts, 2, "the recovered collector keeps its own cadence");
+
+  const beforeStop = notifications;
+  deck.controller.stop();
+  await drain();
+  assert.ok(notifications > beforeStop, "stop notifies the cleared state");
+  assert.equal(deck.openCode.openCodeSlots.length, 0, "stop clears published slots");
+  assert.equal(deck.openCode.openCodeHealth.state, "connecting");
+  assert.equal(deck.openCode.openCodeHealth.reason, "awaiting-snapshot");
+  await advance(30);
+  assert.equal(starts, 2, "no retry runs after demand ends");
+
+  await deck.controller.start();
+  await eventually(() => assert.equal(starts, 3));
+  assert.equal(deck.openCode.openCodeCollector !== undefined, true);
+  assert.equal(deck.openCode.openCodeSlots.length, 0, "restart does not restore the retired snapshot");
+  assert.equal(deck.openCode.openCodeHealth.state, "connecting");
+  await advance(5);
+  assert.equal(starts, 3, "restart joins its held preparation without overlap");
+  gates[2]!.resolve(snapshotFor("Current"));
+  await eventually(() => assert.equal(deck.openCode.openCodeHealth.state, "ready"));
+  assert.deepEqual(
+    deck.openCode.openCodeSlots.map((slot) => slot.title),
+    ["Current"],
+  );
+  assert.equal(maximumActive, 1);
+
+  deck.controller.setAgentDisplaySettings({ taskSource: "Codex" });
+  await drain();
+  assert.equal(deck.openCode.openCodeSlots.length, 0, "demand removal clears published slots");
+  assert.equal(deck.openCode.openCodeHealth.state, "connecting");
+  await advance(30);
+  assert.equal(starts, 3, "demand removal stops clock retries");
+  deck.controller.stop();
+});
 
 test("OpenCode demand follows a task source set", {
   skip: process.platform === "win32" ? "OpenCode collection runs only on macOS" : false,

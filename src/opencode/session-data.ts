@@ -38,9 +38,11 @@ export function parseRootSessions(value: unknown): { sessions: RawSession[]; com
   };
 }
 
-export function parseSessionEnvelope(value: unknown): RawSession {
+export function parseSessionEnvelope(value: unknown, expectedId: string): RawSession {
   if (!isRecord(value)) throw new Error("session-envelope");
-  return parseSession(value.data);
+  const session = parseSession(value.data);
+  if (session.id !== expectedId) throw new Error("session-identity");
+  return session;
 }
 
 export function parseSession(value: unknown): RawSession {

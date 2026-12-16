@@ -32,7 +32,7 @@ export class OpenCodeTaskState {
           candidate.sessionId === sessionId &&
           (candidate.status === "complete" || candidate.status === "error"),
       );
-    if (!task) return;
+    if (!task || task.terminalAt !== terminalAt) return;
     const binding = this.terminalBindings.get(taskIdentity(connectionId, sessionId));
     if (!binding || binding.localAt !== terminalAt || binding.acknowledged) return;
     binding.acknowledged = true;

@@ -60,7 +60,7 @@ export interface OpenCodeCollectorDependencies {
     options: { env: NodeJS.ProcessEnv; detached: boolean },
   ): Promise<OpenCodeProcess>;
   reserveLoopbackPort(): Promise<number>;
-  waitForLoopbackPort(port: number, timeoutMs: number): Promise<boolean>;
+  waitForLoopbackPort(port: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
   terminateProcessGroup(process: OpenCodeProcess): Promise<void>;
   reapOrphanedTunnels(templates: string[]): Promise<void>;
 }

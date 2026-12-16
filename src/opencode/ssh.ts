@@ -135,7 +135,12 @@ export function sshCommonArgs(userArgs: string[]): string[] {
 }
 
 export const TUNNEL_FORWARD_PLACEHOLDER = "\0forward\0";
-const ORPHAN_FORWARD = /^127\.0\.0\.1:\d{1,5}:(?:127\.0\.0\.1|\[::1\]):\d{1,5}$/u;
+const ORPHAN_FORWARD = /^127\.0\.0\.1:([1-9]\d{0,4}):(?:127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/u;
+const MAX_PID = 2_147_483_647;
+
+function validPort(value: string): boolean {
+  return Number(value) <= 65535;
+}
 
 export function sshTunnelArgs(common: string[], forward: string, host: string): string[] {
   return [
@@ -173,12 +178,15 @@ export function findOrphanedTunnels(psOutput: string, templates: string[], uid: 
   for (const line of psOutput.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s(.+)$/u.exec(line);
     if (!match || Number(match[2]) !== 1 || Number(match[3]) !== uid) continue;
+    const pid = Number(match[1]);
+    if (pid < 2 || pid > MAX_PID || pid === process.pid) continue;
     const command = match[4]!.trimEnd();
     for (const [before, after] of parts) {
       if (!command.startsWith(before!) || !command.endsWith(after!)) continue;
       const forward = command.slice(before!.length, command.length - after!.length);
-      if (ORPHAN_FORWARD.test(forward)) {
-        pids.push(Number(match[1]));
+      const ports = ORPHAN_FORWARD.exec(forward);
+      if (ports && validPort(ports[1]!) && validPort(ports[2]!)) {
+        pids.push(pid);
         break;
       }
     }
@@ -241,6 +249,15 @@ export async function readProcessOutput(source: OpenCodeProcess["stdout"], maxim
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
+export async function drainProcessOutput(source: OpenCodeProcess["stdout"]): Promise<void> {
+  if (typeof source === "string") return;
+  try {
+    for await (const chunk of source) void chunk;
+  } catch {
+    // Tunnel diagnostics are discarded; a closed stream does not affect its owner.
+  }
+}
+
 export async function spawnProcess(
   command: string,
   args: string[],
@@ -253,21 +270,45 @@ export async function spawnProcess(
     detached: options.detached,
     windowsHide: true,
   }) as ChildProcessWithoutNullStreams;
+  // Writing stdin after an early SSH exit emits an asynchronous EPIPE on the stream.
+  child.stdin.on("error", () => {});
   await new Promise<void>((resolve, reject) => {
-    child.once("spawn", resolve);
-    child.once("error", reject);
+    const onSpawn = () => {
+      child.off("error", onError);
+      // Keep a permanent sink so post-spawn process errors (e.g. kill failures) cannot crash the plugin.
+      child.on("error", () => {});
+      resolve();
+    };
+    const onError = (error: Error) => {
+      child.off("spawn", onSpawn);
+      reject(error);
+    };
+    child.once("spawn", onSpawn);
+    child.once("error", onError);
   });
+  const write = (data: string | Uint8Array) => {
+    if (child.stdin.destroyed || !child.stdin.writable) return;
+    try {
+      child.stdin.write(data, () => {});
+    } catch {
+      // A failed write only fails its own connection's discovery.
+    }
+  };
+  const end = () => {
+    if (child.stdin.destroyed || !child.stdin.writable) return;
+    try {
+      child.stdin.end(() => {});
+    } catch {
+      // The pipe already closed.
+    }
+  };
   return {
     pid: child.pid!,
     stdout: child.stdout,
     stderr: child.stderr,
     exited: new Promise((resolve) => child.once("close", resolve)),
-    write: (data) => {
-      child.stdin.write(data);
-    },
-    end: () => {
-      child.stdin.end();
-    },
+    write,
+    end,
     kill: (signal) => {
       child.kill(signal);
     },
@@ -287,24 +328,39 @@ export async function reserveLoopbackPort(): Promise<number> {
   });
 }
 
-export async function waitForLoopbackPort(port: number, timeoutMs: number): Promise<boolean> {
+export async function waitForLoopbackPort(port: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !signal?.aborted) {
     const ready = await new Promise<boolean>((resolve) => {
       const socket = connect({ host: "127.0.0.1", port });
+      let settled = false;
+      const finish = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        socket.destroy();
+        resolve(value);
+      };
+      const onAbort = () => finish(false);
+      signal?.addEventListener("abort", onAbort, { once: true });
       socket.setTimeout(100);
-      socket.once("connect", () => {
-        socket.destroy();
-        resolve(true);
-      });
-      socket.once("error", () => resolve(false));
-      socket.once("timeout", () => {
-        socket.destroy();
-        resolve(false);
-      });
+      socket.once("connect", () => finish(true));
+      socket.once("error", () => finish(false));
+      socket.once("timeout", () => finish(false));
     });
     if (ready) return true;
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    if (signal?.aborted) return false;
+    await new Promise<void>((resolve) => {
+      let timer: NodeJS.Timeout | undefined;
+      const finish = () => {
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+      timer = setTimeout(finish, 25);
+      if (signal?.aborted) finish();
+      else signal?.addEventListener("abort", finish, { once: true });
+    });
   }
   return false;
 }

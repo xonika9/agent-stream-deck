@@ -11,20 +11,31 @@ export function taskIdentity(connectionId: string, sessionId: string): string {
 export async function mapConcurrent<T, R>(
   values: readonly T[],
   concurrency: number,
-  operation: (value: T) => Promise<R>,
+  operation: (value: T, signal: AbortSignal) => Promise<R>,
 ): Promise<R[]> {
   const results = new Array<R>(values.length);
+  const controller = new AbortController();
   let next = 0;
+  let failure: { error: unknown } | undefined;
   await Promise.all(
     Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-      while (true) {
+      while (!failure) {
         const index = next++;
         const value = values[index];
         if (value === undefined) return;
-        results[index] = await operation(value);
+        try {
+          results[index] = await operation(value, controller.signal);
+        } catch (error) {
+          if (!failure) {
+            failure = { error };
+            controller.abort();
+          }
+          return;
+        }
       }
     }),
   );
+  if (failure) throw failure.error;
   return results;
 }
 

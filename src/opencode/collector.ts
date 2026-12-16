@@ -41,6 +41,7 @@ import {
   sshCommonArgs,
   minimalSshEnvironment,
   readProcessOutput,
+  drainProcessOutput,
   spawnProcess,
   reserveLoopbackPort,
   waitForLoopbackPort,
@@ -60,6 +61,7 @@ type Environment = {
   target?: string;
   client: AuthenticatedOpenCodeClient;
   pending?: Promise<void>;
+  readiness?: AbortController;
 };
 type Work = {
   environment: Environment;
@@ -103,7 +105,6 @@ export class OpenCodeCollector {
   private readonly children = new Map<OpenCodeProcess, Environment>();
   private readonly terminating = new Map<Promise<void>, number>();
   private readonly listeners = new Set<() => void>();
-  private readonly client: AuthenticatedOpenCodeClient;
   private readonly collectionQueue: Work[] = [];
   private readonly discoveryQueue: Work[] = [];
   private collections = 0;
@@ -121,7 +122,6 @@ export class OpenCodeCollector {
     this.secret = Buffer.from(options.identitySecret);
     if (this.secret.byteLength < 32) throw new Error("OpenCode identity secret must contain at least 32 bytes.");
     this.deps = { ...defaultDependencies(), ...options.dependencies };
-    this.client = new AuthenticatedOpenCodeClient(this.deps);
   }
 
   async start(): Promise<OpenCodeCollectorSnapshot> {
@@ -186,11 +186,19 @@ export class OpenCodeCollector {
 
   async publishTaskViewed(connectionId: string, sessionId: string): Promise<boolean> {
     const binding = this.state.acknowledgedRevision(connectionId, sessionId);
-    const connection = (this.local.get(connectionId) ?? this.remote.get(connectionId))?.connection;
-    if (!binding?.acknowledged || binding.idleAt === undefined || !connection) return false;
+    const environment = this.local.get(connectionId) ?? this.remote.get(connectionId);
+    const connection = environment?.connection;
+    if (
+      !binding?.acknowledged ||
+      binding.idleAt === undefined ||
+      !environment ||
+      !connection ||
+      !this.active(environment)
+    )
+      return false;
     try {
       const authorization = `Basic ${Buffer.from(`opencode:${connection.password}`).toString("base64")}`;
-      const response = await this.client.fetchResponse(
+      const response = await environment.client.fetchResponse(
         connection.endpoint,
         `/api/session/${encodeURIComponent(sessionId)}/view`,
         authorization,
@@ -221,7 +229,6 @@ export class OpenCodeCollector {
     this.sshDiscovery = undefined;
     this.local.clear();
     this.remote.clear();
-    this.client.stop();
     for (const environment of environments) this.retire(environment);
     this.snapshots.clear();
     await this.terminateChildren(generation);
@@ -274,6 +281,7 @@ export class OpenCodeCollector {
   }
 
   private retire(environment: Environment): void {
+    environment.readiness?.abort();
     environment.client.stop();
     for (const queue of [this.collectionQueue, this.discoveryQueue]) {
       for (let index = queue.length - 1; index >= 0; index--) {
@@ -549,8 +557,13 @@ export class OpenCodeCollector {
       await this.terminateChild(discovery);
       throw new Error("stopped");
     }
-    discovery.write(REMOTE_DISCOVERY_SCRIPT);
-    discovery.end();
+    try {
+      discovery.write(REMOTE_DISCOVERY_SCRIPT);
+      discovery.end();
+    } catch {
+      await this.terminateChild(discovery);
+      throw new Error("ssh-discovery-input");
+    }
     let timeoutHandle: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timeoutHandle = setTimeout(() => reject(new Error("ssh-timeout")), FETCH_TIMEOUT_MS);
@@ -584,13 +597,19 @@ export class OpenCodeCollector {
       env: minimalSshEnvironment(this.deps.homeDirectory),
       detached: true,
     });
+    void drainProcessOutput(tunnel.stdout);
+    void drainProcessOutput(tunnel.stderr);
     this.children.set(tunnel, environment);
     if (!this.active(environment)) {
       await this.terminateChild(tunnel);
       throw new Error("stopped");
     }
+    const readiness = new AbortController();
+    environment.readiness = readiness;
+    void tunnel.exited.then(() => readiness.abort());
     try {
-      if (!(await this.deps.waitForLoopbackPort(localPort, FETCH_TIMEOUT_MS))) throw new Error("ssh-forward");
+      const ready = await this.deps.waitForLoopbackPort(localPort, FETCH_TIMEOUT_MS, readiness.signal);
+      if (!ready || readiness.signal.aborted || !this.active(environment)) throw new Error("ssh-forward");
       const endpoint = `http://127.0.0.1:${localPort}`;
       const connection: Connection = {
         connectionId,
@@ -601,10 +620,13 @@ export class OpenCodeCollector {
         tunnel,
       };
       if (!(await environment.client.verifyIdentity(connection))) throw new Error("ssh-identity");
+      if (readiness.signal.aborted || !this.active(environment)) throw new Error("stopped");
       return connection;
     } catch (error) {
       await this.terminateChild(tunnel);
       throw error;
+    } finally {
+      if (environment.readiness === readiness) environment.readiness = undefined;
     }
   }
 
@@ -613,12 +635,23 @@ export class OpenCodeCollector {
     client: AuthenticatedOpenCodeClient,
   ): Promise<ConnectionCandidate | undefined> {
     if (!(await client.verifyIdentity(connection))) return;
-    const [activeRaw, permissionRaw, formRaw, rootsRaw] = await Promise.all([
-      client.fetchJson(connection, "/api/session/active"),
-      client.fetchJson(connection, "/api/permission/request"),
-      client.fetchJson(connection, "/api/form"),
-      client.fetchJson(connection, "/api/session?parentID=null&order=desc&limit=100"),
-    ]);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const requests = [
+      client.fetchJson(connection, "/api/session/active", undefined, signal),
+      client.fetchJson(connection, "/api/permission/request", undefined, signal),
+      client.fetchJson(connection, "/api/form", undefined, signal),
+      client.fetchJson(connection, "/api/session?parentID=null&order=desc&limit=100", undefined, signal),
+    ] as const;
+    let results: readonly [unknown, unknown, unknown, unknown];
+    try {
+      results = await Promise.all(requests);
+    } catch (error) {
+      controller.abort();
+      await Promise.allSettled(requests);
+      throw error;
+    }
+    const [activeRaw, permissionRaw, formRaw, rootsRaw] = results;
     const activeIds = parseActive(activeRaw);
     const attentionIds = [...parsePending(permissionRaw), ...parsePending(formRaw)];
     const rootPage = parseRootSessions(rootsRaw);
@@ -629,7 +662,7 @@ export class OpenCodeCollector {
     const lineages = new Map<string, RawSession[]>();
     // Scoped to this connection and cycle: identity checks and later refreshes still read fresh data.
     const sessionRequests = new Map<string, Promise<RawSession>>();
-    await mapConcurrent(requested, 4, async (id) => {
+    await mapConcurrent(requested, 4, async (id, ancestorSignal) => {
       const lineage: RawSession[] = [];
       let currentId: string | undefined = id;
       const seen = new Set<string>();
@@ -642,12 +675,13 @@ export class OpenCodeCollector {
             complete = false;
             break;
           }
-          let request = sessionRequests.get(currentId);
+          const requestedId: string = currentId;
+          let request = sessionRequests.get(requestedId);
           if (!request) {
             request = client
-              .fetchJson(connection, `/api/session/${encodeURIComponent(currentId)}`)
-              .then(parseSessionEnvelope);
-            sessionRequests.set(currentId, request);
+              .fetchJson(connection, `/api/session/${encodeURIComponent(requestedId)}`, undefined, ancestorSignal)
+              .then((value) => parseSessionEnvelope(value, requestedId));
+            sessionRequests.set(requestedId, request);
           }
           current = await request;
           if (sessions.size >= MAX_SESSIONS) {

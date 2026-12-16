@@ -5,12 +5,15 @@ import { foregroundOpenCode } from "./open.js";
 import { getOrCreateOpenCodeIdentitySecret } from "./secret.js";
 import { OpenCodeCollector, type OpenCodeCollectorSnapshot, type OpenCodeTask } from "./collector.js";
 
+const PREPARATION_RETRY_MS = 30_000;
+
 export class OpenCodeSource {
   openCodeSlots: RoutedAgentSlot[] = [];
   openCodeHealth: HostHealth = { state: "connecting", reason: "awaiting-snapshot", changedAt: Date.now() };
   openCodeCollector?: OpenCodeCollector;
   private openCodeDemandGeneration = 0;
   private preparation?: Promise<void>;
+  private preparationFailedAt?: number;
   private identitySecretPreparation?: Promise<Buffer>;
   private localHost?: CodexHost;
   private demanded = false;
@@ -39,14 +42,19 @@ export class OpenCodeSource {
     this.demanded = false;
     this.openCodeDemandGeneration++;
     this.preparation = undefined;
+    this.preparationFailedAt = undefined;
     this.unsubscribeCollector?.();
     this.unsubscribeCollector = undefined;
     const collector = this.openCodeCollector;
     this.openCodeCollector = undefined;
+    this.openCodeSlots = [];
+    this.openCodeHealth = { state: "connecting", reason: "awaiting-snapshot", changedAt: Date.now() };
+    this.notify();
     void collector?.stop();
   }
 
   async open(assignment: RoutedAgentSlot, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false;
     const collector = this.openCodeCollector;
     const generation = this.openCodeDemandGeneration;
     await this.foreground();
@@ -54,6 +62,8 @@ export class OpenCodeSource {
       return false;
     const separator = assignment.threadKey?.indexOf("\0") ?? -1;
     if (!collector || separator <= 0 || !assignment.threadKey || assignment.activityAt === undefined) return false;
+    // A working slot's activityAt is its start time and can equal a same-time completion's terminalAt.
+    if (assignment.status !== "complete" && assignment.status !== "error") return false;
     const connectionId = assignment.threadKey.slice(0, separator);
     const sessionId = assignment.threadKey.slice(separator + 1);
     if (!collector.acknowledgeTask(connectionId, sessionId, assignment.activityAt)) return false;
@@ -66,18 +76,33 @@ export class OpenCodeSource {
     host: CodexHost | undefined,
     stopped: boolean,
   ): Promise<void> {
-    this.demanded = !stopped && shouldCollectOpenCode(toTaskSourceSet(taskSource), process.platform);
+    const demanded = !stopped && shouldCollectOpenCode(toTaskSourceSet(taskSource), process.platform);
+    const wasDemanded = this.demanded;
+    this.demanded = demanded;
     this.hideT3Tasks = toTaskSourceSet(taskSource).has("T3 Code");
     this.localHost = host;
-    const demanded = this.demanded;
     if (demanded && this.preparation) return this.preparation;
     if (demanded && this.openCodeCollector) {
       this.refreshOpenCodeSnapshot();
       return;
     }
+    if (!demanded) {
+      if (
+        !wasDemanded &&
+        !this.openCodeCollector &&
+        !this.preparation &&
+        this.openCodeSlots.length === 0 &&
+        this.openCodeHealth.state === "connecting" &&
+        this.openCodeHealth.reason === "awaiting-snapshot"
+      )
+        return;
+    } else if (this.preparationFailedAt !== undefined && Date.now() - this.preparationFailedAt < PREPARATION_RETRY_MS) {
+      return;
+    }
     const generation = ++this.openCodeDemandGeneration;
     if (!demanded) {
       this.preparation = undefined;
+      this.preparationFailedAt = undefined;
       this.unsubscribeCollector?.();
       this.unsubscribeCollector = undefined;
       const collector = this.openCodeCollector;
@@ -124,6 +149,7 @@ export class OpenCodeSource {
         await collector.stop();
         return;
       }
+      this.preparationFailedAt = undefined;
       this.applyOpenCodeSnapshot(snapshot);
       this.notify();
     } catch {
@@ -132,6 +158,7 @@ export class OpenCodeSource {
       this.openCodeCollector = undefined;
       await collector?.stop();
       if (generation !== this.openCodeDemandGeneration) return;
+      this.preparationFailedAt = Date.now();
       this.openCodeSlots = [];
       this.openCodeHealth = { state: "degraded", reason: "native-signals-unavailable", changedAt: Date.now() };
       this.unsubscribeCollector?.();

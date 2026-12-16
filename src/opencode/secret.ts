@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open } from "node:fs/promises";
+import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { agentDeckStateRoot } from "../runtime/paths.js";
 
@@ -18,21 +18,39 @@ export async function getOrCreateOpenCodeIdentitySecret(root = agentDeckStateRoo
   )
     throw new Error("Agent Deck state directory is unsafe.");
   const path = join(root, "opencode-identity.key");
-  const created = randomBytes(SECRET_BYTES);
+  let exists = true;
   try {
-    const handle = await open(
-      path,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o600,
-    );
-    try {
-      await handle.writeFile(created);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+    await lstat(path);
   } catch (error) {
-    if (!record(error) || error.code !== "EEXIST") throw error;
+    if (!record(error) || error.code !== "ENOENT") throw error;
+    exists = false;
+  }
+  if (!exists) {
+    const created = randomBytes(SECRET_BYTES);
+    // Stage beside the key so publication is an atomic link that cannot replace an existing file.
+    const staged = join(root, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}-opencode-identity.key`);
+    let ownsStaged = false;
+    try {
+      const stagedHandle = await open(
+        staged,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+      ownsStaged = true;
+      try {
+        await stagedHandle.writeFile(created);
+        await stagedHandle.sync();
+      } finally {
+        await stagedHandle.close();
+      }
+      try {
+        await link(staged, path);
+      } catch (error) {
+        if (!record(error) || error.code !== "EEXIST") throw error;
+      }
+    } finally {
+      if (ownsStaged) await unlink(staged).catch(() => undefined);
+    }
   }
 
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);

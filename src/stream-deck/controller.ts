@@ -457,6 +457,9 @@ export class DeckController {
     if (this.stopped) return;
     void this.refresh();
     void this.t3Code.refresh().catch((error) => streamDeck.logger.error(`T3 refresh failed: ${String(error)}`));
+    void this.syncOpenCodeDemand().catch((error) =>
+      streamDeck.logger.error(`OpenCode preparation failed: ${String(error)}`),
+    );
     this.refreshT3Usage();
     if (process.platform !== "darwin" || this.quotaInFlight) return;
     const generation = this.displayGeneration;
@@ -489,6 +492,10 @@ export class DeckController {
 
   private syncTaskSourceDemand(): Promise<void> {
     this.t3Code.syncDemand(this.taskSource, this.codex.localHost, this.stopped);
+    return this.syncOpenCodeDemand();
+  }
+
+  private syncOpenCodeDemand(): Promise<void> {
     return this.openCode.syncDemand(this.taskSource, this.codex.localHost, this.stopped);
   }
 

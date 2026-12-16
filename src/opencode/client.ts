@@ -11,8 +11,13 @@ export class AuthenticatedOpenCodeClient {
     this.abortControllers.clear();
   }
 
-  async fetchJson(connection: Connection, path: string, maximumBytes = RESPONSE_LIMIT): Promise<unknown> {
-    const result = await this.fetchAuthenticated(connection, path, maximumBytes);
+  async fetchJson(
+    connection: Connection,
+    path: string,
+    maximumBytes = RESPONSE_LIMIT,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const result = await this.fetchAuthenticated(connection, path, maximumBytes, signal);
     if (result.status < 200 || result.status >= 300) throw new Error("http-status");
     try {
       return JSON.parse(result.body);
@@ -40,9 +45,9 @@ export class AuthenticatedOpenCodeClient {
     return false;
   }
 
-  private fetchAuthenticated(connection: Connection, path: string, maximumBytes: number) {
+  private fetchAuthenticated(connection: Connection, path: string, maximumBytes: number, signal?: AbortSignal) {
     const authorization = `Basic ${Buffer.from(`opencode:${connection.password}`).toString("base64")}`;
-    return this.fetchResponse(connection.endpoint, path, authorization, maximumBytes);
+    return this.fetchResponse(connection.endpoint, path, authorization, maximumBytes, { signal });
   }
 
   private identityMatches(connection: Connection, response: { status: number; body: string }): boolean {
@@ -61,10 +66,11 @@ export class AuthenticatedOpenCodeClient {
     path: string,
     authorization?: string,
     maximumBytes = RESPONSE_LIMIT,
-    request: Pick<RequestInit, "method" | "headers" | "body"> = {},
+    request: Pick<RequestInit, "method" | "headers" | "body" | "signal"> = {},
   ) {
     const controller = new AbortController();
     this.abortControllers.add(controller);
+    const signal = request.signal ? AbortSignal.any([controller.signal, request.signal]) : controller.signal;
     const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
       const headers = new Headers(request.headers);
@@ -74,7 +80,7 @@ export class AuthenticatedOpenCodeClient {
         headers,
         body: request.body,
         redirect: "error",
-        signal: controller.signal,
+        signal,
       });
       return { status: response.status, body: await readBoundedBody(response, maximumBytes) };
     } finally {
@@ -86,7 +92,10 @@ export class AuthenticatedOpenCodeClient {
 
 async function readBoundedBody(response: Response, maximumBytes: number): Promise<string> {
   const length = response.headers.get("content-length");
-  if (length !== null && (!/^\d+$/u.test(length) || Number(length) > maximumBytes)) throw new Error("response-size");
+  if (length !== null && (!/^\d+$/u.test(length) || Number(length) > maximumBytes)) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("response-size");
+  }
   if (!response.body) return "";
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
