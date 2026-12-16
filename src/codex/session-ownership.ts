@@ -6,6 +6,7 @@ import type { HostSessionPresence, MicroSnapshot } from "#agents";
 
 const SESSION_FILENAME = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 const THREAD_KEY = /(?:^|:)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const TEMPORARY_THREAD_MARKER = "client-new-thread";
 const COMPLETION_FRESHNESS_MS = 5 * 60_000;
 const WORK_START_RETENTION_MS = 24 * 60 * 60_000;
 const MAX_RETAINED_WORK_STARTS = 512;
@@ -153,7 +154,7 @@ export class CodexSessionOwnershipIndex {
     const next = new Set<string>();
     const sessionFiles: Array<{ threadId: string; path: string }> = [];
     const files: Array<{ threadId: string; path: string; activityAt: number; signature: string }> = [];
-    for (const root of this.roots) {
+    for (const [rootIndex, root] of this.roots.entries()) {
       try {
         const entries = await readdir(root, { recursive: true, withFileTypes: true });
         for (const entry of entries) {
@@ -169,7 +170,9 @@ export class CodexSessionOwnershipIndex {
         }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT") throw error;
+        if (code === "ENOENT") continue;
+        const containedArchiveFailure = rootIndex > 0 && (code === "ENOTDIR" || code === "EACCES" || code === "EPERM");
+        if (!containedArchiveFailure) throw error;
       }
     }
     for (let index = 0; index < sessionFiles.length; index += 32) {
@@ -270,7 +273,8 @@ export function sessionIdFromRolloutFilename(filename: string): string | null {
 }
 
 export function sessionIdFromThreadKey(threadKey: string | null): string | null {
-  return threadKey?.match(THREAD_KEY)?.[1]?.toLowerCase() ?? null;
+  if (!threadKey || threadKey.toLowerCase().includes(TEMPORARY_THREAD_MARKER)) return null;
+  return threadKey.match(THREAD_KEY)?.[1]?.toLowerCase() ?? null;
 }
 
 function defaultSessionRoots(): string[] {
@@ -285,7 +289,9 @@ function sessionFileSignature(info: Stats): string {
 const EVENT_RECORD_MARKER = Buffer.from('"event_msg"');
 const RESPONSE_RECORD_MARKER = Buffer.from('"response_item"');
 const USER_MESSAGE_MARKER = Buffer.from('"user_message"');
-const TOKEN_COUNT_MARKER = Buffer.from('"type":"token_count"');
+// Match the quoted token_count value so the prefilter ignores JSON spacing
+// around the colon; structural parsing below still validates the event.
+const TOKEN_COUNT_MARKER = Buffer.from('"token_count"');
 const STATE_RECORD_MARKERS = [EVENT_RECORD_MARKER, RESPONSE_RECORD_MARKER];
 
 type SessionTailLine = { start: number; end: number };
@@ -367,12 +373,22 @@ function classifyTailLine(event: SessionTailEvent | null, line: SessionTailLine,
 }
 
 /**
+ * A bounded tail that starts after the beginning of the file can begin in the
+ * middle of a record. Only bytes after its first newline are confirmed record
+ * starts; without that newline the tail has no trustworthy record boundary.
+ */
+function firstCompleteRecordStart(buffer: Buffer, baseOffset: number): number {
+  if (baseOffset === 0) return 0;
+  const newline = buffer.indexOf(0x0a);
+  return newline < 0 ? buffer.length : newline + 1;
+}
+
+/**
  * The last state-bearing record decides the lifecycle; an unreadable timestamp
  * does not erase an earlier readable activity time. The latest user_message
  * keeps its byte offset as the work-start revision.
  */
-function readTailSessionState(buffer: Buffer, baseOffset: number): SessionTailState {
-  const minimumStart = baseOffset === 0 ? 0 : Math.max(0, buffer.indexOf(0x0a) + 1);
+function readTailSessionState(buffer: Buffer, baseOffset: number, minimumStart: number): SessionTailState {
   let lifecycle: SessionTailState["lifecycle"];
   let completionRevision: number | undefined;
   let activityAt: number | undefined;
@@ -423,13 +439,16 @@ async function readRecentSessionStatus(path: string): Promise<CachedSessionStatu
       const info = await handle.stat();
       const length = Math.min(info.size, 512 * 1024);
       const buffer = Buffer.alloc(length);
-      const { bytesRead } = await handle.read(buffer, 0, length, Math.max(0, info.size - length));
-      const baseOffset = info.size - length;
+      const baseOffset = Math.max(0, info.size - length);
+      const { bytesRead } = await handle.read(buffer, 0, length, baseOffset);
+      const data = buffer.subarray(0, bytesRead);
+      const minimumStart = firstCompleteRecordStart(data, baseOffset);
       const { lifecycle, completionRevision, activityAt, workStartedAt, workStartRevision } = readTailSessionState(
-        buffer,
+        data,
         baseOffset,
+        minimumStart,
       );
-      const contextUsedPercent = readContextUsedPercent(buffer);
+      const contextUsedPercent = readContextUsedPercent(data, minimumStart);
       const workStart = workStartedAt != null && workStartRevision != null ? { workStartedAt, workStartRevision } : {};
       // A short read can race a truncation. Preserve the current result but
       // force another read next time rather than retaining the partial tail.
@@ -502,16 +521,17 @@ function ownedSessionFields(
 }
 
 function reconcileOwnedStatus(nativeStatus: string, sessionStatus: HostSessionPresence["status"]): string {
-  if (["approval", "awaiting-approval", "awaiting-response", "error"].includes(nativeStatus)) return nativeStatus;
+  if (["attention", "approval", "awaiting-approval", "awaiting-response", "error"].includes(nativeStatus))
+    return nativeStatus;
   if (sessionStatus === "working") return "working";
   if (sessionStatus === "complete")
     return ["unread", "complete", "completed", "done"].includes(nativeStatus) ? nativeStatus : "complete";
   return "idle";
 }
 
-function readContextUsedPercent(buffer: Buffer): number | null {
+function readContextUsedPercent(buffer: Buffer, minimumStart: number): number | null {
   for (let position = buffer.length; ; ) {
-    const line = previousMarkedLine(buffer, [TOKEN_COUNT_MARKER], position, 0);
+    const line = previousMarkedLine(buffer, [TOKEN_COUNT_MARKER], position, minimumStart);
     if (!line) return null;
     position = line.start;
     try {

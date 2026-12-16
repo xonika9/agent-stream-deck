@@ -308,6 +308,141 @@ for (const failure of ["open error", "short read"] as const) {
   });
 }
 
+test("a short read ending on a valid record without a newline is recognized and reread next time", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-short-tail-"));
+  const originalOpen = fs.open;
+  let reads = 0;
+  const mockedOpen = context.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+    const handle = await originalOpen(...args);
+    const originalRead = handle.read.bind(handle);
+    context.mock.method(handle, "read", async (buffer: Buffer, offset: number, length: number, position: number) => {
+      reads += 1;
+      return originalRead(buffer, offset, reads === 1 ? length - 1 : length, position);
+    });
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    const threadId = "10000000-0000-4000-8000-000000000018";
+    const now = Date.now();
+    await writeFile(
+      join(root, `rollout-now-${threadId}.jsonl`),
+      '{"type":"event_msg","payload":{"type":"task_started"}}\n' +
+        '{"type":"event_msg","payload":{"type":"task_complete"}}\n',
+    );
+    const index = new CodexSessionOwnershipIndex([root], 0);
+    const value = snapshotFor(threadId, false);
+    assert.equal((await index.annotate(value, now)).slots[0]!.status, "complete");
+    assert.equal(reads, 1);
+    assert.equal((await index.annotate(value, now + 1)).slots[0]!.status, "complete");
+    assert.equal(reads, 2, "a short tail read is recognized but not cached");
+  } finally {
+    mockedOpen.mock.restore();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("lifecycle, work-start and context parsing share the first complete record boundary in a bounded tail", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-leading-record-"));
+  try {
+    const threadId = "10000000-0000-4000-8000-000000000019";
+    const userStartedAt = Date.parse("2026-07-21T20:00:00.000Z");
+    const completedAt = Date.parse("2026-07-21T20:00:01.000Z");
+    const userMessage = JSON.stringify({
+      timestamp: new Date(userStartedAt).toISOString(),
+      type: "event_msg",
+      payload: { type: "user_message" },
+    });
+    const taskComplete = JSON.stringify({
+      timestamp: new Date(completedAt).toISOString(),
+      type: "event_msg",
+      payload: { type: "task_complete" },
+    });
+    const following = `${userMessage}\n${taskComplete}\n`;
+    const targetTokenCountBytes = 512 * 1024 - Buffer.byteLength(`\n${following}`);
+    const tokenCountRecord = {
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { total_tokens: 90_000 },
+          model_context_window: 100_000,
+        },
+      },
+    };
+    const tokenCountBase = JSON.stringify({ ...tokenCountRecord, pad: "" });
+    const tokenCount = JSON.stringify({
+      ...tokenCountRecord,
+      pad: "p".repeat(targetTokenCountBytes - Buffer.byteLength(tokenCountBase)),
+    });
+    const leadingPrefix = "x".repeat(64);
+    await writeFile(join(root, `rollout-now-${threadId}.jsonl`), `${leadingPrefix}${tokenCount}\n${following}`);
+    const annotated = await new CodexSessionOwnershipIndex([root], 0).annotate(
+      snapshotFor(threadId, false),
+      completedAt + 1_000,
+    );
+    const session = annotated.hostSessions?.find((candidate) => candidate.threadId === threadId);
+    assert.equal(session?.status, "complete");
+    assert.equal(session?.activityAt, completedAt);
+    assert.equal(session?.workStartedAt, userStartedAt);
+    assert.equal(session?.workStartRevision, Buffer.byteLength(`${leadingPrefix}${tokenCount}\n`));
+    assert.equal(session?.completionRevision, Buffer.byteLength(`${leadingPrefix}${tokenCount}\n${userMessage}\n`));
+    assert.equal(session?.contextUsedPercent, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a nonzero-offset 512 KiB tail without newlines supplies no record until a following record is confirmed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-unbounded-tail-"));
+  try {
+    const threadId = "10000000-0000-4000-8000-000000000020";
+    const path = join(root, `rollout-now-${threadId}.jsonl`);
+    const now = Date.parse("2026-07-21T20:00:00.000Z");
+    const prefix = "x".repeat(37);
+    const completeBase = JSON.stringify({
+      timestamp: new Date(now - 5_000).toISOString(),
+      type: "event_msg",
+      payload: { type: "task_complete" },
+      pad: "",
+    });
+    const unboundedComplete = JSON.stringify({
+      timestamp: new Date(now - 5_000).toISOString(),
+      type: "event_msg",
+      payload: { type: "task_complete" },
+      pad: "p".repeat(512 * 1024 - Buffer.byteLength(completeBase)),
+    });
+    await writeFile(path, prefix + unboundedComplete);
+    const index = new CodexSessionOwnershipIndex([root], 0);
+    const value = snapshotFor(threadId, false);
+    const orphan = (await index.annotate(value, now)).hostSessions?.find(
+      (candidate) => candidate.threadId === threadId,
+    );
+    assert.equal(orphan?.status, "idle");
+    assert.equal(orphan?.completionRevision, undefined);
+    assert.equal(orphan?.workStartedAt, undefined);
+    assert.equal(orphan?.contextUsedPercent, undefined);
+
+    const startedAt = Date.parse("2026-07-21T20:00:03.000Z");
+    const following = JSON.stringify({
+      timestamp: new Date(startedAt).toISOString(),
+      type: "event_msg",
+      payload: { type: "user_message" },
+    });
+    const previousSize = Buffer.byteLength(prefix + unboundedComplete);
+    await appendFile(path, `\n${following}`);
+    const session = (await index.annotate(value, now + 1_000)).hostSessions?.find(
+      (candidate) => candidate.threadId === threadId,
+    );
+    assert.equal(session?.status, "idle");
+    assert.equal(session?.workStartedAt, startedAt);
+    assert.equal(session?.workStartRevision, previousSize + 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 for (const change of ["replacement", "append"] as const) {
   test(`a rollout ${change} between scan and open is retried before successful reuse`, async (context) => {
     const root = await mkdtemp(join(tmpdir(), "codex-deck-rollout-scan-race-"));
@@ -377,6 +512,29 @@ test("rollout token counts expose bounded per-thread context usage without task 
     assert.equal(annotated.hostSessions?.find((session) => session.threadId === threadId)?.contextUsedPercent, 80);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("token counts are recognized regardless of JSON colon spacing and later messages cannot override them", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-context-spacing-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const variants = [
+    ["compact", ":"],
+    ["spaced", ": "],
+    ["tab", ":\t"],
+  ] as const;
+  for (const [index, [name, separator]] of variants.entries()) {
+    const threadId = `30000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`;
+    const path = join(root, `rollout-${name}-${threadId}.jsonl`);
+    const record = `{"type"${separator}"event_msg","payload":{"type"${separator}"token_count","info":{"last_token_usage":{"total_tokens"${separator}80000},"model_context_window"${separator}100000}}}\n`;
+    await writeFile(path, `${record}{"type":"event_msg","payload":{"type":"user_message","message":"token_count"}}\n`);
+    const annotated = await new CodexSessionOwnershipIndex([root], 60_000).annotate(snapshotFor(threadId, false));
+    assert.equal(annotated.slots[0]!.contextUsedPercent, 80, `${name} spacing exposes the literal percentage`);
+    assert.equal(
+      annotated.hostSessions?.find((session) => session.threadId === threadId)?.contextUsedPercent,
+      80,
+      `${name} spacing keeps the same host percentage`,
+    );
   }
 });
 
@@ -499,6 +657,27 @@ test("owned rollout lifecycle clears stale native working and unread colors", as
   }
 });
 
+test("an owned idle session preserves native attention as input", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-owned-attention-"));
+  try {
+    const threadId = "10000000-0000-4000-8000-000000000019";
+    await writeFile(
+      join(root, `rollout-now-${threadId}.jsonl`),
+      '{"type":"event_msg","payload":{"type":"task_started"}}\n' +
+        '{"type":"event_msg","payload":{"type":"turn_aborted"}}\n',
+    );
+    const value = snapshotFor(threadId, false);
+    value.slots[0]!.status = "attention";
+    const annotated = await new CodexSessionOwnershipIndex([root], 0).annotate(value, 1_000);
+    const session = annotated.hostSessions?.find((session) => session.threadId === threadId);
+    assert.equal(annotated.slots[0]!.ownedByHost, true);
+    assert.equal(session?.status, "idle");
+    assert.equal(annotated.slots[0]!.status, "attention");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("catalog ownership uses only trusted conversation ids and selected catalog tasks acknowledge completion", async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-deck-catalog-ownership-"));
   try {
@@ -546,6 +725,70 @@ test("catalog ownership uses only trusted conversation ids and selected catalog 
       afterDirectOpen.hostSessions!.find((session) => session.threadId === temporarySuffix)!.status,
       "complete",
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("temporary aliases share a UUID suffix without owning or acknowledging the canonical rollout", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-temporary-alias-"));
+  try {
+    const canonical = "10000000-0000-4000-8000-000000000092";
+    const startedAt = Date.parse("2026-07-21T20:00:00.000Z");
+    const now = Date.parse("2026-07-21T20:00:02.000Z");
+    const temporaryKey = `local:client-new-thread:${canonical}`;
+    await writeFile(
+      join(root, `rollout-now-${canonical}.jsonl`),
+      '{"timestamp":"2026-07-21T20:00:00.000Z","type":"event_msg","payload":{"type":"user_message"}}\n' +
+        '{"timestamp":"2026-07-21T20:00:01.000Z","type":"event_msg","payload":{"type":"task_complete"}}\n',
+    );
+    const value = snapshot();
+    value.slots[0] = { ...value.slots[0]!, threadKey: `local:${canonical}`, status: "unread", selected: false };
+    value.slots[1] = { ...value.slots[1]!, threadKey: temporaryKey, status: "working", selected: true };
+    const index = new CodexSessionOwnershipIndex([root], 0);
+    let annotated = await index.annotate(value, now);
+    const canonicalSession = () => annotated.hostSessions?.find((session) => session.threadId === canonical);
+    assert.equal(annotated.slots[0]!.ownedByHost, true);
+    assert.equal(annotated.slots[0]!.status, "unread");
+    assert.equal(annotated.slots[0]!.workStartedAt, startedAt);
+    assert.equal(annotated.slots[0]!.workStartRevision, 0);
+    assert.equal(canonicalSession()?.status, "complete");
+    assert.equal(annotated.slots[1]!.ownedByHost, false);
+    assert.equal(annotated.slots[1]!.status, "working");
+    assert.equal(annotated.slots[1]!.workStartedAt, undefined);
+    assert.equal(annotated.slots[1]!.workStartRevision, undefined);
+
+    value.slots[1]!.selected = false;
+    value.activeThreadKey = temporaryKey;
+    annotated = await index.annotate(value, now + 1);
+    assert.equal(canonicalSession()?.status, "complete");
+    assert.equal(annotated.slots[0]!.status, "unread");
+
+    delete value.activeThreadKey;
+    index.markOpened(temporaryKey);
+    annotated = await index.annotate(value, now + 2);
+    assert.equal(canonicalSession()?.status, "complete");
+    assert.equal(annotated.slots[0]!.status, "unread");
+
+    index.markOpened(temporaryKey, canonical);
+    annotated = await index.annotate(value, now + 3);
+    assert.equal(canonicalSession()?.status, "idle");
+    assert.equal(annotated.slots[0]!.status, "idle");
+
+    const selectedExact = new CodexSessionOwnershipIndex([root], 0);
+    value.slots[1]!.selected = false;
+    value.slots[0]!.selected = true;
+    annotated = await selectedExact.annotate(value, now + 4);
+    assert.equal(canonicalSession()?.status, "idle");
+    assert.equal(annotated.slots[0]!.status, "idle");
+
+    const openedExact = new CodexSessionOwnershipIndex([root], 0);
+    value.slots[0]!.selected = false;
+    annotated = await openedExact.annotate(value, now + 5);
+    assert.equal(canonicalSession()?.status, "complete");
+    openedExact.markOpened(`local:${canonical}`);
+    annotated = await openedExact.annotate(value, now + 6);
+    assert.equal(canonicalSession()?.status, "idle");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -647,6 +890,124 @@ test("tracked catalogs beyond the cache bound keep all outcomes and the newest d
   } finally {
     mockedOpen.mock.restore();
     syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a readable primary root survives an archive root replaced by a regular file", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-archive-file-"));
+  const primary = join(root, "sessions");
+  const archive = join(root, "archived_sessions");
+  const liveId = "10000000-0000-4000-8000-000000000021";
+  const archivedId = "10000000-0000-4000-8000-000000000022";
+  const value = snapshot();
+  value.slots[0] = { ...value.slots[0]!, threadKey: `local:${liveId}`, selected: false };
+  value.slots[1] = { ...value.slots[1]!, threadKey: `local:${archivedId}`, selected: false };
+  try {
+    await mkdir(primary);
+    await mkdir(archive);
+    await writeFile(
+      join(primary, `rollout-now-${liveId}.jsonl`),
+      '{"type":"event_msg","payload":{"type":"task_started"}}\n',
+    );
+    await writeFile(
+      join(archive, `rollout-old-${archivedId}.jsonl`),
+      '{"type":"event_msg","payload":{"type":"task_started"}}\n',
+    );
+    const index = new CodexSessionOwnershipIndex([primary, archive], 0);
+    const before = await index.annotate(value, 1_000);
+    assert.equal(before.slots[0]!.ownedByHost, true);
+    assert.equal(before.slots[1]!.ownedByHost, true);
+    assert.equal(
+      before.hostSessions?.some((session) => session.threadId === archivedId),
+      true,
+    );
+
+    await rm(archive, { recursive: true });
+    await writeFile(archive, "not a directory");
+
+    const after = await index.annotate(value, 1_001);
+    assert.equal(after.slots[0]!.ownedByHost, true);
+    assert.equal(after.slots[0]!.status, "working");
+    assert.equal(after.slots[1]!.ownedByHost, false);
+    assert.equal(
+      after.hostSessions?.some((session) => session.threadId === archivedId),
+      false,
+    );
+    assert.equal(after.hostSessions?.find((session) => session.threadId === liveId)?.status, "working");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an inaccessible archive root is contained while a live session stays annotated", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-archive-eacces-"));
+  const primary = join(root, "sessions");
+  const archive = join(root, "archived_sessions");
+  const liveId = "10000000-0000-4000-8000-000000000023";
+  const archivedId = "10000000-0000-4000-8000-000000000024";
+  const value = snapshot();
+  value.slots[0] = { ...value.slots[0]!, threadKey: `local:${liveId}`, selected: false };
+  value.slots[1] = { ...value.slots[1]!, threadKey: `local:${archivedId}`, selected: false };
+  let failArchive = false;
+  let archiveErrorCode = "EACCES";
+  const originalReaddir = fs.readdir;
+  const mockedReaddir = context.mock.method(fs, "readdir", (async (...args: Parameters<typeof fs.readdir>) => {
+    if (failArchive && String(args[0]) === archive) {
+      throw Object.assign(new Error(`synthetic ${archiveErrorCode}`), { code: archiveErrorCode });
+    }
+    return originalReaddir(...args);
+  }) as typeof fs.readdir);
+  syncBuiltinESMExports();
+  try {
+    await mkdir(primary);
+    await mkdir(archive);
+    await writeFile(
+      join(primary, `rollout-now-${liveId}.jsonl`),
+      '{"type":"event_msg","payload":{"type":"task_started"}}\n',
+    );
+    await writeFile(
+      join(archive, `rollout-old-${archivedId}.jsonl`),
+      '{"type":"event_msg","payload":{"type":"task_started"}}\n',
+    );
+    const index = new CodexSessionOwnershipIndex([primary, archive], 0);
+    const before = await index.annotate(value, 2_000);
+    assert.equal(before.slots[0]!.ownedByHost, true);
+    assert.equal(before.slots[1]!.ownedByHost, true);
+
+    failArchive = true;
+    const after = await index.annotate(value, 2_001);
+    assert.equal(after.slots[0]!.ownedByHost, true);
+    assert.equal(after.slots[0]!.status, "working");
+    assert.equal(after.slots[1]!.ownedByHost, false);
+    assert.equal(
+      after.hostSessions?.some((session) => session.threadId === archivedId),
+      false,
+    );
+
+    archiveErrorCode = "EIO";
+    await assert.rejects(
+      index.annotate(value, 2_002),
+      (error: NodeJS.ErrnoException) => error.code === "EIO",
+      "unexpected archive errors are preserved",
+    );
+  } finally {
+    mockedReaddir.mock.restore();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a primary root failure remains observable", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-primary-failure-"));
+  const primary = join(root, "sessions");
+  const archive = join(root, "archived_sessions");
+  try {
+    await mkdir(archive);
+    await writeFile(primary, "not a directory");
+    const index = new CodexSessionOwnershipIndex([primary, archive], 0);
+    await assert.rejects(index.annotate(snapshot(), 3_000), (error: NodeJS.ErrnoException) => error.code === "ENOTDIR");
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ActiveQueueRankIndex, projectActiveQueue } from "#agents";
-import { LocalActivityIndex, type HostSnapshot } from "#agents";
+import { LocalActivityIndex, visualStatusFromMicro, type HostSnapshot } from "#agents";
 import type { CodexHost, MicroSnapshot, RoutedAgentSlot } from "#agents";
 
 const mac: CodexHost = {
@@ -214,6 +214,50 @@ test("completion FIFO keeps OpenCode and T3 activity independent of Codex sessio
   const projected = projectActiveQueue(slots, inputs);
 
   assert.deepEqual(keys(projected), ["Connection:SessionA", thread(26), "Connection:sessiona", thread(25)]);
+});
+
+test("repeated completion snapshots keep the first observed transition time and accept newer explicit updates", () => {
+  const transitioning = thread(31);
+  const alreadyComplete = thread(32);
+  const input = (observedAt: number, status: string, explicit: number) => {
+    const value = snapshot(mac);
+    value.observedAt = observedAt;
+    Object.assign(value.snapshot.slots[0]!, {
+      threadKey: transitioning,
+      title: "Transitioning",
+      status,
+      activityAt: explicit,
+    });
+    Object.assign(value.snapshot.slots[1]!, {
+      threadKey: alreadyComplete,
+      title: "Complete",
+      status: "complete",
+      activityAt: 300,
+    });
+    return value;
+  };
+  const activity = new LocalActivityIndex();
+  const ranks = new ActiveQueueRankIndex();
+  const project = (value: HostSnapshot, now: number) =>
+    projectActiveQueue(activity.merge(value, now), [value], ranks, now).map((slot) => ({
+      threadKey: slot.threadKey,
+      activityAt: slot.activityAt,
+    }));
+
+  assert.deepEqual(project(input(1_000, "working", 100), 1_000), [
+    { threadKey: alreadyComplete, activityAt: 300 },
+    { threadKey: transitioning, activityAt: 100 },
+  ]);
+  const firstObserved = [
+    { threadKey: alreadyComplete, activityAt: 300 },
+    { threadKey: transitioning, activityAt: 2_000 },
+  ];
+  assert.deepEqual(project(input(2_000, "complete", 100), 2_000), firstObserved);
+  assert.deepEqual(project(input(3_000, "complete", 100), 3_000), firstObserved);
+  assert.deepEqual(project(input(4_000, "complete", 4_000), 4_000), [
+    { threadKey: alreadyComplete, activityAt: 300 },
+    { threadKey: transitioning, activityAt: 4_000 },
+  ]);
 });
 
 test("active queue puts trusted structural starts before unknown work and resolves stable ties", () => {
@@ -433,6 +477,67 @@ test("full active catalog de-duplicates local descriptors by trusted identity an
   assert.equal(merged[0]!.host.hostId, mac.hostId);
   assert.equal(merged[0]!.threadKey, `local:${conversationId}`);
   assert.equal(merged[0]!.status, "working");
+});
+
+test("merged attention mirrors stay one input card ahead of ordinary work in both orders", () => {
+  const conversationId = thread(93);
+  const ordinaryId = thread(94);
+  const ownerKey = `local:${conversationId}`;
+  const mirrors = [
+    {
+      threadKey: `remote:${conversationId}`,
+      conversationId,
+      title: "Attention mirror",
+      status: "attention",
+      selected: false,
+      activityAt: 100,
+      catalogIndex: 2,
+    },
+    {
+      threadKey: ownerKey,
+      conversationId,
+      title: "Owned idle",
+      status: "idle",
+      selected: false,
+      activityAt: 500,
+      catalogIndex: 1,
+      ownedByHost: true,
+    },
+    {
+      threadKey: `mirror:${conversationId}`,
+      conversationId,
+      title: "Working mirror",
+      status: "working",
+      selected: false,
+      activityAt: 900,
+      catalogIndex: 3,
+    },
+  ];
+  const ordinary = {
+    threadKey: `local:${ordinaryId}`,
+    conversationId: ordinaryId,
+    title: "Ordinary work",
+    status: "working",
+    selected: false,
+    activityAt: 1_000,
+    catalogIndex: 0,
+    ownedByHost: true,
+    workStartedAt: 1_000,
+    workStartRevision: 1,
+  };
+  for (const candidates of [[ordinary, ...mirrors], [...mirrors].reverse().concat(ordinary)]) {
+    const input = snapshot(mac, [{ threadId: conversationId, activityAt: 900, status: "idle" }]);
+    input.snapshot.activeCatalog = { complete: true, candidates };
+    const projected = projectActiveQueue(new LocalActivityIndex().mergeActiveCatalog(input, 2_000), [input]);
+    assert.deepEqual(
+      projected.map((slot) => slot.threadKey),
+      [ownerKey, ordinary.threadKey],
+    );
+    assert.equal(projected[0]!.status, "attention");
+    assert.equal(visualStatusFromMicro(projected[0]!.status), "input");
+    assert.equal(projected[0]!.host.hostId, mac.hostId);
+    assert.equal(projected[0]!.id, 0);
+  }
 });
 
 test("custom source keeps the fixed native six instead of pooling the full catalog", () => {

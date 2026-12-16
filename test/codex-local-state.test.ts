@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LocalActivityIndex } from "#agents";
+import { LocalActivityIndex, visualStatusFromMicro } from "#agents";
 import { createMicroSnapshot, host } from "./support/micro-snapshot.js";
 
 const snapshot = createMicroSnapshot();
@@ -23,6 +23,41 @@ test("single-host agent modes preserve Codex's native six-slot order", () => {
       merged.map((slot) => slot.id),
       [0, 1, 2, 3, 4, 5],
     );
+  }
+});
+
+test("attention mirror outranks an idle mirror in both orders without changing ownership priority", () => {
+  const conversationId = "00000000-0000-4000-8000-000000000092";
+  const attentionKey = `remote:${conversationId}`;
+  const idleKey = `local:${conversationId}`;
+  const candidates = [
+    {
+      threadKey: attentionKey,
+      conversationId,
+      title: "Attention",
+      status: "attention",
+      selected: false,
+      activityAt: 100,
+      catalogIndex: 0,
+    },
+    {
+      threadKey: idleKey,
+      conversationId,
+      title: "Idle",
+      status: "idle",
+      selected: false,
+      activityAt: 900,
+      catalogIndex: 1,
+    },
+  ];
+  for (const ordered of [candidates, [...candidates].reverse()]) {
+    const input = { host, snapshot: structuredClone(snapshot), observedAt: 2_000 };
+    input.snapshot.activeCatalog = { complete: true, candidates: ordered };
+    const merged = new LocalActivityIndex().mergeActiveCatalog(input, 2_000);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0]!.threadKey, attentionKey);
+    assert.equal(merged[0]!.status, "attention");
+    assert.equal(visualStatusFromMicro(merged[0]!.status), "input");
   }
 });
 
@@ -66,6 +101,66 @@ test("tracked local catalog ownership keeps work-start metadata without lending 
     .find((slot) => slot.threadKey?.includes("client-new-thread"));
   assert.equal(temporary?.workStartedAt, undefined);
   assert.equal(temporary?.workStartRevision, undefined);
+});
+
+test("temporary catalog aliases neither lend work starts nor acknowledge the canonical row", () => {
+  const shared = "00000000-0000-4000-8000-000000000092";
+  const temporaryKey = `local:client-new-thread:${shared}`;
+  const input = { host, snapshot: structuredClone(snapshot), observedAt: 2_000 };
+  input.snapshot.slots.forEach((slot) => {
+    slot.selected = false;
+    slot.status = "idle";
+  });
+  input.snapshot.hostSessions = [
+    {
+      threadId: shared,
+      activityAt: 1_900,
+      status: "complete",
+      completionRevision: 10,
+      workStartedAt: 1_800,
+      workStartRevision: 7,
+    },
+  ];
+  input.snapshot.activeCatalog = {
+    complete: true,
+    candidates: [
+      {
+        threadKey: `local:${shared}`,
+        conversationId: shared,
+        title: "Canonical",
+        status: "unread",
+        selected: false,
+        catalogIndex: 7,
+      },
+      {
+        threadKey: temporaryKey,
+        title: "Temporary",
+        status: "working",
+        selected: true,
+        catalogIndex: 8,
+      },
+    ],
+  };
+  const index = new LocalActivityIndex();
+  let merged = index.mergeActiveCatalog(input, 2_000);
+  const canonical = () => merged.find((slot) => slot.conversationId === shared);
+  const temporary = () => merged.find((slot) => slot.threadKey === temporaryKey);
+  assert.equal(canonical()?.status, "unread");
+  assert.equal(canonical()?.workStartedAt, 1_800);
+  assert.equal(canonical()?.workStartRevision, 7);
+  assert.equal(temporary()?.workStartedAt, undefined);
+  assert.equal(temporary()?.workStartRevision, undefined);
+
+  input.snapshot.activeCatalog.candidates[1]!.selected = false;
+  input.snapshot.activeThreadKey = temporaryKey;
+  merged = index.mergeActiveCatalog(input, 2_000);
+  assert.equal(canonical()?.status, "unread");
+  assert.equal(temporary()?.workStartedAt, undefined);
+
+  delete input.snapshot.activeThreadKey;
+  input.snapshot.activeCatalog.candidates[0]!.selected = true;
+  merged = index.mergeActiveCatalog(input, 2_000);
+  assert.equal(canonical()?.status, "idle");
 });
 
 test("local catalog acknowledgement retains the viewed revision and admits a later completion", () => {

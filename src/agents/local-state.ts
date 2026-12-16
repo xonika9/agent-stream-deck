@@ -1,7 +1,7 @@
 import type { CodexHost, HostSessionPresence, MicroAgentCandidate, MicroSnapshot, RoutedAgentSlot } from "./types.js";
 
 export type HostSnapshot = { host: CodexHost; snapshot: MicroSnapshot; observedAt: number };
-type ActivityRecord = { activityAt: number; signature: string; lastSeenAt: number };
+type ActivityRecord = { activityAt: number; signature: string; explicit: number | null; lastSeenAt: number };
 type SessionOwner = { input: HostSnapshot; session: HostSessionPresence };
 const SESSION_COMPLETION_FALLBACK_MS = 5 * 60_000;
 
@@ -109,10 +109,14 @@ export class LocalActivityIndex {
     const prior = this.activity.get(key);
     const explicit = validTimestamp(explicitValue);
     const changed = prior != null && prior.signature !== signature;
+    const explicitChanged = explicit !== (prior?.explicit ?? null);
     // Snapshot receipt is not task activity. Only an explicit renderer time or
     // an actually observed state change may advance task recency.
-    const activityAt = changed ? Math.max(explicit ?? 0, observedAt) : (explicit ?? prior?.activityAt ?? 0);
-    this.activity.set(key, { activityAt, signature, lastSeenAt: now });
+    let activityAt: number;
+    if (changed) activityAt = Math.max(explicit ?? 0, observedAt);
+    else if (explicitChanged) activityAt = explicit ?? prior?.activityAt ?? 0;
+    else activityAt = prior?.activityAt ?? 0;
+    this.activity.set(key, { activityAt, signature, explicit, lastSeenAt: now });
     return activityAt;
   }
 
@@ -180,7 +184,7 @@ function mergeMirrors(
     sessionStatus === "complete" &&
     statusSessionOwner != null &&
     newestObservation - statusSessionOwner.session.activityAt <= SESSION_COMPLETION_FALLBACK_MS;
-  const attention = ["approval", "awaiting-approval", "awaiting-response", "error"];
+  const attention = ["attention", "approval", "awaiting-approval", "awaiting-response", "error"];
   const attentionStatus = attention.find((status) => statusCandidates.some((candidate) => candidate.status === status));
   const completionLike = ["complete", "completed", "done"];
   const status = attentionStatus
@@ -248,27 +252,31 @@ function compareActivity(left: RoutedAgentSlot, right: RoutedAgentSlot): number 
 }
 
 function hostStatusPriority(status: string): number {
-  if (["working", "thinking", "approval", "awaiting-approval", "awaiting-response"].includes(status)) return 3;
+  if (["working", "thinking", "attention", "approval", "awaiting-approval", "awaiting-response"].includes(status))
+    return 3;
   if (["unread", "error", "complete", "completed", "done"].includes(status)) return 2;
   if (status === "idle") return 1;
   return 0;
 }
 
 function mirrorStatusPriority(status: string): number {
-  if (["working", "thinking", "approval", "awaiting-approval", "awaiting-response"].includes(status)) return 4;
+  if (["working", "thinking", "attention", "approval", "awaiting-approval", "awaiting-response"].includes(status))
+    return 4;
   if (["unread", "error"].includes(status)) return 3;
   if (["complete", "completed", "done"].includes(status)) return 2;
   if (status === "idle") return 1;
   return 0;
 }
 const BARE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TEMPORARY_THREAD_MARKER = "client-new-thread";
 
 export function threadIdentity(value: string): string {
+  if (value.toLowerCase().includes(TEMPORARY_THREAD_MARKER)) return value;
   return value.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)?.[0]?.toLowerCase() ?? value;
 }
 
 function derivedConversationIdentity(threadKey: string | null): { conversationId?: string } {
-  if (!threadKey || threadKey.toLowerCase().includes(":client-new-thread:")) return {};
+  if (!threadKey || threadKey.toLowerCase().includes(TEMPORARY_THREAD_MARKER)) return {};
   const identity = threadIdentity(threadKey);
   return BARE_UUID.test(identity) ? { conversationId: identity } : {};
 }
