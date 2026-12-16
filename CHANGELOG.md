@@ -2,6 +2,22 @@
 
 Versions through `0.7.0.2` below are the historical upstream releases by Dazer. Starting with `1.0.0`, releases belong to the xonika9 fork and use its own plugin identity. Releases after `2.2.2` use calendar versions `YY.M.D.N` (Moscow date, daily release number).
 
+## 26.12.16.1 - 2026-12-16
+
+### Highlights
+
+- **Hardened Stream Deck key routing and settings:** Agent keys route presses strictly to the last rendered assignment, coalesce repeated key-downs until release, keep reasoning-hold timers bounded and cancelled on stop, recover automatically from failed Codex/OpenCode initialization every 30 seconds, clear emptied Micro slots to a neutral keycap, keep usage property inspectors synchronized with external settings updates, and enforce Codex-only selection on Windows without overwriting saved macOS settings.
+- **Safer key rendering, icons, and quota accuracy:** local user SVG icons are confined to regular files up to 256 KiB inside the icon directory without symlinks, imported SVGs preserve IDs, references, and `<style>` blocks while rejecting nested `<svg>`, titles wrap and truncate on grapheme boundaries with XML-safe normalization, stopped Codex clears stale bridge quota/credits while preserving fresh CodexBar windows, and CodexBar reads validate file metadata across the read while keeping standard 5-hour and weekly windows within the 8-window cap.
+- **Hardened Codex bridge and macOS/Windows launchers:** CDP discovery disables HTTP redirects, caps responses at 1 MiB, and restricts WebSocket targets to the discovered loopback port; invalid CDP envelopes and failed writes settle cleanly; `New Task` opening is bounded to 5 seconds; macOS discovery subprocesses have finite timeouts; watcher PID lock recovery closes reclaim races and handles `ESRCH`/`EPERM` cleanly; macOS watcher scripts fall back to bundled Node in `Codex.app`/`ChatGPT.app` without Spotlight; macOS host identity metadata preserves `platform: "darwin"` and cleans up failed atomic writes; Windows PowerShell probes reject redirects and validate port ranges.
+- **Hardened T3 Code and OpenCode integrations (local and SSH):** T3 runtime files, PIDs, 16 KiB ticket responses, and 8 MiB SSH responses are strictly validated and bounded; dead T3 setup locks are reclaimed safely; reconnecting preserves unrelated config fields; remote SSH deadlines surface as `TimeoutError`, remote usage readers answer WebSocket Ping frames, per-connection T3 usage caches expire from each server's own success time and abort cleanly on stop, malformed provider data ages out instead of immediately blanking keys, and local vs. remote thread keys stay disjoint. OpenCode contains SSH stdin/process errors, drains tunnel output, publishes identity secrets atomically only when missing, cancels sibling requests and readiness probes on failure/retirement, and verifies exact ancestor session IDs.
+- **Hardened release packaging and verification:** both launcher archives now ship `docs/T3CODE_COMPATIBILITY.md`, `check:version` and `prepare-release` verify both `package-lock.json` root versions (also enforced in CI), release staging preserves previous releases on failure, `audit:release` checks current private state filenames and rejects symlinks, and macOS packaging handles quoted/spaced repository paths safely.
+
+### Compatibility
+
+- Local user SVG icons placed in the icons folder must be regular files (up to 256 KiB); symlinks inside the icons folder are no longer followed and fall back to labeled keycaps.
+- Profiles, saved settings, existing Codex / OpenCode / T3 Code connections, and plugin/action UUIDs (including legacy `rate-limit-reset`) are unchanged. Reinstalling the launcher is optional unless you want the updated macOS/Windows launcher hardening immediately.
+- Automated validation (lint, boundaries, typecheck, version check, unit/integration suite, plugin validation, packaging, checksum verification, and release audit) passed on macOS in an isolated copy. Live Stream Deck app, physical Stream Deck hardware, native Windows execution, and live remote SSH host checks were not separately run for this release.
+
 ## 26.12.8.2 - 2026-12-08
 
 ### Highlights
