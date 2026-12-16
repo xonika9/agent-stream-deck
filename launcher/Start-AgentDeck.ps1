@@ -303,9 +303,11 @@ function Get-HealthyDebugPort($Processes) {
   foreach ($process in $Processes) {
     if ([string]::IsNullOrWhiteSpace($process.CommandLine)) { continue }
     if ($process.CommandLine -match '--remote-debugging-port=(\d+)') {
-      $candidate = [int]$Matches[1]
+      $candidate = 0
+      if (-not [int]::TryParse($Matches[1], [ref]$candidate)) { continue }
+      if ($candidate -lt 1 -or $candidate -gt 65535) { continue }
       try {
-        $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$candidate/json/version" -TimeoutSec 1
+        $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$candidate/json/version" -TimeoutSec 1 -MaximumRedirection 0
         if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) { return $candidate }
       }
       catch { }

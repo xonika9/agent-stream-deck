@@ -97,9 +97,11 @@ function Get-HealthyDebugPort($Processes) {
   foreach ($process in $Processes) {
     if ([string]::IsNullOrWhiteSpace($process.CommandLine)) { continue }
     if ($process.CommandLine -match '--remote-debugging-port=(\d+)') {
-      $candidate = [int]$Matches[1]
+      $candidate = 0
+      if (-not [int]::TryParse($Matches[1], [ref]$candidate)) { continue }
+      if ($candidate -lt 1 -or $candidate -gt 65535) { continue }
       try {
-        $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$candidate/json/version" -TimeoutSec 1
+        $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$candidate/json/version" -TimeoutSec 1 -MaximumRedirection 0
         if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) { return $candidate }
       }
       catch { }
@@ -112,9 +114,11 @@ function Clear-StalePortFile {
   if (-not (Test-Path -LiteralPath $statePath)) { return }
   try {
     $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
-    $port = [int]$state.port
-    $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 1
-    if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) { return }
+    $port = 0
+    if ([int]::TryParse([string]$state.port, [ref]$port) -and $port -ge 1 -and $port -le 65535) {
+      $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 1 -MaximumRedirection 0
+      if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) { return }
+    }
   }
   catch { }
   Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue

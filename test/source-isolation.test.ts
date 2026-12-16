@@ -54,6 +54,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
   });
 } else {
   const { CodexMicroRendererBridge, CodexSource } = await import("#codex");
+  const { getOrCreateHostIdentity, readHostIdentity } = await import("../src/runtime/host-identity.js");
   const host = { ...macHost, platform: process.platform as "darwin" | "win32" };
 
   function gate<T = void>() {
@@ -83,6 +84,141 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     });
     context.after(syncBuiltinESMExports);
   }
+
+  async function temporaryHostState(context: TestContext) {
+    const root = await fsPromises.mkdtemp(join(tmpdir(), "host-identity-atomic-"));
+    context.after(() => fsPromises.rm(root, { recursive: true, force: true }));
+    const directory = join(root, "state");
+    return { directory, path: join(directory, "host.json") };
+  }
+
+  test("host identity atomic writes remove writer temporaries and preserve sentinels on failure", async (context) => {
+    const { directory, path } = await temporaryHostState(context);
+    const clock = 1_765_000_000_000;
+    context.mock.method(Date, "now", () => clock);
+    await fsPromises.mkdir(directory, { recursive: true });
+    const sentinel = {
+      hostId: "22222222-2222-4222-8222-222222222222",
+      hostName: "sentinel-host",
+      platform: process.platform === "darwin" ? "win32" : "darwin",
+    };
+    const destination = `${JSON.stringify(sentinel, null, 2)}\n`;
+    await fsPromises.writeFile(path, destination, { mode: 0o640 });
+    const destinationMode = (await fsPromises.stat(path)).mode & 0o777;
+    const oldTemporary = `${path}.${process.pid}.${clock}.tmp`;
+    const unrelatedTemporary = join(directory, ".host.json.preexisting.tmp");
+    await fsPromises.writeFile(oldTemporary, "old temporary sentinel\n");
+    await fsPromises.writeFile(unrelatedTemporary, "unrelated temporary sentinel\n");
+    const expectedEntries = [".host.json.preexisting.tmp", "host.json", `host.json.${process.pid}.${clock}.tmp`].sort();
+    const original = { writeFile: fsPromises.writeFile, rename: fsPromises.rename };
+    const restore = () => {
+      fsPromises.writeFile = original.writeFile;
+      fsPromises.rename = original.rename;
+      syncBuiltinESMExports();
+    };
+    const expectUnchanged = async () => {
+      assert.equal(await fsPromises.readFile(path, "utf8"), destination);
+      if (process.platform !== "win32") {
+        assert.equal((await fsPromises.stat(path)).mode & 0o777, destinationMode);
+      }
+      assert.equal(await fsPromises.readFile(oldTemporary, "utf8"), "old temporary sentinel\n");
+      assert.equal(await fsPromises.readFile(unrelatedTemporary, "utf8"), "unrelated temporary sentinel\n");
+      assert.deepEqual((await fsPromises.readdir(directory)).sort(), expectedEntries);
+    };
+
+    const writeFailure = Object.assign(new Error("forced host identity write failure"), { code: "EIO" });
+    fsPromises.writeFile = (async (file: unknown, data: unknown, options: unknown) => {
+      await original.writeFile(file as string, data as string, options as never);
+      throw writeFailure;
+    }) as unknown as typeof fsPromises.writeFile;
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(getOrCreateHostIdentity(path), (error) => error === writeFailure);
+    } finally {
+      restore();
+    }
+    await expectUnchanged();
+
+    const renameFailure = Object.assign(new Error("forced host identity rename failure"), { code: "EIO" });
+    fsPromises.rename = (async () => {
+      throw renameFailure;
+    }) as unknown as typeof fsPromises.rename;
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(getOrCreateHostIdentity(path), (error) => error === renameFailure);
+    } finally {
+      restore();
+    }
+    await expectUnchanged();
+
+    const retried = await getOrCreateHostIdentity(path);
+    assert.equal(retried.hostId, sentinel.hostId);
+    assert.equal(retried.hostName, sentinel.hostName);
+    assert.equal(retried.platform, process.platform);
+    assert.deepEqual(await readHostIdentity(path), retried);
+    assert.deepEqual((await fsPromises.readdir(directory)).sort(), expectedEntries);
+    assert.equal(await fsPromises.readFile(oldTemporary, "utf8"), "old temporary sentinel\n");
+    assert.equal(await fsPromises.readFile(unrelatedTemporary, "utf8"), "unrelated temporary sentinel\n");
+    if (process.platform !== "win32") {
+      assert.equal((await fsPromises.stat(path)).mode & 0o777, 0o600);
+    }
+  });
+
+  test("host identity concurrent same-clock writes use unique exclusive temporaries", async (context) => {
+    const { directory, path } = await temporaryHostState(context);
+    context.mock.method(Date, "now", () => 1_765_000_000_001);
+    const originalWriteFile = fsPromises.writeFile;
+    let arrivals = 0;
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fsPromises.writeFile = (async (file: unknown, data: unknown, options: unknown) => {
+      if (++arrivals === 2) release();
+      await barrier;
+      return originalWriteFile(file as string, data as string, options as never);
+    }) as unknown as typeof fsPromises.writeFile;
+    syncBuiltinESMExports();
+    let results: PromiseSettledResult<unknown>[];
+    try {
+      results = await Promise.allSettled([getOrCreateHostIdentity(path), getOrCreateHostIdentity(path)]);
+    } finally {
+      fsPromises.writeFile = originalWriteFile;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(
+      results.map((result) => result.status),
+      ["fulfilled", "fulfilled"],
+    );
+    const identity = JSON.parse(await fsPromises.readFile(path, "utf8")) as { hostId: string; platform: string };
+    assert.match(identity.hostId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+    assert.equal(identity.platform, process.platform);
+    assert.deepEqual(await fsPromises.readdir(directory), ["host.json"]);
+  });
+
+  test("host identity write leaves a pre-existing temporary it did not create intact", async (context) => {
+    const { directory, path } = await temporaryHostState(context);
+    const originalWriteFile = fsPromises.writeFile;
+    let existingTemporary = "";
+    fsPromises.writeFile = (async (file: unknown, data: unknown, options: unknown) => {
+      existingTemporary = String(file);
+      await originalWriteFile(existingTemporary, "pre-existing collision sentinel\n", "utf8");
+      return originalWriteFile(file as string, data as string, options as never);
+    }) as unknown as typeof fsPromises.writeFile;
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        getOrCreateHostIdentity(path),
+        (error) => (error as NodeJS.ErrnoException).code === "EEXIST",
+      );
+    } finally {
+      fsPromises.writeFile = originalWriteFile;
+      syncBuiltinESMExports();
+    }
+    assert.match(existingTemporary, /\.tmp$/);
+    assert.equal(await fsPromises.readFile(existingTemporary, "utf8"), "pre-existing collision sentinel\n");
+    assert.deepEqual(await fsPromises.readdir(directory), [existingTemporary.slice(directory.length + 1)]);
+  });
 
   test("Codex source persists a platform correction only in subprocess temporary state", async (context) => {
     const stateRoot =

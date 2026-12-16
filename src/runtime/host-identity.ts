@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { agentDeckStateRoot } from "./paths.js";
@@ -22,9 +22,22 @@ export async function getOrCreateHostIdentity(path = hostFile()): Promise<CodexH
     existing.codexVersion !== value.codexVersion
   ) {
     await mkdir(dirname(path), { recursive: true });
-    const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    await rename(temporary, path);
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    let created = false;
+    try {
+      await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      created = true;
+      await rename(temporary, path);
+    } catch (error) {
+      if (created || (error as NodeJS.ErrnoException).code !== "EEXIST") {
+        await rm(temporary, { force: true }).catch(() => {});
+      }
+      throw error;
+    }
   }
   return value;
 }

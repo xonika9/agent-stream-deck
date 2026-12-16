@@ -1,14 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { build } from "esbuild";
+import { WebSocketServer } from "ws";
 // @ts-expect-error Build options are shared with plain ESM release scripts.
 import { buildOptions } from "../scripts/build-options.mjs";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -90,10 +103,198 @@ test("a running plugin follows the launcher's state directory move without a res
   assert.equal((await readHostIdentity())?.hostName, "after-move");
 });
 
+test("macOS launcher writes runtime-compatible host identity and preserves stable fields", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-host-identity-")));
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const wsPort = address.port;
+  server.on("connection", (socket) => {
+    let evaluations = 0;
+    socket.on("message", (raw) => {
+      const { id } = JSON.parse(String(raw)) as { id: number };
+      evaluations++;
+      // A runtime override connection evaluates the expression and then the native snapshot.
+      const value = evaluations === 2 ? { slots: Array.from({ length: 6 }, () => ({})) } : { ready: true };
+      socket.send(JSON.stringify({ id, result: { result: { value } } }));
+    });
+  });
+  try {
+    const app = join(root, "Codex.app");
+    await mkdir(join(app, "Contents", "MacOS"), { recursive: true });
+    const infoPath = join(app, "Contents", "Info.plist");
+    const writeApp = async (version: string) => {
+      await writeFile(
+        infoPath,
+        JSON.stringify({
+          CFBundleIdentifier: "com.openai.codex",
+          CFBundleExecutable: "Codex",
+          CFBundleShortVersionString: version,
+          CFBundleVersion: "100",
+        }),
+      );
+      await writeFile(join(app, "Contents", "MacOS", "Codex"), "fixture executable");
+    };
+    await writeApp("26.930.31730");
+    const runtime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: runtime,
+      ...buildOptions("macos", true),
+    });
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const hostNamePath = join(root, "host-name.txt");
+    await writeFile(hostNamePath, "Fixture Mac\n");
+    const mockPath = join(root, "mock.mjs");
+    await writeFile(
+      mockPath,
+      `
+      import childProcess from "node:child_process";
+      import fsp from "node:fs/promises";
+      import { readFileSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const home = ${JSON.stringify(home)};
+      const appPath = ${JSON.stringify(app)};
+      const hostNamePath = ${JSON.stringify(hostNamePath)};
+      const wsPort = ${wsPort};
+      const originalReaddir = fsp.readdir;
+      fsp.readdir = (path, ...args) => {
+        if (path === "/Applications" || path === home + "/Applications") return Promise.resolve([]);
+        return originalReaddir(path, ...args);
+      };
+      childProcess.spawnSync = (command, args) => {
+        if (command === "/bin/ps") return { status: 0, stdout: "100 1 Mon Dec 15 10:00:00 2026 " + appPath + "/Contents/MacOS/Codex --remote-debugging-address=127.0.0.1 --remote-debugging-port=" + wsPort, stderr: "" };
+        if (command === "/usr/bin/mdfind") return { status: 0, stdout: appPath, stderr: "" };
+        if (command === "/usr/sbin/scutil") return { status: 0, stdout: readFileSync(hostNamePath, "utf8"), stderr: "" };
+        if (command === "/usr/bin/plutil") {
+          return { status: 0, stdout: JSON.parse(readFileSync(args[5], "utf8"))[args[1]], stderr: "" };
+        }
+        throw new Error("Unexpected external command: " + command);
+      };
+      childProcess.spawn = () => ({ unref() {} });
+      globalThis.fetch = async (input) => {
+        if (String(input).endsWith("/json/list")) {
+          return new Response(JSON.stringify([{
+            type: "page",
+            url: "app://deck/index.html",
+            webSocketDebuggerUrl: "ws://127.0.0.1:" + wsPort,
+          }]));
+        }
+        return new Response("{}");
+      };
+      syncBuiltinESMExports();
+    `,
+    );
+    const stateRoot = join(home, "Library/Application Support/AgentDeck");
+    const hostPath = join(stateRoot, "host.json");
+    const bridgePath = join(stateRoot, "codex-micro-bridge.json");
+    const runLauncher = async () => {
+      const child = spawn(process.execPath, ["--import", mockPath, runtime, "start"], {
+        env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, CODEX_DECK_APP_PATH: "" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+      const { code, signal } = await new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+        child.once("close", (code, signal) => resolve({ code, signal }));
+      });
+      clearTimeout(timer);
+      assert.equal(code, 0, stderr || stdout || `signal ${signal}`);
+    };
+
+    await runLauncher();
+    const first = await readHostIdentity(hostPath);
+    assert.ok(first);
+    assert.equal(first.platform, "darwin");
+    assert.equal(first.hostName, "Fixture Mac");
+    assert.match(first.hostId, /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+    assert.equal(first.codexVersion, undefined);
+    const firstRaw = JSON.parse(await readFile(hostPath, "utf8"));
+    assert.equal(firstRaw.platform, "darwin");
+    const firstBridge = JSON.parse(await readFile(bridgePath, "utf8"));
+    assert.equal(firstBridge.platform, "darwin");
+    assert.equal(firstBridge.hostId, first.hostId);
+    assert.equal(firstBridge.codexVersion, "26.930.31730");
+
+    const longVersion = `  ${"26.930.31730-".repeat(6)}  `;
+    const boundedVersion = "26.930.31730-".repeat(6).slice(0, 64);
+    await writeFile(
+      hostPath,
+      JSON.stringify({ hostId: first.hostId, hostName: "Fixture Mac", codexVersion: longVersion }),
+    );
+    await writeFile(hostNamePath, "Renamed Mac\n");
+    await writeApp("27.1.0");
+    await runLauncher();
+    const renamed = await readHostIdentity(hostPath);
+    assert.ok(renamed);
+    assert.equal(renamed.hostId, first.hostId, "a valid stable host ID is preserved across renames");
+    assert.equal(renamed.hostName, "Renamed Mac");
+    assert.equal(renamed.platform, "darwin");
+    assert.equal(renamed.codexVersion, boundedVersion);
+    const renamedRaw = JSON.parse(await readFile(hostPath, "utf8"));
+    assert.equal(renamedRaw.platform, "darwin");
+    assert.equal(renamedRaw.codexVersion, boundedVersion);
+    const renamedBridge = JSON.parse(await readFile(bridgePath, "utf8"));
+    assert.equal(renamedBridge.hostId, first.hostId);
+    assert.equal(renamedBridge.platform, "darwin");
+    assert.equal(
+      renamedBridge.codexVersion,
+      "27.1.0",
+      "the current installation version is authoritative in bridge state",
+    );
+
+    const before = await stat(hostPath);
+    await runLauncher();
+    const after = await stat(hostPath);
+    assert.equal(after.ino, before.ino, "an unchanged host identity is not rewritten");
+    assert.equal(after.mtimeMs, before.mtimeMs);
+    assert.deepEqual(await readHostIdentity(hostPath), renamed);
+
+    for (const malformedId of ["-".repeat(36), "00000000-0000-0000-0000-000000000000"]) {
+      await writeFile(
+        hostPath,
+        JSON.stringify({
+          hostId: malformedId,
+          hostName: "Renamed Mac",
+          platform: "darwin",
+          codexVersion: boundedVersion,
+        }),
+      );
+      await runLauncher();
+      const recovered = await readHostIdentity(hostPath);
+      assert.ok(recovered);
+      assert.notEqual(recovered.hostId, malformedId, "a malformed host ID must be regenerated");
+      assert.match(recovered.hostId, /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+      assert.equal(recovered.platform, "darwin");
+      assert.equal(recovered.codexVersion, boundedVersion);
+      const recoveredBridge = JSON.parse(await readFile(bridgePath, "utf8"));
+      assert.equal(recoveredBridge.hostId, recovered.hostId);
+      assert.equal(recoveredBridge.codexVersion, "27.1.0");
+    }
+  } finally {
+    for (const socket of server.clients) socket.terminate();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("LaunchAgent uses a dynamic Node resolver instead of pinning an NVM version", () => {
   const launcher = buildWatcherLaunchScript("/tmp/Agent Deck/runtime.mjs");
   const plist = buildLaunchAgentPlist("/tmp/Agent Deck/watcher-launch.sh");
   assert.match(launcher, /\.nvm\/versions\/node\/\*\/bin\/node/);
+  assert.match(launcher, /\/Applications\/Codex\.app/);
+  assert.match(launcher, /\/Applications\/ChatGPT\.app/);
   assert.match(launcher, /Contents\/Resources\/cua_node\/bin\/node/);
   assert.match(launcher, /Node\.js 24 or newer/);
   assert.match(plist, /<string>\/bin\/zsh<\/string>/);
@@ -107,9 +308,111 @@ test("manual and double-click launch resolve Node outside an interactive shell",
     readFile(new URL("../launcher/start-agent-deck.sh", import.meta.url), "utf8"),
   );
   assert.match(source, /\.nvm\/versions\/node\/\*\/bin\/node/);
+  assert.match(source, /\/Applications\/Codex\.app/);
+  assert.match(source, /\/Applications\/ChatGPT\.app/);
   assert.match(source, /Contents\/Resources\/cua_node\/bin\/node/);
   assert.match(source, /node_major/);
   assert.doesNotMatch(source, /exec \/usr\/bin\/env node/);
+});
+
+test("watcher launch script finds bundled Node when Spotlight is unavailable", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-node-")));
+  try {
+    const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+    const runtime = join(root, "runtime.mjs");
+    await writeFile(runtime, "// fixture runtime\n");
+    const bin = join(root, "bin");
+    await mkdir(bin, { recursive: true });
+    const mdfind = join(bin, "mdfind");
+    await writeFile(mdfind, "#!/bin/zsh\nexit 0\n");
+    await chmod(mdfind, 0o755);
+    const date = join(bin, "date");
+    await writeFile(date, "#!/bin/zsh\nprint -r -- 2026-01-01T00:00:00Z\n");
+    await chmod(date, 0o755);
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    const bundledNode = (app: string) => join(root, "Applications", app, "Contents/Resources/cua_node/bin/node");
+    const homebrewNode = join(root, "opt/homebrew/bin/node");
+    const writeCandidate = async (path: string, version: string, marker?: string) => {
+      await mkdir(dirname(path), { recursive: true });
+      const body = marker
+        ? `#!/bin/zsh
+if [[ "\${1:-}" == "--version" ]]; then
+  print -r -- ${quote(version)}
+  exit 0
+fi
+for arg in "$@"; do
+  print -r -- "$arg"
+done > ${quote(marker)}
+exit 23
+`
+        : `#!/bin/zsh
+if [[ "\${1:-}" == "--version" ]]; then
+  print -r -- ${quote(version)}
+  exit 0
+fi
+exit 99
+`;
+      await writeFile(path, body);
+      await chmod(path, 0o755);
+    };
+    await writeCandidate(homebrewNode, "v23.9.0");
+    const launch = async (selected?: "Codex.app" | "ChatGPT.app") => {
+      await rm(join(root, "Applications"), { recursive: true, force: true });
+      const marker = join(root, selected ? `marker-${selected}` : "marker-none");
+      if (selected) {
+        await writeCandidate(bundledNode(selected), "v24.16.0", marker);
+        const other = selected === "Codex.app" ? "ChatGPT.app" : "Codex.app";
+        await writeCandidate(bundledNode(other), "v22.0.0");
+      } else {
+        await writeCandidate(bundledNode("Codex.app"), "v23.9.0");
+        await writeCandidate(bundledNode("ChatGPT.app"), "v21.0.0");
+      }
+      const log = join(root, selected ? `watcher-${selected}.log` : "watcher-none.log");
+      const scriptPath = join(root, "watcher-launch.sh");
+      const script = buildWatcherLaunchScript(runtime, "tok'en with space", log)
+        .replaceAll("/opt/homebrew/bin/node", homebrewNode)
+        .replaceAll("/usr/local/bin/node", join(root, "usr/local/bin/node"))
+        .replaceAll("/Applications/Codex.app", join(root, "Applications/Codex.app"))
+        .replaceAll("/Applications/ChatGPT.app", join(root, "Applications/ChatGPT.app"))
+        .replaceAll("/usr/bin/mdfind", mdfind)
+        .replaceAll("/bin/date", date);
+      await writeFile(scriptPath, script);
+      await chmod(scriptPath, 0o755);
+      const result = spawnSync("/bin/zsh", [scriptPath, "custom 'arg' with space"], {
+        env: { ...process.env, HOME: home },
+        encoding: "utf8",
+      });
+      return { result, log, marker };
+    };
+
+    for (const selected of ["Codex.app", "ChatGPT.app"] as const) {
+      const { result, log, marker } = await launch(selected);
+      assert.equal(result.status, 23, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.equal(result.stderr, "");
+      assert.deepEqual((await readFile(marker, "utf8")).trimEnd().split("\n"), [
+        runtime,
+        "custom 'arg' with space",
+        "tok'en with space",
+      ]);
+      await assert.rejects(readFile(log));
+    }
+
+    const { result, log, marker } = await launch();
+    assert.equal(result.status, 78, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "");
+    await assert.rejects(readFile(marker));
+    assert.equal(
+      await readFile(log, "utf8"),
+      "2026-01-01T00:00:00Z [launcher] Node.js 24 or newer was not found; watcher did not start.\n",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("macOS release packaging preserves executable launchers", async () => {
@@ -148,19 +451,27 @@ test("macOS discovery reuses only stable metadata while checking fresh candidate
       import { syncBuiltinESMExports } from "node:module";
       import { join } from "node:path";
       const root = ${JSON.stringify(root)};
-      let candidates = [], running = [], nextRunning, generation = 0, plutil = 0, fail = false, race;
+      let candidates = [], running = [], nextRunning, generation = 0, plutil = 0, fail = false, race, processFailure, mdfindFailure;
       const originalReaddir = fsp.readdir;
       fsp.readdir = (path, ...args) => {
         if (path === "/Applications" || path === join(root, "Applications")) return Promise.resolve([]);
         throw new Error("Unexpected directory read");
       };
-      cp.spawnSync = (command, args) => {
+      cp.spawnSync = (command, args, options = {}) => {
+        if (!Number.isFinite(options.timeout) || options.timeout <= 0) throw new Error("Missing finite timeout for " + command);
         if (command === "/bin/ps") {
-          const stdout = running.map((path, index) => (index + 100 + generation) + " 1 Tue Oct 13 10:00:00 2026 " + join(path, "Contents/MacOS/Codex")).join("\\n");
+          if (processFailure === "etimedout") return { status: null, stdout: null, stderr: null, error: Object.assign(new Error("spawnSync /bin/ps ETIMEDOUT"), { code: "ETIMEDOUT" }) };
+          if (processFailure === "null") return { status: 0, stdout: null, stderr: "" };
+          if (processFailure === "empty") return { status: 0, stdout: "", stderr: "" };
+          const stdout = ["1 0 Tue Oct 13 10:00:00 2026 /sbin/launchd", ...running.map((path, index) => (index + 100 + generation) + " 1 Tue Oct 13 10:00:00 2026 " + join(path, "Contents/MacOS/Codex"))].join("\\n");
           if (nextRunning) { running = nextRunning; nextRunning = undefined; }
           return { status: 0, stdout, stderr: "" };
         }
-        if (command === "/usr/bin/mdfind") return { status: 0, stdout: candidates.join("\\n"), stderr: "" };
+        if (command === "/usr/bin/mdfind") {
+          if (mdfindFailure === "etimedout") return { status: null, stdout: null, stderr: null, error: Object.assign(new Error("spawnSync /usr/bin/mdfind ETIMEDOUT"), { code: "ETIMEDOUT" }) };
+          if (mdfindFailure === "null") return { status: 0, stdout: null, stderr: "" };
+          return { status: 0, stdout: candidates.join("\\n"), stderr: "" };
+        }
         if (command === "/usr/bin/plutil") {
           plutil++;
           if (fail) { fail = false; return { status: 1, stdout: "", stderr: "temporary failure" }; }
@@ -271,6 +582,26 @@ test("macOS discovery reuses only stable metadata while checking fresh candidate
       const beforeOverflow = plutil;
       assert.equal((await discover()).appPath, first);
       assert.ok(plutil > beforeOverflow, "metadata retention must remain bounded");
+
+      // Spotlight is optional metadata discovery: a timeout or missing output falls back to process candidates.
+      candidates = [];
+      running = [first];
+      mdfindFailure = "etimedout";
+      assert.equal((await discover()).appPath, first, "a timed-out mdfind must fall back to process candidates");
+      mdfindFailure = "null";
+      assert.equal((await discover()).appPath, first, "missing mdfind output must fall back to process candidates");
+      mdfindFailure = undefined;
+
+      // The process listing is mandatory: an inconclusive listing must fail instead of looking empty.
+      running = [];
+      candidates = [first];
+      for (const failure of ["etimedout", "null", "empty"]) {
+        processFailure = failure;
+        const expected = failure === "etimedout" ? /ETIMEDOUT/ : failure === "null" ? /produced no output/ : /process listing was empty/;
+        await assert.rejects(discover(), expected);
+      }
+      processFailure = undefined;
+      assert.equal((await discover()).appPath, first, "discovery recovers after a conclusive process listing");
       fsp.readdir = originalReaddir;
       console.log("discovery fixture passed");
     `,
@@ -410,6 +741,128 @@ test("macOS launcher bounds discovery JSON and recovers after oversized replies"
   assert.match(await dryRun(), new RegExp(`Reusable loopback bridge: ${port}\\b`));
 });
 
+test("macOS launcher never launches or terminates after an inconclusive process listing and falls back for optional metadata", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-launch-guard-")));
+  try {
+    const runtime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: runtime,
+      ...buildOptions("macos", true),
+    });
+    const app = join(root, "Codex.app");
+    await mkdir(join(app, "Contents/MacOS"), { recursive: true });
+    await writeFile(
+      join(app, "Contents/Info.plist"),
+      JSON.stringify({
+        CFBundleIdentifier: "com.openai.codex",
+        CFBundleExecutable: "Codex",
+        CFBundleShortVersionString: "1.0",
+        CFBundleVersion: "100",
+      }),
+    );
+    await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
+    const mockPath = join(root, "mock.mjs");
+    const eventsPath = join(root, "events.json");
+    await writeFile(
+      mockPath,
+      `
+      import cp from "node:child_process";
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { join } from "node:path";
+      const root = ${JSON.stringify(root)};
+      const events = { spawns: [], kills: [], commands: [] };
+      const save = () => fs.writeFileSync(${JSON.stringify(eventsPath)}, JSON.stringify(events));
+      process.kill = (pid, signal) => { events.kills.push([pid, signal]); save(); return true; };
+      cp.spawnSync = (command, args, options = {}) => {
+        if (command !== "/usr/bin/plutil" && (!Number.isFinite(options.timeout) || options.timeout <= 0)) {
+          throw new Error("Missing finite timeout for " + command);
+        }
+        events.commands.push({ command, timeout: options.timeout });
+        save();
+        if (command === "/bin/ps") {
+          if (process.env.PS_MODE === "etimedout") return { status: null, stdout: null, stderr: null, error: Object.assign(new Error("spawnSync /bin/ps ETIMEDOUT"), { code: "ETIMEDOUT" }) };
+          if (process.env.PS_MODE === "null") return { status: 0, stdout: null, stderr: "" };
+          return { status: 0, stdout: "1 0 Mon Dec 15 10:00:00 2026 /sbin/launchd", stderr: "" };
+        }
+        if (command === "/usr/bin/mdfind") {
+          if (process.env.OPTIONAL_MODE === "etimedout") return { status: null, stdout: null, stderr: null, error: Object.assign(new Error("spawnSync /usr/bin/mdfind ETIMEDOUT"), { code: "ETIMEDOUT" }) };
+          if (process.env.OPTIONAL_MODE === "null") return { status: 0, stdout: null, stderr: "" };
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (command === "/usr/sbin/scutil") {
+          if (process.env.OPTIONAL_MODE === "etimedout") return { status: null, stdout: null, stderr: null, error: Object.assign(new Error("spawnSync /usr/sbin/scutil ETIMEDOUT"), { code: "ETIMEDOUT" }) };
+          if (process.env.OPTIONAL_MODE === "null") return { status: 0, stdout: null, stderr: "" };
+          return { status: 0, stdout: "Fixture Mac", stderr: "" };
+        }
+        if (command === "/usr/bin/plutil") {
+          if (!Number.isFinite(options.timeout) || options.timeout <= 0) throw new Error("Missing finite timeout for plutil");
+          const value = JSON.parse(fs.readFileSync(args[5], "utf8"))[args[1]];
+          return { status: 0, stdout: value, stderr: "" };
+        }
+        throw new Error("Unexpected external command: " + command);
+      };
+      cp.spawn = (command, args) => { events.spawns.push([command, ...args]); save(); return { unref() {} }; };
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify([{ type: "page", url: "app://index.html", webSocketDebuggerUrl: "ws://127.0.0.1:1/" }]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      syncBuiltinESMExports();
+    `,
+    );
+    const runLauncher = (env: Record<string, string>) =>
+      spawnSync(process.execPath, ["--import", mockPath, runtime, "start", "--restart"], {
+        env: { ...process.env, HOME: root, CODEX_DECK_APP_PATH: app, PS_MODE: "ok", OPTIONAL_MODE: "ok", ...env },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+    const readEvents = async () =>
+      JSON.parse(await readFile(eventsPath, "utf8")) as {
+        spawns: string[][];
+        kills: unknown[];
+        commands: Array<{ command: string; timeout?: number }>;
+      };
+
+    for (const [mode, expected] of [
+      ["etimedout", /ETIMEDOUT/],
+      ["null", /produced no output/],
+    ] as const) {
+      const result = runLauncher({ PS_MODE: mode });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, expected);
+      const events = await readEvents();
+      assert.deepEqual(events.spawns, [], `${mode} process listing must not launch Codex`);
+      assert.deepEqual(events.kills, [], `${mode} process listing must not terminate Codex`);
+      const ps = events.commands.filter((entry) => entry.command === "/bin/ps");
+      assert.ok(ps.length > 0 && ps.every((entry) => Number.isFinite(entry.timeout) && entry.timeout! > 0));
+    }
+
+    for (const mode of ["etimedout", "null"]) {
+      const result = runLauncher({ OPTIONAL_MODE: mode });
+      assert.equal(result.status, 1, result.stderr);
+      const events = await readEvents();
+      assert.equal(events.spawns.length, 1, `${mode} optional metadata must not block launch`);
+      assert.equal(events.spawns[0]![0], "/usr/bin/open");
+      for (const command of ["/usr/bin/mdfind", "/usr/sbin/scutil", "/usr/bin/plutil"]) {
+        const calls = events.commands.filter((entry) => entry.command === command);
+        assert.ok(calls.length > 0, `${command} must be invoked`);
+        assert.ok(
+          calls.every((entry) => Number.isFinite(entry.timeout) && entry.timeout! > 0),
+          `${command} needs a finite timeout`,
+        );
+      }
+      const host = JSON.parse(await readFile(join(root, "Library/Application Support/AgentDeck/host.json"), "utf8"));
+      assert.equal(host.hostName, hostname(), `${mode} optional metadata must fall back to the local hostname`);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("macOS watcher update fails before stopping on preflight failure, migrates the legacy state root, and reports partial bootstrap failure", {
   skip: process.platform !== "darwin",
 }, async () => {
@@ -463,7 +916,7 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
       const calls = [];
       childProcess.spawnSync = (command, args, options) => {
         if (process.env.CHILD_WATCHER === "true") {
-          if (command === "/bin/ps") return { status: 0, stdout: "", stderr: "" };
+          if (command === "/bin/ps") return { status: 0, stdout: "100 1 Mon Dec 15 10:00:00 2026 " + appPath + "/Contents/MacOS/Codex --remote-debugging-address=127.0.0.1 --remote-debugging-port=" + wsPort, stderr: "" };
           // Block discovery, app launch/quit, and every external child command.
           return { status: 1, stdout: "", stderr: "Fixture blocked external command" };
         }
@@ -706,6 +1159,293 @@ test("macOS launcher rejects discovery redirects and accepts a valid loopback fi
       await new Promise<void>((resolve) => fixture.close(() => resolve()));
       await new Promise<void>((resolve) => sink.close(() => resolve()));
     }
+  }
+});
+
+test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and never force-kills on timeout", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-terminate-")));
+  try {
+    const app = join(root, "app");
+    await mkdir(join(app, "Contents/MacOS"), { recursive: true });
+    await writeFile(
+      join(app, "Contents/Info.plist"),
+      JSON.stringify({
+        CFBundleIdentifier: "com.openai.codex",
+        CFBundleExecutable: "Codex",
+        CFBundleShortVersionString: "1.0",
+        CFBundleVersion: "100",
+      }),
+    );
+    await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
+    const runtime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: runtime,
+      ...buildOptions("macos", true),
+    });
+    const mockPath = join(root, "mock.mjs");
+    await writeFile(
+      mockPath,
+      `
+      import childProcess from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+      import fsp from "node:fs/promises";
+      import { join } from "node:path";
+      const root = ${JSON.stringify(root)};
+      const app = join(root, "app");
+      const executablePath = join(app, "Contents/MacOS/Codex");
+      const pid = 4242;
+      const scenario = process.env.SIGNAL_SCENARIO;
+      const signalsPath = join(root, "signals-" + scenario + ".log");
+      const launchedPath = join(root, "launched-" + scenario + ".json");
+      const originalSetTimeout = globalThis.setTimeout;
+      if (scenario === "delayed-esrch" || scenario === "still-running") {
+        globalThis.setTimeout = (callback, _delay, ...rest) => originalSetTimeout(callback, 0, ...rest);
+      }
+      if (scenario === "still-running") {
+        const startedAt = Date.now();
+        let ticks = 0;
+        Date.now = () => startedAt + 1_000 * ++ticks;
+      }
+      const signalError = (code) => Object.assign(new Error("fixture " + code), { code });
+      let probes = 0;
+      // Intercept every signal; unexpected targets or signals must fail the scenario.
+      process.kill = (target, signal) => {
+        appendFileSync(signalsPath, target + " " + (signal ?? 0) + "\\n");
+        if (target !== pid) throw new Error("Unexpected signal target " + target);
+        if (signal === undefined || signal === 0) {
+          probes++;
+          if (scenario === "delayed-esrch") {
+            if (probes <= 2) return true;
+            throw signalError("ESRCH");
+          }
+          if (scenario === "probe-eperm") throw signalError("EPERM");
+          if (scenario === "still-running") return true;
+          throw new Error("Unexpected liveness probe in " + scenario);
+        }
+        if (signal === "SIGTERM") {
+          if (scenario === "immediate-esrch") throw signalError("ESRCH");
+          if (scenario === "initial-eperm") throw signalError("EPERM");
+          return true;
+        }
+        throw new Error("Unexpected signal " + signal);
+      };
+      const originalReaddir = fsp.readdir;
+      fsp.readdir = (path, ...args) => {
+        if (path === "/Applications" || path === join(root, "Applications")) return Promise.resolve([]);
+        throw new Error("Unexpected directory read " + path);
+      };
+      childProcess.spawn = (command) => {
+        if (command === "/usr/bin/open") {
+          writeFileSync(launchedPath, "replacement launch attempted\\n");
+          throw new Error("fixture launch intercepted");
+        }
+        throw new Error("Unexpected child process " + command);
+      };
+      childProcess.spawnSync = (command, args) => {
+        if (command === "/bin/ps") {
+          return { status: 0, stdout: pid + " 1 Tue Oct 13 10:00:00 2026 " + executablePath + "\\n", stderr: "" };
+        }
+        if (command === "/usr/bin/mdfind") return { status: 0, stdout: "", stderr: "" };
+        if (command === "/usr/bin/plutil") {
+          const value = JSON.parse(readFileSync(args[5], "utf8"))[args[1]];
+          return { status: 0, stdout: value, stderr: "" };
+        }
+        throw new Error("Unexpected external command " + command);
+      };
+      globalThis.fetch = () => { throw new Error("Unexpected network"); };
+      syncBuiltinESMExports();
+      `,
+    );
+    const runScenario = (scenario: string) =>
+      spawnSync(process.execPath, ["--import", mockPath, runtime, "start", "--restart"], {
+        env: {
+          ...process.env,
+          HOME: root,
+          CODEX_DECK_APP_PATH: app,
+          SIGNAL_SCENARIO: scenario,
+        },
+        encoding: "utf8",
+        timeout: 20_000,
+      });
+    const signalsFor = async (scenario: string) =>
+      (await readFile(join(root, `signals-${scenario}.log`), "utf8")).trim().split("\n");
+    const launched = async (scenario: string) =>
+      stat(join(root, `launched-${scenario}.json`)).then(
+        () => true,
+        () => false,
+      );
+
+    for (const scenario of ["immediate-esrch", "delayed-esrch"]) {
+      const result = runScenario(scenario);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /fixture launch intercepted/);
+      assert.equal(await launched(scenario), true, `${scenario} must allow replacement launch`);
+      const signals = await signalsFor(scenario);
+      if (scenario === "immediate-esrch") assert.deepEqual(signals, ["4242 SIGTERM"]);
+      else assert.ok(signals.filter((line) => line === "4242 0").length >= 3, "delayed probe detects exit");
+    }
+
+    for (const scenario of ["initial-eperm", "probe-eperm"]) {
+      const result = runScenario(scenario);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Agent Deck: fixture EPERM/);
+      assert.equal(await launched(scenario), false, `${scenario} must prevent replacement launch`);
+      const signals = await signalsFor(scenario);
+      assert.deepEqual(signals, scenario === "initial-eperm" ? ["4242 SIGTERM"] : ["4242 SIGTERM", "4242 0"]);
+    }
+
+    const stillRunning = runScenario("still-running");
+    assert.equal(stillRunning.status, 1, stillRunning.stderr);
+    assert.match(stillRunning.stderr, /did not exit after SIGTERM; it was not force-killed/);
+    assert.equal(await launched("still-running"), false, "timeout must prevent replacement launch");
+    const stillRunningSignals = await signalsFor("still-running");
+    assert.equal(stillRunningSignals[0], "4242 SIGTERM");
+    assert.ok(stillRunningSignals.length > 2);
+    assert.ok(
+      stillRunningSignals.slice(1).every((line) => line === "4242 0"),
+      "only liveness probes follow SIGTERM",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("macOS launcher atomic state writes clean temporaries on failure and succeed on retry", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-atomic-state-")));
+  try {
+    const fixtureNode = join(root, ".nvm/versions/node/v24.0.0/bin");
+    await mkdir(fixtureNode, { recursive: true });
+    await symlink(process.execPath, join(fixtureNode, "node"));
+    const fixtureRuntime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: fixtureRuntime,
+      ...buildOptions("macos", true),
+    });
+    const mockPath = join(root, "mock.mjs");
+    await writeFile(
+      mockPath,
+      `
+      import childProcess from "node:child_process";
+      import fs from "node:fs";
+      import fsp from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      import { basename, join } from "node:path";
+
+      const stateRoot = process.env.FIXTURE_STATE_ROOT;
+      const operation = process.env.FAIL_OPERATION;
+      const failure = Object.assign(new Error("fixture " + operation + " failure"), { code: "EIO" });
+      const targetsLauncherTemporary = (path) =>
+        String(path).startsWith(stateRoot + "/") && basename(String(path)).startsWith(".watcher-launch.sh.");
+
+      const originalWriteFile = fsp.writeFile;
+      fsp.writeFile = async (file, data, options) => {
+        if (operation === "write" && targetsLauncherTemporary(file)) {
+          await originalWriteFile(file, "partial fixture", { encoding: "utf8", mode: 0o600, flag: "wx" }).catch(() => {});
+          throw failure;
+        }
+        return originalWriteFile(file, data, options);
+      };
+      const originalChmod = fsp.chmod;
+      fsp.chmod = async (file, mode) => {
+        if (operation === "chmod" && targetsLauncherTemporary(file)) throw failure;
+        return originalChmod(file, mode);
+      };
+      const originalRename = fsp.rename;
+      fsp.rename = async (from, to) => {
+        if (operation === "rename" && targetsLauncherTemporary(from)) throw failure;
+        return originalRename(from, to);
+      };
+
+      const originalSpawnSync = childProcess.spawnSync;
+      childProcess.spawnSync = (command, args, options) => {
+        if (command === "/bin/launchctl") {
+          if (args[0] === "bootstrap") {
+            const launcher = fs.readFileSync(join(stateRoot, "watcher-launch.sh"), "utf8");
+            const token = launcher.match(/'([0-9a-f-]{36})'/)?.[1] ?? "";
+            const pid = 4242;
+            fs.mkdirSync(join(stateRoot, "watcher.lock"), { recursive: true });
+            fs.writeFileSync(join(stateRoot, "watcher.lock", "pid"), pid + "\\n");
+            fs.appendFileSync(join(stateRoot, "watcher.log"), "[" + pid + "] Watcher started. token=" + token + "\\n");
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          if (args[0] === "print") return { status: 0, stdout: "state = running; pid = 4242", stderr: "" };
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return originalSpawnSync(command, args, options);
+      };
+      syncBuiltinESMExports();
+    `,
+    );
+    const stateRoot = join(root, "Library/Application Support/AgentDeck");
+    const launchAgents = join(root, "Library/LaunchAgents");
+    const launcherPath = join(stateRoot, "watcher-launch.sh");
+    const plistPath = join(launchAgents, "com.xonika9.agent-deck.watcher.plist");
+    await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+    await mkdir(launchAgents, { recursive: true });
+    const sentinelLauncher = "#!/bin/zsh\necho pre-existing launcher sentinel\n";
+    await writeFile(launcherPath, sentinelLauncher, { mode: 0o640 });
+    const sentinelMode = (await stat(launcherPath)).mode & 0o777;
+    const staleTemp = join(stateRoot, ".watcher-launch.sh.999999.1.tmp");
+    const unrelatedTemp = join(stateRoot, ".host.json.sentinel.tmp");
+    await writeFile(staleTemp, "pre-existing temporary sentinel\n");
+    await writeFile(unrelatedTemp, "unrelated temporary sentinel\n");
+    const unexpectedTemporaries = async (operation: string) => {
+      const names = await readdir(stateRoot);
+      const leftovers = names.filter(
+        (name) =>
+          name.endsWith(".tmp") && name !== ".watcher-launch.sh.999999.1.tmp" && name !== ".host.json.sentinel.tmp",
+      );
+      assert.deepEqual(leftovers, [], `${operation} must not leave writer temporary files`);
+      assert.equal(await readFile(staleTemp, "utf8"), "pre-existing temporary sentinel\n");
+      assert.equal(await readFile(unrelatedTemp, "utf8"), "unrelated temporary sentinel\n");
+    };
+
+    for (const operation of ["write", "chmod", "rename"]) {
+      const result = spawnSync(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
+        env: { ...process.env, HOME: root, FIXTURE_STATE_ROOT: stateRoot, FAIL_OPERATION: operation },
+        encoding: "utf8",
+        timeout: 35_000,
+      });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, new RegExp(`fixture ${operation} failure`), "original error must be preserved");
+      assert.equal(await readFile(launcherPath, "utf8"), sentinelLauncher, "destination data must survive");
+      assert.equal((await stat(launcherPath)).mode & 0o777, sentinelMode, "existing mode must survive");
+      assert.equal(
+        await stat(plistPath)
+          .then(() => true)
+          .catch(() => false),
+        false,
+        "later atomic writes must not run after an earlier failure",
+      );
+      await unexpectedTemporaries(operation);
+    }
+
+    const retry = spawnSync(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
+      env: { ...process.env, HOME: root, FIXTURE_STATE_ROOT: stateRoot, FAIL_OPERATION: "" },
+      encoding: "utf8",
+      timeout: 35_000,
+    });
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.match(retry.stdout, /installed and watcher running/);
+    const installedLauncher = await readFile(launcherPath, "utf8");
+    assert.match(installedLauncher, /exec "\$node_candidate"/);
+    assert.doesNotMatch(installedLauncher, /pre-existing launcher sentinel/);
+    assert.equal((await stat(launcherPath)).mode & 0o777, 0o700);
+    const plist = await readFile(plistPath, "utf8");
+    assert.match(plist, /com\.xonika9\.agent-deck\.watcher/);
+    assert.equal((await stat(plistPath)).mode & 0o777, 0o644);
+    const host = JSON.parse(await readFile(join(stateRoot, "host.json"), "utf8")) as { hostId?: unknown };
+    assert.match(String(host.hostId), /^[0-9a-f-]{36}$/i);
+    await unexpectedTemporaries("retry");
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

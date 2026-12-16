@@ -68,6 +68,8 @@ const statePaths = {
 const POLL_MS = 1_000;
 const LOG_LIMIT_BYTES = 1_000_000;
 const INSTALLATION_METADATA_LIMIT = 128;
+const PROCESS_LISTING_TIMEOUT_MS = 5_000;
+const METADATA_DISCOVERY_TIMEOUT_MS = 2_000;
 
 type CodexInstallation = {
   appPath: string;
@@ -93,25 +95,40 @@ type MainProcess = {
   installation: CodexInstallation;
 };
 
-type HostState = { hostId: string; hostName: string };
+const HOST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const HOST_CODEX_VERSION_LIMIT = 64;
+
+type HostState = { hostId: string; hostName: string; platform: "darwin"; codexVersion?: string };
 type BridgeState = HostState & {
   port: number;
   updatedAt: string;
-  platform: "darwin";
   codexVersion: string;
 };
 
-function run(command: string, args: string[], options: { allowFailure?: boolean } = {}): string {
-  const result = spawnSync(command, args, { encoding: "utf8" });
-  if (result.status !== 0 && !options.allowFailure) {
-    const detail = (result.stderr || result.stdout || `${command} exited ${result.status}`).trim();
+function run(command: string, args: string[], options: { allowFailure?: boolean; timeoutMs?: number } = {}): string {
+  const result = spawnSync(command, args, {
+    encoding: "utf8",
+    ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
+  });
+  const failed = result.error != null || result.status !== 0;
+  if (failed) {
+    if (options.allowFailure) return "";
+    const detail = result.error
+      ? result.error.message
+      : (result.stderr || result.stdout || `${command} exited ${result.status}`).trim();
     throw new Error(detail);
+  }
+  if (typeof result.stdout !== "string") {
+    if (options.allowFailure) return "";
+    throw new Error(`${command} produced no output.`);
   }
   return result.stdout.trim();
 }
 
 function plistValue(infoPath: string, key: string): string {
-  return run("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", infoPath]);
+  return run("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", infoPath], {
+    timeoutMs: METADATA_DISCOVERY_TIMEOUT_MS,
+  });
 }
 
 async function isDirectory(path: string): Promise<boolean> {
@@ -134,7 +151,12 @@ function parseProcessRows(output: string): Array<{ pid: number; ppid: number; st
 }
 
 function processRows(): ReturnType<typeof parseProcessRows> {
-  return parseProcessRows(run("/bin/ps", ["-axo", "pid=,ppid=,lstart=,command="]));
+  const output = run("/bin/ps", ["-axo", "pid=,ppid=,lstart=,command="], {
+    timeoutMs: PROCESS_LISTING_TIMEOUT_MS,
+  });
+  const rows = parseProcessRows(output);
+  if (rows.length === 0) throw new Error("The process listing was empty or unreadable.");
+  return rows;
 }
 
 function appPathFromExecutable(command: string): string | null {
@@ -212,6 +234,7 @@ export async function discoverCodexInstallation(): Promise<CodexInstallation> {
 
   const spotlight = run("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == '${CODEX_BUNDLE_ID}'`], {
     allowFailure: true,
+    timeoutMs: METADATA_DISCOVERY_TIMEOUT_MS,
   });
   if (spotlight) candidates.push(...spotlight.split("\n").filter((path) => path.endsWith(".app")));
   candidates.push(...(await standardAppCandidates()));
@@ -306,9 +329,18 @@ async function chooseLoopbackPort(): Promise<number> {
 async function atomicWrite(path: string, contents: string, mode = 0o600): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
-  await writeFile(temporary, contents, { encoding: "utf8", mode });
-  await chmod(temporary, mode);
-  await rename(temporary, path);
+  let created = false;
+  try {
+    await writeFile(temporary, contents, { encoding: "utf8", mode, flag: "wx" });
+    created = true;
+    await chmod(temporary, mode);
+    await rename(temporary, path);
+  } catch (error) {
+    if (created || (error as NodeJS.ErrnoException).code !== "EEXIST") {
+      await rm(temporary, { force: true }).catch(() => {});
+    }
+    throw error;
+  }
 }
 
 async function atomicWriteJson(path: string, value: unknown): Promise<void> {
@@ -324,16 +356,34 @@ async function readJson<T>(path: string): Promise<T | null> {
 }
 
 async function computerName(): Promise<string> {
-  const name = run("/usr/sbin/scutil", ["--get", "ComputerName"], { allowFailure: true });
+  const name = run("/usr/sbin/scutil", ["--get", "ComputerName"], {
+    allowFailure: true,
+    timeoutMs: METADATA_DISCOVERY_TIMEOUT_MS,
+  });
   return name || hostname();
 }
 
 async function hostState(): Promise<HostState> {
   const existing = await readJson<Partial<HostState>>(statePaths.host);
   const hostId =
-    typeof existing?.hostId === "string" && /^[0-9a-f-]{36}$/i.test(existing.hostId) ? existing.hostId : randomUUID();
-  const value = { hostId, hostName: await computerName() };
-  if (existing?.hostId !== value.hostId || existing.hostName !== value.hostName)
+    typeof existing?.hostId === "string" && HOST_ID_PATTERN.test(existing.hostId) ? existing.hostId : randomUUID();
+  const codexVersion =
+    typeof existing?.codexVersion === "string" && existing.codexVersion.trim()
+      ? existing.codexVersion.trim().slice(0, HOST_CODEX_VERSION_LIMIT)
+      : undefined;
+  const value: HostState = {
+    hostId,
+    hostName: (await computerName()).trim() || hostname(),
+    platform: "darwin",
+    ...(codexVersion ? { codexVersion } : {}),
+  };
+  if (
+    !existing ||
+    existing.hostId !== value.hostId ||
+    existing.hostName !== value.hostName ||
+    existing.platform !== value.platform ||
+    existing.codexVersion !== value.codexVersion
+  )
     await atomicWriteJson(statePaths.host, value);
   return value;
 }
@@ -343,8 +393,8 @@ async function writeBridgeState(port: number, installation: CodexInstallation): 
   const state: BridgeState = {
     port,
     updatedAt: new Date().toISOString(),
-    platform: "darwin",
     ...host,
+    platform: "darwin",
     codexVersion: installation.version,
   };
   await atomicWriteJson(statePaths.bridge, state);
@@ -399,14 +449,24 @@ async function launchCodex(installation: CodexInstallation, port: number): Promi
   child.unref();
 }
 
+function isNoSuchProcess(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "ESRCH";
+}
+
 async function terminateCodex(main: MainProcess): Promise<void> {
-  process.kill(main.pid, "SIGTERM");
+  try {
+    process.kill(main.pid, "SIGTERM");
+  } catch (error) {
+    if (isNoSuchProcess(error)) return;
+    throw error;
+  }
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     try {
       process.kill(main.pid, 0);
-    } catch {
-      return;
+    } catch (error) {
+      if (isNoSuchProcess(error)) return;
+      throw error;
     }
     await delay(250);
   }
@@ -463,24 +523,67 @@ function safeLog(message: string): void {
   });
 }
 
+const LOCK_INITIALIZATION_GRACE_MS = 5_000;
+const MAX_PROCESS_ID = 0x7fffffff;
+
+type LockIdentity = { token: string; dev: number; ino: number };
+
+function parseLockPid(raw: string): number | null {
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) return null;
+  const pid = Number(text);
+  return Number.isSafeInteger(pid) && pid > 0 && pid <= MAX_PROCESS_ID ? pid : null;
+}
+
+async function readLockPid(lockPath: string): Promise<number | null> {
+  const raw = await readFile(join(lockPath, "pid"), "utf8").catch(() => "");
+  return parseLockPid(raw);
+}
+
+async function probeLockOwner(pid: number): Promise<"live" | "gone"> {
+  try {
+    process.kill(pid, 0);
+    return "live";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "live";
+  }
+}
+
+async function removeLockIfOwned(lockPath: string, identity: LockIdentity, allowIncomplete: boolean): Promise<void> {
+  const current = await stat(lockPath).catch(() => null);
+  if (!current || current.dev !== identity.dev || current.ino !== identity.ino) return;
+  const token = await readFile(join(lockPath, "owner"), "utf8").catch(() => null);
+  if (token === null ? !allowIncomplete : token.trim() !== identity.token) return;
+  // A failed initialization may leave the pid file missing or partial; the owner token and inode already prove ownership.
+  const pid = allowIncomplete
+    ? (parseLockPid(await readFile(join(lockPath, "pid"), "utf8").catch(() => "")) ?? process.pid)
+    : await readLockPid(lockPath);
+  if (pid !== process.pid) return;
+  await rm(lockPath, { recursive: true, force: true });
+}
+
 export async function acquirePidLock(lockPath = statePaths.watcherLock): Promise<(() => Promise<void>) | null> {
   await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
   try {
     await mkdir(lockPath, { mode: 0o700 });
   } catch {
-    const existing = Number((await readFile(join(lockPath, "pid"), "utf8").catch(() => "")).trim());
-    if (Number.isInteger(existing)) {
-      try {
-        process.kill(existing, 0);
-        return null;
-      } catch {
-        /* Reclaim a stale lock below. */
-      }
+    const observed = await stat(lockPath).catch(() => null);
+    if (!observed) return null;
+    const owner = await readLockPid(lockPath);
+    if (owner === null) {
+      if (Date.now() - observed.mtimeMs < LOCK_INITIALIZATION_GRACE_MS) return null;
+    } else if ((await probeLockOwner(owner)) === "live") {
+      return null;
     }
-    const stale = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+    const stale = `${lockPath}.stale.${process.pid}.${Date.now()}.${randomUUID()}`;
     try {
       await rename(lockPath, stale);
     } catch {
+      return null;
+    }
+    const moved = await stat(stale).catch(() => null);
+    if (!moved || moved.dev !== observed.dev || moved.ino !== observed.ino) {
+      await rename(stale, lockPath).catch(() => {});
       return null;
     }
     await rm(stale, { recursive: true, force: true });
@@ -490,9 +593,17 @@ export async function acquirePidLock(lockPath = statePaths.watcherLock): Promise
       return null;
     }
   }
-  await writeFile(join(lockPath, "pid"), `${process.pid}\n`, { mode: 0o600 });
+  const created = await stat(lockPath);
+  const identity: LockIdentity = { token: randomUUID(), dev: created.dev, ino: created.ino };
+  try {
+    await writeFile(join(lockPath, "owner"), `${identity.token}\n`, { mode: 0o600 });
+    await writeFile(join(lockPath, "pid"), `${process.pid}\n`, { mode: 0o600 });
+  } catch (error) {
+    await removeLockIfOwned(lockPath, identity, true).catch(() => {});
+    throw error;
+  }
   return async () => {
-    await rm(lockPath, { recursive: true, force: true });
+    await removeLockIfOwned(lockPath, identity, false);
   };
 }
 
@@ -565,7 +676,11 @@ async function runWatcher(): Promise<number> {
   }
 }
 
-export function buildWatcherLaunchScript(runtimePath = statePaths.runtime, startupToken = ""): string {
+export function buildWatcherLaunchScript(
+  runtimePath = statePaths.runtime,
+  startupToken = "",
+  watcherLogPath = statePaths.watcherLog,
+): string {
   const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
   return `#!/bin/zsh
 set -u
@@ -575,6 +690,9 @@ typeset -a candidates
 candidates=(/opt/homebrew/bin/node /usr/local/bin/node)
 for node_candidate in "$HOME"/.nvm/versions/node/*/bin/node(N); do
   candidates+=("$node_candidate")
+done
+for app_candidate in /Applications/Codex.app /Applications/ChatGPT.app; do
+  candidates+=("$app_candidate/Contents/Resources/cua_node/bin/node")
 done
 for app_candidate in \${(f)"$(/usr/bin/mdfind 'kMDItemCFBundleIdentifier == "com.openai.codex"' 2>/dev/null)"}; do
   candidates+=("$app_candidate/Contents/Resources/cua_node/bin/node")
@@ -588,7 +706,7 @@ for node_candidate in "\${candidates[@]}"; do
   exec "$node_candidate" "$runtime" "\${1:-watch}" ${shellQuote(startupToken)}
 done
 
-print -r -- "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) [launcher] Node.js 24 or newer was not found; watcher did not start." >> ${shellQuote(statePaths.watcherLog)}
+print -r -- "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) [launcher] Node.js 24 or newer was not found; watcher did not start." >> ${shellQuote(watcherLogPath)}
 exit 78
 `;
 }

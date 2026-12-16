@@ -38,12 +38,52 @@ test("runtime override targets the main renderer instead of macOS avatar surface
   assert.equal(target?.webSocketDebuggerUrl, "ws://main");
 });
 
+type WindowsScriptName = "Start-AgentDeck.ps1" | "Watch-AgentDeck.ps1";
+
+// Windows PowerShell is not executable on the macOS test host; this source contract
+// keeps every CDP health probe on its original loopback endpoint with safe port guards.
+function assertWindowsCdpProbeContract(scripts: Record<WindowsScriptName, string>) {
+  const expectedCalls: Record<WindowsScriptName, number> = { "Start-AgentDeck.ps1": 1, "Watch-AgentDeck.ps1": 2 };
+  let total = 0;
+  for (const name of ["Start-AgentDeck.ps1", "Watch-AgentDeck.ps1"] as const) {
+    const source = scripts[name];
+    const requests = [...source.matchAll(/Invoke-WebRequest[^\r\n]*\/json\/version[^\r\n]*/g)];
+    assert.equal(requests.length, expectedCalls[name], `${name} enumerates every CDP version probe`);
+    total += requests.length;
+    for (const request of requests) {
+      const call = request[0];
+      const portVar = call.match(/-Uri "http:\/\/127\.0\.0\.1:\$(candidate|port)\/json\/version"/)?.[1];
+      assert.ok(portVar, `${name} probes only its original loopback endpoint: ${call}`);
+      assert.match(call, /-UseBasicParsing\b/, `${name} keeps -UseBasicParsing`);
+      assert.match(call, /-TimeoutSec 1\b/, `${name} keeps its one-second probe timeout`);
+      assert.match(call, /-MaximumRedirection 0\b/, `${name} requires zero redirects`);
+
+      const functionStart = source.lastIndexOf("function ", request.index);
+      assert.notEqual(functionStart, -1, `${name} keeps the probe inside its function`);
+      const body = source.slice(functionStart, request.index);
+      const parse = body.match(new RegExp(`\\[int\\]::TryParse\\([^\\r\\n]*\\[ref\\]\\$${portVar}\\)`));
+      assert.ok(parse, `${name} parses $${portVar} without conversion overflow before probing`);
+      const lowerGuard = body.match(new RegExp(`\\$${portVar}\\s+-(?:lt\\s+1|le\\s+0|ge\\s+1|gt\\s+0)\\b`));
+      const upperGuard = body.match(
+        new RegExp(`\\$${portVar}\\s+-(?:gt\\s+65535|ge\\s+65536|le\\s+65535|lt\\s+65536)\\b`),
+      );
+      assert.ok(lowerGuard && upperGuard, `${name} rejects out-of-range $${portVar} before probing`);
+      assert.ok(
+        (parse.index ?? -1) < (lowerGuard.index ?? -1) && (parse.index ?? -1) < (upperGuard.index ?? -1),
+        `${name} checks the range only after parsing $${portVar} safely`,
+      );
+    }
+  }
+  assert.equal(total, 3, "the Windows scripts keep exactly three CDP version probes");
+}
+
 // Recovery decisions themselves are exercised by the Windows PowerShell self-test below.
 test("Windows startup shortcut, watcher, and Codex package keep their cross-script contracts", async () => {
   const [watcher, launcher] = await Promise.all([
     readFile(new URL("../launcher/Watch-AgentDeck.ps1", import.meta.url), "utf8"),
     readFile(new URL("../launcher/Start-AgentDeck.ps1", import.meta.url), "utf8"),
   ]);
+  assertWindowsCdpProbeContract({ "Start-AgentDeck.ps1": launcher, "Watch-AgentDeck.ps1": watcher });
   // Older installed watchers hold the same mutex, so a renamed mutex would run duplicate watchers.
   assert.match(watcher, /Local\\CodexDeckBridgeWatcher/);
   assert.match(launcher, /Local\\CodexDeckBridgeWatcher/);
@@ -59,6 +99,122 @@ test("Windows startup shortcut, watcher, and Codex package keep their cross-scri
     /-and \$mayRecover\) \{\s*\$nextRecoveryAt = \[DateTimeOffset\]::UtcNow\.AddMinutes\(10\)[\s\S]{0,300}Invoke-AgentDeckLauncher -ForceRestart/,
     "the recovery restart is guarded and starts the global cooldown",
   );
+
+  // Mutate one probe or guard at a time in fixture copies; each change must fail the contract.
+  const root = await mkdtemp(join(tmpdir(), "codex-probe-contract-"));
+  try {
+    const paths: Record<WindowsScriptName, string> = {
+      "Start-AgentDeck.ps1": join(root, "Start-AgentDeck.ps1"),
+      "Watch-AgentDeck.ps1": join(root, "Watch-AgentDeck.ps1"),
+    };
+    await cp(new URL("../launcher/Start-AgentDeck.ps1", import.meta.url), paths["Start-AgentDeck.ps1"]);
+    await cp(new URL("../launcher/Watch-AgentDeck.ps1", import.meta.url), paths["Watch-AgentDeck.ps1"]);
+    // Normalize the fixture copies so mutations match regardless of repository line endings.
+    for (const file of ["Start-AgentDeck.ps1", "Watch-AgentDeck.ps1"] as const) {
+      const source = await readFile(paths[file], "utf8");
+      await writeFile(paths[file], source.replaceAll("\r\n", "\n"));
+    }
+    const originals: Record<WindowsScriptName, string> = {
+      "Start-AgentDeck.ps1": await readFile(paths["Start-AgentDeck.ps1"], "utf8"),
+      "Watch-AgentDeck.ps1": await readFile(paths["Watch-AgentDeck.ps1"], "utf8"),
+    };
+    const mutate = (file: WindowsScriptName, from: string, to: string) => {
+      const source = originals[file];
+      const next = source.replace(from, to);
+      assert.notEqual(next, source, `fixture mutation must change ${file}`);
+      return { ...originals, [file]: next };
+    };
+    const candidateGuards = (indent: string, useTryParse: boolean) =>
+      `${
+        useTryParse
+          ? `${indent}$candidate = 0\n${indent}if (-not [int]::TryParse($Matches[1], [ref]$candidate)) { continue }`
+          : `${indent}$candidate = [int]$Matches[1]`
+      }\n${indent}if ($candidate -lt 1 -or $candidate -gt 65535) { continue }`;
+    const mutations = [
+      {
+        name: "launcher candidate probe follows redirects",
+        scripts: mutate(
+          "Start-AgentDeck.ps1",
+          '-Uri "http://127.0.0.1:$candidate/json/version" -TimeoutSec 1 -MaximumRedirection 0',
+          '-Uri "http://127.0.0.1:$candidate/json/version" -TimeoutSec 1',
+        ),
+      },
+      {
+        name: "watcher candidate probe follows redirects",
+        scripts: mutate(
+          "Watch-AgentDeck.ps1",
+          '-Uri "http://127.0.0.1:$candidate/json/version" -TimeoutSec 1 -MaximumRedirection 0',
+          '-Uri "http://127.0.0.1:$candidate/json/version" -TimeoutSec 1',
+        ),
+      },
+      {
+        name: "watcher stale-port probe follows redirects",
+        scripts: mutate(
+          "Watch-AgentDeck.ps1",
+          '-Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 1 -MaximumRedirection 0',
+          '-Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 1',
+        ),
+      },
+      {
+        name: "launcher candidate range guard removed",
+        scripts: mutate(
+          "Start-AgentDeck.ps1",
+          "      if ($candidate -lt 1 -or $candidate -gt 65535) { continue }\n",
+          "",
+        ),
+      },
+      {
+        name: "watcher candidate range guard removed",
+        scripts: mutate(
+          "Watch-AgentDeck.ps1",
+          "      if ($candidate -lt 1 -or $candidate -gt 65535) { continue }\n",
+          "",
+        ),
+      },
+      {
+        name: "watcher stale-port range guard removed",
+        scripts: mutate(
+          "Watch-AgentDeck.ps1",
+          "[int]::TryParse([string]$state.port, [ref]$port) -and $port -ge 1 -and $port -le 65535",
+          "[int]::TryParse([string]$state.port, [ref]$port)",
+        ),
+      },
+      {
+        name: "launcher candidate overflows an unchecked cast",
+        scripts: mutate("Start-AgentDeck.ps1", candidateGuards("      ", true), candidateGuards("      ", false)),
+      },
+      {
+        name: "watcher candidate overflows an unchecked cast",
+        scripts: mutate("Watch-AgentDeck.ps1", candidateGuards("      ", true), candidateGuards("      ", false)),
+      },
+      {
+        name: "watcher stale-port overflows an unchecked cast",
+        scripts: mutate(
+          "Watch-AgentDeck.ps1",
+          "    $port = 0\n    if ([int]::TryParse([string]$state.port, [ref]$port) -and $port -ge 1 -and $port -le 65535) {",
+          "    $port = [int]$state.port\n    if ($port -ge 1 -and $port -le 65535) {",
+        ),
+      },
+    ];
+    for (const mutation of mutations) {
+      const changedFile = (Object.keys(originals) as WindowsScriptName[]).find(
+        (file) => mutation.scripts[file] !== originals[file],
+      );
+      assert.ok(changedFile, `${mutation.name} changes exactly one fixture script`);
+      await writeFile(paths[changedFile], mutation.scripts[changedFile]);
+      const persisted: Record<WindowsScriptName, string> = {
+        "Start-AgentDeck.ps1": await readFile(paths["Start-AgentDeck.ps1"], "utf8"),
+        "Watch-AgentDeck.ps1": await readFile(paths["Watch-AgentDeck.ps1"], "utf8"),
+      };
+      try {
+        assert.throws(() => assertWindowsCdpProbeContract(persisted), /./, mutation.name);
+      } finally {
+        await writeFile(paths[changedFile], originals[changedFile]);
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("launcher build ships an explicit ws allowlist and LF macOS start scripts", async () => {
