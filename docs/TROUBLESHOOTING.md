@@ -73,6 +73,10 @@ Then install the launcher from the newest release. This command does not start, 
 
 The native handler was unavailable or the action is not valid in the current composer state. Check that the relevant function is assigned in **Codex Settings > Codex Micro** and that the intended Codex window/composer is active.
 
+## The New Task key flashes an alert
+
+If the Codex link cannot be opened, the key shows an alert and the plugin log records `New task failed: Error: Codex link could not be opened (...)`, with the launcher exit status or `timed out after 5 seconds`. A stalled opener is stopped after five seconds instead of waiting indefinitely, and launcher stderr is discarded. Check that Codex is installed and that the platform has a handler for `codex://` links.
+
 ## Agent assignments are unexpected
 
 Agent Deck does not choose the six native tasks. Open **Codex Settings > Codex Micro > Agent keys** and select pinned, recently updated, priority, or custom assignments.

@@ -1,4 +1,5 @@
 import { buildMicroSnapshotExpression } from "./bridge.js";
+import { cancelResponseBody, readBoundedJson, validateDebuggerSocketUrl } from "./discovery-response.js";
 import WebSocket from "ws";
 
 const MICRO_GATE = "3207467860";
@@ -177,9 +178,10 @@ class CdpClient {
 
   constructor(
     url: string,
+    port: number,
     private readonly deadline: number,
   ) {
-    this.socket = new WebSocket(url, { handshakeTimeout: remaining(deadline) });
+    this.socket = new WebSocket(validateDebuggerSocketUrl(url, port), { handshakeTimeout: remaining(deadline) });
     this.socket.on("message", (raw) => this.handle(String(raw)));
     this.socket.on("close", () => this.failPending(new Error("Codex runtime connection closed.")));
     this.socket.on("error", (error) => this.failPending(error));
@@ -254,7 +256,14 @@ class CdpClient {
   }
 
   private handle(raw: string): void {
-    let message: {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const message = parsed as {
       id?: number;
       error?: { message?: string };
       result?: {
@@ -262,12 +271,7 @@ class CdpClient {
         exceptionDetails?: { text?: string; exception?: { description?: string } };
       };
     };
-    try {
-      message = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    if (!message.id) return;
+    if (typeof message.id !== "number" || !Number.isSafeInteger(message.id)) return;
     const pending = this.pending.get(message.id);
     if (!pending) return;
     this.pending.delete(message.id);
@@ -294,10 +298,13 @@ async function findTarget(port: number, deadline: number): Promise<DebugTarget> 
   while (Date.now() < deadline) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+        redirect: "error",
         signal: AbortSignal.timeout(remaining(deadline)),
       });
-      if (response.ok) {
-        const targets = (await response.json()) as DebugTarget[];
+      if (!response.ok) {
+        await cancelResponseBody(response);
+      } else {
+        const targets = await readBoundedJson<DebugTarget[]>(response);
         const target = selectRuntimeTarget(targets);
         if (target) return target;
       }
@@ -312,7 +319,7 @@ async function findTarget(port: number, deadline: number): Promise<DebugTarget> 
 export async function applyRuntimeOverride(port: number, timeout = 20_000): Promise<unknown> {
   const deadline = Date.now() + timeout;
   const target = await findTarget(port, deadline);
-  const client = new CdpClient(target.webSocketDebuggerUrl!, deadline);
+  const client = new CdpClient(target.webSocketDebuggerUrl!, port, deadline);
   try {
     await client.connect();
     let result: unknown;
@@ -342,7 +349,7 @@ export async function applyRuntimeOverride(port: number, timeout = 20_000): Prom
 export async function verifyMicroRuntime(port: number, timeout = 20_000): Promise<unknown> {
   const deadline = Date.now() + timeout;
   const target = await findTarget(port, deadline);
-  const client = new CdpClient(target.webSocketDebuggerUrl!, deadline);
+  const client = new CdpClient(target.webSocketDebuggerUrl!, port, deadline);
   try {
     await client.connect();
     let result: unknown;

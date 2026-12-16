@@ -1,3 +1,4 @@
+import { fetchDiscoveryJson, isDebugPort, validateDebuggerSocketUrl } from "./discovery-response.js";
 import { buildModuleDiscoveryExpression } from "./module-discovery.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -104,6 +105,8 @@ const REASONING_ENCODER_KEYS: Record<ReasoningAdjustment, "ENC_CW" | "ENC_CC"> =
   decrease: "ENC_CW",
   increase: "ENC_CC",
 };
+
+const SOCKET_CLOSE_TIMEOUT_MS = 500;
 
 export function buildMicroSnapshotExpression(): string {
   return SNAPSHOT_EXPRESSION;
@@ -501,7 +504,7 @@ export class CodexMicroRendererBridge {
       if (signal) this.agentPresses.set(signal, plan);
     } else {
       if (act === 0) return;
-      this.log(`Selecting Codex task ${plan.threadKey} by its exact native thread identity.`);
+      this.log(`Selecting Codex task for Micro slot ${plan.slot + 1} by its exact native thread identity.`);
       await this.dispatch(
         "codex-micro-hid-event",
         {
@@ -725,12 +728,12 @@ export class CodexMicroRendererBridge {
   private async connect(generation: number, signal: AbortSignal): Promise<void> {
     const port = await discoverDebugPort(signal);
     this.checkGeneration(generation);
-    const targets = await fetchJson<DebugTarget[]>(`http://127.0.0.1:${port}/json/list`, signal);
+    const targets = await fetchDiscoveryJson<DebugTarget[]>(`http://127.0.0.1:${port}/json/list`, signal);
     this.checkGeneration(generation);
     const target = selectCodexMainTarget(targets);
     if (!target?.webSocketDebuggerUrl) throw new Error("Kein Codex-Hauptfenster mit Debug-Brücke gefunden.");
 
-    const socket = new WebSocket(target.webSocketDebuggerUrl);
+    const socket = new WebSocket(validateDebuggerSocketUrl(target.webSocketDebuggerUrl, port));
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
         clearTimeout(timer);
@@ -767,13 +770,14 @@ export class CodexMicroRendererBridge {
     socket.on("close", () => this.disconnect(socket));
     socket.on("error", () => this.disconnect(socket));
     this.socket = socket;
-    this.log(`Native Codex-Micro-Brücke verbunden (Port ${port}, ${target.url}).`);
+    this.log(`Native Codex-Micro-Brücke verbunden (Port ${port}).`);
   }
 
   private evaluate<T = unknown>(expression: string): Promise<T> {
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN)
       return Promise.reject(new Error("Codex-Micro-Brücke ist nicht verbunden."));
+    const generation = this.generation;
     const id = ++this.nextId;
     // CDP may garbage-collect an awaited Runtime.evaluate promise while a
     // renderer handler or dynamic import is still pending. Keep the exact
@@ -784,6 +788,13 @@ export class CodexMicroRendererBridge {
         this.pending.delete(id);
         reject(new Error("Codex-Runtime-Antwort hat zu lange gedauert."));
       }, 5000);
+      const fail = (error: unknown) => {
+        if (this.pending.get(id)?.timer !== timer) return;
+        this.pending.delete(id);
+        clearTimeout(timer);
+        if (this.generation === generation && this.socket === socket) this.disconnect(socket);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      };
       this.pending.set(id, {
         timer,
         reject,
@@ -801,24 +812,33 @@ export class CodexMicroRendererBridge {
           resolve(result?.result?.value as T);
         },
       });
-      socket.send(
-        JSON.stringify({
-          id,
-          method: "Runtime.evaluate",
-          params: { expression: retainedExpression, awaitPromise: true, returnByValue: true },
-        }),
-      );
+      try {
+        socket.send(
+          JSON.stringify({
+            id,
+            method: "Runtime.evaluate",
+            params: { expression: retainedExpression, awaitPromise: true, returnByValue: true },
+          }),
+          (error) => {
+            if (error) fail(error);
+          },
+        );
+      } catch (error) {
+        fail(error);
+      }
     });
   }
 
   private handleMessage(raw: string): void {
-    let message: CdpResponse;
+    let parsed: unknown;
     try {
-      message = JSON.parse(raw) as CdpResponse;
+      parsed = JSON.parse(raw);
     } catch {
       return;
     }
-    if (message.id == null) return;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const message = parsed as CdpResponse;
+    if (typeof message.id !== "number" || !Number.isSafeInteger(message.id)) return;
     const pending = this.pending.get(message.id);
     if (!pending) return;
     this.pending.delete(message.id);
@@ -830,7 +850,21 @@ export class CodexMicroRendererBridge {
     if (expected && this.socket !== expected) return;
     const socket = this.socket;
     this.socket = undefined;
-    if (socket && socket.readyState === WebSocket.OPEN) socket.close();
+    if (socket && socket.readyState !== WebSocket.CLOSED) {
+      if (socket.readyState === WebSocket.OPEN) {
+        const timer = setTimeout(() => socket.terminate(), SOCKET_CLOSE_TIMEOUT_MS);
+        timer.unref();
+        socket.once("close", () => clearTimeout(timer));
+        try {
+          socket.close();
+        } catch {
+          clearTimeout(timer);
+          socket.terminate();
+        }
+      } else {
+        socket.terminate();
+      }
+    }
     for (const { reject, timer } of this.pending.values()) {
       clearTimeout(timer);
       reject(new Error("Codex-Micro-Brücke wurde getrennt."));
@@ -946,21 +980,4 @@ async function readMacCodexExecutablePath(): Promise<string | null | undefined> 
   } catch {
     return undefined;
   }
-}
-
-async function isDebugPort(port: number, signal: AbortSignal): Promise<boolean> {
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(750)]),
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function fetchJson<T>(url: string, signal: AbortSignal): Promise<T> {
-  const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]) });
-  if (!response.ok) throw new Error(`Codex-Debug-Endpunkt antwortete mit ${response.status}.`);
-  return (await response.json()) as T;
 }

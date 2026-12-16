@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { build } from "esbuild";
 // @ts-expect-error Build options are shared with plain ESM release scripts.
 import { buildOptions } from "../scripts/build-options.mjs";
@@ -8,6 +11,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, w
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   buildCodexLaunchSpec,
   buildLaunchAgentPlist,
@@ -15,7 +19,10 @@ import {
   parseDebugPort,
 } from "../launcher/macos/agent-deck-macos.js";
 import { readHostIdentity } from "../src/runtime/host-identity.js";
+
 import { agentDeckStateRoot, stateRoots } from "../src/runtime/paths.js";
+
+const execFileAsync = promisify(execFile);
 
 test("macOS launcher uses LaunchServices and passes loopback-only CDP arguments", () => {
   const spec = buildCodexLaunchSpec({ appPath: "/Applications/Unexpected Codex Name.app" }, 43123);
@@ -280,6 +287,129 @@ test("macOS discovery reuses only stable metadata while checking fresh candidate
   }
 });
 
+test("macOS launcher bounds discovery JSON and recovers after oversized replies", {
+  skip: process.platform !== "darwin",
+}, async (context) => {
+  const execFileAsync = promisify(execFile);
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-launcher-discovery-")));
+  const server = createServer();
+  let port = 0;
+  let mode: "small" | "exact" | "advertised" | "chunked-overflow" = "small";
+  const target = () => [
+    { type: "page", url: "app://-/index.html", padding: "", webSocketDebuggerUrl: "ws://127.0.0.1:1/main" },
+  ];
+  const sizedTargets = (size: number) => {
+    const base = JSON.stringify(target());
+    const overhead = Buffer.byteLength(base);
+    return base.replace('"padding":""', `"padding":"${"x".repeat(size - overhead)}"`);
+  };
+  context.after(async () => {
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+  server.on("request", (request, response) => {
+    if (request.url === "/json/version") {
+      response.setHeader("Content-Type", "application/json");
+      response.end("{}");
+      return;
+    }
+    if (request.url !== "/json/list") {
+      response.statusCode = 404;
+      response.end();
+      return;
+    }
+    if (mode === "small") {
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify(target()));
+    } else if (mode === "exact") {
+      const body = sizedTargets(1024 * 1024);
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(body)),
+      });
+      response.end(body);
+    } else if (mode === "advertised") {
+      const body = sizedTargets(1024 * 1024 + 1);
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(body)),
+      });
+      response.end(body);
+    } else {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(sizedTargets(1024 * 1024 + 1));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  port = (server.address() as import("node:net").AddressInfo).port;
+
+  const fixtureApp = join(root, "Codex.app");
+  await mkdir(join(fixtureApp, "Contents/MacOS"), { recursive: true });
+  await writeFile(
+    join(fixtureApp, "Contents/Info.plist"),
+    JSON.stringify({
+      CFBundleIdentifier: "com.openai.codex",
+      CFBundleExecutable: "Codex",
+      CFBundleShortVersionString: "1.0",
+      CFBundleVersion: "100",
+    }),
+  );
+  const executable = join(fixtureApp, "Contents/MacOS/Codex");
+  await writeFile(executable, "fixture executable");
+  const runtime = join(root, "agent-deck-macos.mjs");
+  await build({
+    entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+    outfile: runtime,
+    ...buildOptions("macos", true),
+  });
+  const mockPath = join(root, "mock.mjs");
+  await writeFile(
+    mockPath,
+    `
+    import childProcess from "node:child_process";
+    import fs from "node:fs";
+    import fsp from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    import { join } from "node:path";
+    const root = ${JSON.stringify(root)};
+    const executable = ${JSON.stringify(executable)};
+    fsp.readdir = (path, ...args) => {
+      if (path === "/Applications" || path === join(root, "Applications")) return Promise.resolve([]);
+      throw new Error("Unexpected directory read");
+    };
+    childProcess.spawnSync = (command, args) => {
+      if (command === "/bin/ps") {
+        return { status: 0, stdout: "123 1 Tue Oct 13 10:00:00 2026 " + executable + " --remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}", stderr: "" };
+      }
+      if (command === "/usr/bin/mdfind") return { status: 0, stdout: "", stderr: "" };
+      if (command === "/usr/bin/plutil") {
+        return { status: 0, stdout: JSON.parse(fs.readFileSync(args[5], "utf8"))[args[1]], stderr: "" };
+      }
+      return { status: 1, stdout: "", stderr: "Fixture blocked external command" };
+    };
+    syncBuiltinESMExports();
+  `,
+  );
+  const dryRun = async () => {
+    const result = await execFileAsync(process.execPath, ["--import", mockPath, runtime, "dry-run"], {
+      env: { ...process.env, HOME: root, CODEX_DECK_APP_PATH: fixtureApp },
+      timeout: 5_000,
+    });
+    return result.stdout;
+  };
+
+  assert.match(await dryRun(), new RegExp(`Reusable loopback bridge: ${port}\\b`));
+  mode = "exact";
+  assert.match(await dryRun(), new RegExp(`Reusable loopback bridge: ${port}\\b`));
+  mode = "advertised";
+  assert.match(await dryRun(), /Reusable loopback bridge: none\b/);
+  mode = "chunked-overflow";
+  assert.match(await dryRun(), /Reusable loopback bridge: none\b/);
+  mode = "small";
+  assert.match(await dryRun(), new RegExp(`Reusable loopback bridge: ${port}\\b`));
+});
+
 test("macOS watcher update fails before stopping on preflight failure, migrates the legacy state root, and reports partial bootstrap failure", {
   skip: process.platform !== "darwin",
 }, async () => {
@@ -458,6 +588,124 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("macOS launcher rejects discovery redirects and accepts a valid loopback fixture", {
+  skip: process.platform !== "darwin",
+}, async (context) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-launcher-redirect-")));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const runtime = join(root, "runtime.mjs");
+  await build({
+    entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+    outfile: runtime,
+    ...buildOptions("macos", true),
+  });
+  const app = join(root, "Codex.app");
+  await mkdir(join(app, "Contents/MacOS"), { recursive: true });
+  await writeFile(
+    join(app, "Contents/Info.plist"),
+    JSON.stringify({
+      CFBundleIdentifier: "com.openai.codex",
+      CFBundleExecutable: "Codex",
+      CFBundleShortVersionString: "1.0",
+      CFBundleVersion: "100",
+    }),
+  );
+  await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
+  const mockPath = join(root, "mock.mjs");
+  await writeFile(
+    mockPath,
+    `
+    import cp from "node:child_process";
+    import fs from "node:fs";
+    import fsp from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    const appPath = process.env.FIXTURE_APP_PATH;
+    const port = process.env.FIXTURE_CDP_PORT;
+    cp.spawnSync = (command, args) => {
+      if (command === "/bin/ps") {
+        const line = "4242 1 Tue Oct 13 10:00:00 2026 " + appPath + "/Contents/MacOS/Codex --remote-debugging-address=127.0.0.1 --remote-debugging-port=" + port;
+        return { status: 0, stdout: line + "\\n", stderr: "" };
+      }
+      if (command === "/usr/bin/mdfind") return { status: 0, stdout: appPath + "\\n", stderr: "" };
+      if (command === "/usr/bin/plutil") {
+        const payload = JSON.parse(fs.readFileSync(args[5], "utf8"));
+        return { status: 0, stdout: String(payload[args[1]]), stderr: "" };
+      }
+      throw new Error("Unexpected external command: " + command);
+    };
+    fsp.readdir = async () => [];
+    syncBuiltinESMExports();
+  `,
+  );
+
+  for (const scenario of ["valid", "redirect-version", "redirect-list"] as const) {
+    let sinkRequests = 0;
+    const sink = createServer((request, response) => {
+      sinkRequests++;
+      response.setHeader("Content-Type", "application/json");
+      response.end(
+        request.url?.endsWith("/json/version") ? "{}" : JSON.stringify([{ type: "page", url: "app://-/index.html" }]),
+      );
+    });
+    let listRequests = 0;
+    let fixturePort = 0;
+    let sinkPort = 0;
+    const fixture = createServer((request, response) => {
+      const path = request.url ?? "";
+      if (path === "/json/list") listRequests++;
+      const isRedirect =
+        (scenario === "redirect-version" && path === "/json/version") ||
+        (scenario === "redirect-list" && path === "/json/list");
+      if (isRedirect) {
+        response.statusCode = 302;
+        response.setHeader("Location", `http://127.0.0.1:${sinkPort}${path}`);
+        response.end();
+        return;
+      }
+      response.setHeader("Content-Type", "application/json");
+      if (path === "/json/version") {
+        response.end("{}");
+        return;
+      }
+      if (path === "/json/list") {
+        response.end(JSON.stringify([{ type: "page", url: "app://-/index.html" }]));
+        return;
+      }
+      response.statusCode = 404;
+      response.end("[]");
+    });
+    await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
+    sinkPort = (sink.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => fixture.listen(0, "127.0.0.1", resolve));
+    fixturePort = (fixture.address() as AddressInfo).port;
+    try {
+      const { stdout } = await execFileAsync(process.execPath, ["--import", mockPath, runtime, "--dry-run"], {
+        cwd: root,
+        env: {
+          ...process.env,
+          HOME: root,
+          FIXTURE_APP_PATH: app,
+          FIXTURE_CDP_PORT: String(fixturePort),
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      if (scenario === "valid") {
+        assert.match(stdout, new RegExp(`Reusable loopback bridge: ${fixturePort}\\b`));
+        assert.equal(listRequests, 1);
+      } else {
+        assert.match(stdout, /Reusable loopback bridge: none\b/);
+      }
+      assert.equal(sinkRequests, 0, `${scenario} must not request the redirect sink`);
+      if (scenario === "redirect-version") assert.equal(listRequests, 0);
+      if (scenario === "redirect-list") assert.equal(listRequests, 1);
+    } finally {
+      await new Promise<void>((resolve) => fixture.close(() => resolve()));
+      await new Promise<void>((resolve) => sink.close(() => resolve()));
+    }
   }
 });
 

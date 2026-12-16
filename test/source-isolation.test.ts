@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fsPromises from "node:fs/promises";
 import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
-import type { Socket } from "node:net";
+import net, { type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { WebSocketServer } from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import { createMicroSnapshot, host as macHost } from "./support/micro-snapshot.js";
 
 if (!process.env.DECK_SOURCE_TEST_HOME) {
@@ -104,6 +105,28 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     const persisted = JSON.parse(await fsPromises.readFile(join(stateRoot, "host.json"), "utf8"));
     assert.deepEqual(persisted, source.localHost);
   });
+
+  function mockBridgeDiscovery(context: TestContext, port: number) {
+    context.mock.method(fsPromises, "readFile", (async () =>
+      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
+    syncBuiltinESMExports();
+    context.mock.method(
+      globalThis,
+      "fetch",
+      async (input: unknown) =>
+        new Response(
+          String(input).endsWith("/json/list")
+            ? JSON.stringify([
+                {
+                  type: "page",
+                  url: "app://deck/index.html",
+                  webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main`,
+                },
+              ])
+            : "{}",
+        ),
+    );
+  }
 
   function identities(context: TestContext, readHost: () => Promise<string>) {
     context.mock.method(fsPromises, "readFile", (async (path: unknown) => {
@@ -249,6 +272,50 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     assert.equal(connections, before, "old annotation cannot disconnect the fresh socket");
   });
 
+  test("Codex bridge ignores malformed CDP envelopes and nonnumeric request IDs", async (context) => {
+    await isolate(context);
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const port = address.port;
+    let requests = 0;
+    server.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        requests++;
+        const { id } = JSON.parse(String(raw)) as { id: number };
+        socket.send("null");
+        socket.send(JSON.stringify({ method: "Runtime.consoleAPICalled", params: {} }));
+        socket.send(JSON.stringify({ id: String(id), result: { result: { value: { slots: [] } } } }));
+        socket.send(JSON.stringify({ id, result: { result: { value: createMicroSnapshot() } } }));
+      });
+    });
+    const bridge = new CodexMicroRendererBridge(() => {});
+    context.after(async () => {
+      bridge.close();
+      for (const socket of server.clients) socket.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    context.mock.method(fsPromises, "readFile", (async () =>
+      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
+    syncBuiltinESMExports();
+    context.mock.method(
+      globalThis,
+      "fetch",
+      async (input: unknown) =>
+        new Response(
+          String(input).endsWith("/json/list")
+            ? JSON.stringify([
+                { type: "page", url: "app://deck/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}` },
+              ])
+            : "{}",
+        ),
+    );
+    const snapshot = await bridge.refresh();
+    assert.equal(snapshot.slots[0]?.title, "Task 1");
+    assert.equal(requests, 1);
+  });
+
   test("Codex refresh cannot commit a host identity awaited across restart", async (context) => {
     await isolate(context);
     const old = gate<string>();
@@ -278,6 +345,75 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     assert.equal(source.localHost?.hostId, "11111111-1111-4111-8111-111111111111");
     assert.equal(source.localSnapshot?.host.hostId, "11111111-1111-4111-8111-111111111111");
     assert.equal(source.localHealth.state, "ready");
+  });
+
+  test("Codex bridge diagnostics omit selection keys and target routes while dispatch keeps the exact key", async (context) => {
+    await isolate(context);
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const port = address.port;
+    const routeMarker = "route-marker-c06-7f3a";
+    const keyMarker = "bridge-host-c06:10000000-0000-4000-8000-0000000000c6";
+    const expressions: string[] = [];
+    server.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        const { id, params } = JSON.parse(String(raw)) as { id: number; params?: { expression?: string } };
+        expressions.push(params?.expression ?? "");
+        const value = params?.expression?.includes("codex-micro-slot-signals-") ? createMicroSnapshot() : true;
+        socket.send(JSON.stringify({ id, result: { result: { value } } }));
+      });
+    });
+    const logs: string[] = [];
+    const bridge = new CodexMicroRendererBridge((message) => logs.push(message));
+    context.after(async () => {
+      bridge.close();
+      for (const socket of server.clients) socket.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    context.mock.method(fsPromises, "readFile", (async () =>
+      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
+    syncBuiltinESMExports();
+    context.mock.method(
+      globalThis,
+      "fetch",
+      async (input: unknown) =>
+        new Response(
+          String(input).endsWith("/json/list")
+            ? JSON.stringify([
+                {
+                  type: "page",
+                  url: `app://deck/index.html?surface=${routeMarker}`,
+                  webSocketDebuggerUrl: `ws://127.0.0.1:${port}`,
+                },
+              ])
+            : "{}",
+        ),
+    );
+
+    await bridge.sendAgent(5, 1, keyMarker);
+
+    for (const line of logs) {
+      assert.equal(line.includes(routeMarker), false, `route marker leaked in log: ${line}`);
+      assert.equal(line.includes(keyMarker), false, `task key leaked in log: ${line}`);
+    }
+    assert.ok(
+      logs.some((line) => line.includes(`Port ${port}`)),
+      "connection diagnostics keep the loopback port",
+    );
+    assert.ok(
+      logs.some((line) => /slot 6/i.test(line)),
+      "selection diagnostics keep the Micro slot",
+    );
+    const event = {
+      type: "codex-micro-hid-event",
+      event: { key: "AG05", act: 1, slot: 5, threadKey: keyMarker },
+    };
+    assert.ok(
+      expressions.some((expression) => expression.includes(JSON.stringify(event))),
+      "dispatch payload still sends the exact task key",
+    );
   });
 
   test("Codex bridge preserves exact completion acknowledgement across close and reopen", async (context) => {
@@ -448,5 +584,555 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     await freshClosed.promise;
     assert.equal(sockets.size, 0, "closing the fresh generation releases every server transport");
     assert.equal(server.clients.size, 0);
+  });
+
+  type ConnectOptions = { port?: number | string; host?: string; path?: string };
+
+  function installOutboundSocketStub(context: TestContext): Array<{ host: string; port: number }> {
+    const attempts: Array<{ host: string; port: number }> = [];
+    const prototype = net.Socket.prototype as unknown as { connect: (...args: unknown[]) => net.Socket };
+    const original = prototype.connect;
+    prototype.connect = function (this: net.Socket, ...args: unknown[]) {
+      const first = Array.isArray(args[0]) ? args[0][0] : args[0];
+      const options = first && typeof first === "object" ? (first as ConnectOptions) : {};
+      const host = options.host ?? "localhost";
+      attempts.push({ host, port: Number(options.port) });
+      if (!options.path && host !== "127.0.0.1" && host !== "::1" && host !== "localhost") {
+        process.nextTick(() => this.destroy(new Error("blocked test outbound socket")));
+        return this;
+      }
+      return original.apply(this, args);
+    };
+    context.after(() => {
+      prototype.connect = original;
+    });
+    return attempts;
+  }
+
+  async function startBridgeSocket(host: string) {
+    const server = new WebSocketServer({ host, port: 0 });
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    let connections = 0;
+    server.on("connection", (socket) => {
+      connections++;
+      socket.on("message", (raw) => {
+        const { id } = JSON.parse(String(raw)) as { id: number };
+        socket.send(JSON.stringify({ id, result: { result: { value: createMicroSnapshot() } } }));
+      });
+    });
+    return {
+      port: address.port,
+      get connections() {
+        return connections;
+      },
+      close: async () => {
+        for (const socket of server.clients) socket.terminate();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
+  test("Codex bridge rejects version-discovery redirects before listing targets", {
+    skip: process.platform !== "darwin",
+  }, async (context) => {
+    await isolate(context);
+    let sinkRequests = 0;
+    let sinkConnections = 0;
+    const sink = createServer((_request, response) => {
+      sinkRequests++;
+      response.setHeader("Content-Type", "application/json");
+      response.end("{}");
+    });
+    sink.on("connection", () => {
+      sinkConnections++;
+    });
+    let listRequests = 0;
+    let port = 0;
+    let sinkPort = 0;
+    const fixture = createServer((request, response) => {
+      if (request.url === "/json/version") {
+        response.statusCode = 302;
+        response.setHeader("Location", `http://127.0.0.1:${sinkPort}/json/version`);
+        response.end();
+        return;
+      }
+      listRequests++;
+      response.setHeader("Content-Type", "application/json");
+      response.end("[]");
+    });
+    await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
+    sinkPort = (sink.address() as import("node:net").AddressInfo).port;
+    await new Promise<void>((resolve) => fixture.listen(0, "127.0.0.1", resolve));
+    port = (fixture.address() as import("node:net").AddressInfo).port;
+    context.after(async () => {
+      await new Promise<void>((resolve) => fixture.close(() => resolve()));
+      await new Promise<void>((resolve) => sink.close(() => resolve()));
+    });
+    context.mock.method(fsPromises, "readFile", (async (path: unknown) => {
+      if (String(path).endsWith("codex-micro-bridge.json")) return JSON.stringify({ port });
+      if (String(path).endsWith("watcher-state.json")) return JSON.stringify({ lastGeneration: null });
+      throw Object.assign(new Error("isolated fixture file absent"), { code: "ENOENT" });
+    }) as unknown as typeof fsPromises.readFile);
+    syncBuiltinESMExports();
+    const bridge = new CodexMicroRendererBridge(() => {});
+    context.after(() => bridge.close());
+    await assert.rejects(bridge.refresh());
+    assert.equal(sinkRequests, 0, "redirect target must never be requested");
+    assert.equal(sinkConnections, 0, "redirect target must never be connected");
+    assert.equal(listRequests, 0, "target listing must not run after a rejected version probe");
+  });
+
+  test("Codex bridge rejects target-list redirects to a loopback sink", async (context) => {
+    await isolate(context);
+    let sinkRequests = 0;
+    let sinkConnections = 0;
+    const sink = createServer((_request, response) => {
+      sinkRequests++;
+      response.setHeader("Content-Type", "application/json");
+      response.end("[]");
+    });
+    sink.on("connection", () => {
+      sinkConnections++;
+    });
+    let listRequests = 0;
+    let sinkPort = 0;
+    const fixture = createServer((request, response) => {
+      if (request.url === "/json/version") {
+        response.setHeader("Content-Type", "application/json");
+        response.end("{}");
+        return;
+      }
+      listRequests++;
+      response.statusCode = 302;
+      response.setHeader("Location", `http://127.0.0.1:${sinkPort}/json/list`);
+      response.end();
+    });
+    await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
+    sinkPort = (sink.address() as import("node:net").AddressInfo).port;
+    await new Promise<void>((resolve) => fixture.listen(0, "127.0.0.1", resolve));
+    const port = (fixture.address() as import("node:net").AddressInfo).port;
+    context.after(async () => {
+      await new Promise<void>((resolve) => fixture.close(() => resolve()));
+      await new Promise<void>((resolve) => sink.close(() => resolve()));
+    });
+    context.mock.method(fsPromises, "readFile", (async () =>
+      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
+    syncBuiltinESMExports();
+    const bridge = new CodexMicroRendererBridge(() => {});
+    context.after(() => bridge.close());
+    await assert.rejects(bridge.refresh());
+    assert.equal(sinkRequests, 0, "redirect target must never be requested");
+    assert.equal(sinkConnections, 0, "redirect target must never be connected");
+    assert.equal(listRequests, 1, "the inspected list endpoint must be requested once");
+  });
+
+  test("Codex bridge opens sockets only for literal loopback ws URLs on the discovered port", async (context) => {
+    await isolate(context);
+    const attempts = installOutboundSocketStub(context);
+    const fixture = await startBridgeSocket("127.0.0.1");
+    const ipv6Fixture = await startBridgeSocket("::1");
+    let sinkConnections = 0;
+    const sink = net.createServer((socket) => {
+      sinkConnections++;
+      socket.destroy();
+    });
+    context.after(async () => {
+      await fixture.close();
+      await ipv6Fixture.close();
+      await new Promise<void>((resolve) => sink.close(() => resolve()));
+    });
+    await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
+    const sinkPort = (sink.address() as import("node:net").AddressInfo).port;
+    let port = fixture.port;
+    let targetUrl = "";
+    context.mock.method(fsPromises, "readFile", (async () =>
+      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
+    syncBuiltinESMExports();
+    context.mock.method(globalThis, "fetch", async (input: unknown) => {
+      if (String(input).endsWith("/json/version")) return new Response("{}");
+      return new Response(
+        JSON.stringify([{ type: "page", url: "app://-/index.html", webSocketDebuggerUrl: targetUrl }]),
+      );
+    });
+    const bridge = new CodexMicroRendererBridge(() => {});
+    context.after(() => bridge.close());
+
+    for (const [name, url] of [
+      ["nonlocal name", `ws://localhost:${fixture.port}/main`],
+      ["nonlocal domain", `ws://example.invalid:${fixture.port}/main`],
+      ["wrong port", `ws://127.0.0.1:${sinkPort}/main`],
+      ["credentials", `ws://user:secret@127.0.0.1:${fixture.port}/main`],
+      ["wss scheme", `wss://127.0.0.1:${fixture.port}/main`],
+    ] as const) {
+      targetUrl = url;
+      const beforeAttempts = attempts.length;
+      const beforeFixture = fixture.connections;
+      const beforeSink = sinkConnections;
+      let guard: NodeJS.Timeout | undefined;
+      try {
+        await assert.rejects(
+          Promise.race([
+            bridge.refresh(),
+            new Promise((_, reject) => {
+              guard = setTimeout(() => reject(new Error("TEST_GUARD_EXPIRED")), 2_000);
+            }),
+          ]),
+          (error) => error instanceof Error && !error.message.includes("TEST_GUARD_EXPIRED"),
+          name,
+        );
+      } finally {
+        clearTimeout(guard);
+      }
+      assert.equal(attempts.length, beforeAttempts, `${name} must not open an outbound socket`);
+      assert.equal(fixture.connections, beforeFixture, `${name} must not reach the fixture listener`);
+      assert.equal(sinkConnections, beforeSink, `${name} must not reach the redirect sink`);
+    }
+
+    targetUrl = `ws://127.0.0.1:${fixture.port}/main`;
+    assert.equal((await bridge.refresh()).slots.length, 6);
+    assert.equal(fixture.connections, 1);
+
+    targetUrl = `ws://[::1]:${ipv6Fixture.port}/main`;
+    port = ipv6Fixture.port;
+    bridge.close();
+    assert.equal((await bridge.refresh()).slots.length, 6);
+    assert.equal(ipv6Fixture.connections, 1);
+  });
+
+  test("Codex bridge bounds discovery JSON and cancels unread probe bodies", async (context) => {
+    await isolate(context);
+    // Restore the ESM builtin bindings after the earlier mock-based bridge scenarios.
+    syncBuiltinESMExports();
+    let port = 0;
+    let mode: "small" | "exact" | "advertised" | "chunked-overflow" = "small";
+    let holdVersion = false;
+    let upgrades = 0;
+    const versionAborted = gate<void>();
+    const listAborted = { advertised: gate<void>(), "chunked-overflow": gate<void>() };
+    const responses = new Set<import("node:http").ServerResponse>();
+    const targets = () => [
+      {
+        type: "page",
+        url: "app://deck/index.html",
+        webSocketDebuggerUrl: `ws://127.0.0.1:${port}`,
+      },
+    ];
+    const sizedTargets = (size: number) => {
+      const base = JSON.stringify([{ ...targets()[0], padding: "" }]);
+      const overhead = Buffer.byteLength(base);
+      return base.replace('"padding":""', `"padding":"${"x".repeat(size - overhead)}"`);
+    };
+    const server = createServer((request, response) => {
+      responses.add(response);
+      response.once("close", () => responses.delete(response));
+      if (request.url === "/json/version") {
+        response.setHeader("Content-Type", "application/json");
+        if (holdVersion) {
+          response.writeHead(200, { "Content-Length": "100" });
+          response.write("{");
+          response.once("close", () => {
+            if (!response.writableEnded) versionAborted.resolve();
+          });
+          return;
+        }
+        response.end("{}");
+        return;
+      }
+      if (request.url !== "/json/list") {
+        response.statusCode = 404;
+        response.end();
+        return;
+      }
+      if (mode === "small") {
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify(targets()));
+      } else if (mode === "exact") {
+        const body = sizedTargets(1024 * 1024);
+        response.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(body)),
+        });
+        response.end(body);
+      } else if (mode === "advertised") {
+        response.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(1024 * 1024 + 1) });
+        response.flushHeaders();
+        response.once("close", () => {
+          if (!response.writableEnded) listAborted.advertised.resolve();
+        });
+      } else {
+        const body = sizedTargets(1024 * 1024 + 1);
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.write(body.slice(0, 512 * 1024));
+        response.write(body.slice(512 * 1024));
+        response.once("close", () => {
+          if (!response.writableEnded) listAborted["chunked-overflow"].resolve();
+        });
+      }
+    });
+    const sockets = new WebSocketServer({ noServer: true });
+    server.on("upgrade", (request, socket, head) => {
+      upgrades++;
+      sockets.handleUpgrade(request, socket, head, (client) => sockets.emit("connection", client));
+    });
+    sockets.on("connection", (socket) =>
+      socket.on("message", (raw) => {
+        const { id } = JSON.parse(String(raw)) as { id: number };
+        socket.send(JSON.stringify({ id, result: { result: { value: createMicroSnapshot() } } }));
+      }),
+    );
+    context.after(async () => {
+      for (const response of responses) response.destroy();
+      for (const socket of sockets.clients) socket.terminate();
+      await new Promise<void>((resolve) => sockets.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    port = (server.address() as import("node:net").AddressInfo).port;
+    const stateRoot =
+      process.platform === "darwin"
+        ? join(process.env.HOME!, "Library", "Application Support", "AgentDeck")
+        : join(process.env.LOCALAPPDATA!, "AgentDeck");
+    await fsPromises.mkdir(stateRoot, { recursive: true });
+    await fsPromises.writeFile(join(stateRoot, "codex-micro-bridge.json"), JSON.stringify({ port }));
+    const bridge = new CodexMicroRendererBridge(() => {});
+    context.after(() => bridge.close());
+    const settleWithin = async (promise: Promise<void>, label: string) => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          promise,
+          new Promise<void>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(label)), 1_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    // The status-only /json/version probe must cancel a body it never reads.
+    holdVersion = true;
+    assert.equal((await bridge.refresh()).slots[0]?.title, "Task 1");
+    await settleWithin(versionAborted.promise, "the status probe body was not cancelled");
+    holdVersion = false;
+
+    bridge.close();
+    mode = "exact";
+    assert.equal((await bridge.refresh()).slots[0]?.title, "Task 1");
+    assert.equal(upgrades, 2);
+
+    bridge.close();
+    mode = "advertised";
+    const beforeAdvertised = upgrades;
+    await assert.rejects(bridge.refresh(), /too large/);
+    assert.equal(upgrades, beforeAdvertised, "an oversized advertised reply must not open a socket");
+    await settleWithin(listAborted.advertised.promise, "the advertised-size body was not cancelled");
+
+    mode = "chunked-overflow";
+    await assert.rejects(bridge.refresh(), /too large/);
+    assert.equal(upgrades, beforeAdvertised, "a chunked overflow must not open a socket");
+    await settleWithin(listAborted["chunked-overflow"].promise, "the chunked overflow body was not cancelled");
+
+    mode = "small";
+    assert.equal((await bridge.refresh()).slots[0]?.title, "Task 1");
+    assert.equal(upgrades, beforeAdvertised + 1, "a subsequent small reply must work");
+  });
+
+  for (const failure of ["callback", "throw"] as const) {
+    test(`native bridge settles a ${failure === "callback" ? "failed send callback" : "synchronous send failure"} before its evaluation timeout`, async (context) => {
+      await isolate(context);
+      const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+      await new Promise<void>((resolve) => server.once("listening", resolve));
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const port = address.port;
+      let connections = 0;
+      server.on("connection", (socket) => {
+        connections++;
+        socket.on("message", (raw) => {
+          const { id } = JSON.parse(String(raw)) as { id: number };
+          socket.send(JSON.stringify({ id, result: { result: { value: createMicroSnapshot() } } }));
+        });
+      });
+      context.after(async () => {
+        for (const socket of server.clients) socket.terminate();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      });
+      mockBridgeDiscovery(context, port);
+      const clientUrl = `ws://127.0.0.1:${port}/main`;
+      const originalSend = WebSocket.prototype.send;
+      let injected = false;
+      context.mock.method(WebSocket.prototype, "send", function (this: WebSocket, ...args: unknown[]) {
+        const callback = typeof args[1] === "function" ? (args[1] as (error?: Error) => void) : undefined;
+        if (this.url === clientUrl && !injected) {
+          injected = true;
+          const failureError = new Error("INJECTED_SEND_FAILURE");
+          if (failure === "throw") throw failureError;
+          if (callback) queueMicrotask(() => callback(failureError));
+          return;
+        }
+        return Reflect.apply(originalSend, this, args);
+      } as typeof WebSocket.prototype.send);
+      // Hold the five-second evaluation timeout: the rejection must come from
+      // the failed write rather than the timer.
+      const schedule = globalThis.setTimeout;
+      const cancel = globalThis.clearTimeout;
+      context.mock.method(globalThis, "setTimeout", ((
+        callback: (...args: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) =>
+        schedule(
+          callback,
+          typeof delay === "number" && delay >= 5_000 ? 2_147_483_647 : delay,
+          ...args,
+        ).unref()) as typeof setTimeout);
+      const bridge = new CodexMicroRendererBridge(() => {});
+      context.after(() => bridge.close());
+      let guard: NodeJS.Timeout | undefined;
+      try {
+        await assert.rejects(
+          Promise.race([
+            bridge.refresh(),
+            new Promise((_, reject) => {
+              guard = schedule(() => reject(new Error("TEST_GUARD_EXPIRED")), 500);
+            }),
+          ]),
+          (error) => error instanceof Error && error.message === "INJECTED_SEND_FAILURE",
+        );
+      } finally {
+        if (guard) cancel(guard);
+      }
+      assert.equal(injected, true);
+      assert.equal(connections, 1);
+      const fresh = await bridge.refresh();
+      assert.equal(fresh.slots[0]?.title, "Task 1");
+      assert.equal(connections, 2, "the failed socket is retired before the next connection");
+    });
+  }
+
+  test("native bridge ignores a late failed-send callback after reconnection", async (context) => {
+    await isolate(context);
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const port = address.port;
+    let connections = 0;
+    let holdResponse = false;
+    const responseHeld = gate<void>();
+    const releaseResponse = gate<void>();
+    context.after(() => releaseResponse.resolve());
+    server.on("connection", (socket) => {
+      connections++;
+      socket.on("message", async (raw) => {
+        const { id } = JSON.parse(String(raw)) as { id: number };
+        if (holdResponse) {
+          responseHeld.resolve();
+          await releaseResponse.promise;
+        }
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ id, result: { result: { value: createMicroSnapshot() } } }));
+        }
+      });
+    });
+    const intercepted = gate<void>();
+    let holdSend = true;
+    let heldCallback: ((error?: Error) => void) | undefined;
+    const clientUrl = `ws://127.0.0.1:${port}/main`;
+    const originalSend = WebSocket.prototype.send;
+    context.mock.method(WebSocket.prototype, "send", function (this: WebSocket, ...args: unknown[]) {
+      const callback = typeof args[1] === "function" ? (args[1] as (error?: Error) => void) : undefined;
+      if (this.url === clientUrl && holdSend) {
+        holdSend = false;
+        heldCallback = callback;
+        intercepted.resolve();
+        return;
+      }
+      return Reflect.apply(originalSend, this, args);
+    } as typeof WebSocket.prototype.send);
+    mockBridgeDiscovery(context, port);
+    const bridge = new CodexMicroRendererBridge(() => {});
+    context.after(async () => {
+      bridge.close();
+      for (const socket of server.clients) socket.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const first = bridge.refresh();
+    await intercepted.promise;
+    const firstPeer = server.clients.values().next().value;
+    assert.ok(firstPeer);
+    firstPeer.terminate();
+    await assert.rejects(first, /getrennt|closed/i);
+    assert.ok(heldCallback, "bridge writes must observe callback errors");
+    const fresh = await bridge.refresh();
+    assert.equal(fresh.slots[0]?.title, "Task 1");
+    assert.equal(connections, 2);
+    holdResponse = true;
+    const inflight = bridge.refresh();
+    await responseHeld.promise;
+    heldCallback(new Error("LATE_SEND_FAILURE"));
+    await drain();
+    assert.equal(connections, 2, "a late callback must not replace the fresh socket");
+    assert.equal(server.clients.size, 1, "the fresh transport stays connected");
+    releaseResponse.resolve();
+    const completed = await inflight;
+    assert.equal(completed.slots[0]?.title, "Task 1");
+  });
+
+  test("native bridge bounds disposal of an established socket that ignores Close", async (context) => {
+    await isolate(context);
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const port = address.port;
+    server.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        const { id } = JSON.parse(String(raw)) as { id: number };
+        socket.send(JSON.stringify({ id, result: { result: { value: createMicroSnapshot() } } }));
+      });
+    });
+    context.after(async () => {
+      for (const socket of server.clients) socket.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    mockBridgeDiscovery(context, port);
+    const clientUrl = `ws://127.0.0.1:${port}/main`;
+    const clientClosed = gate<void>();
+    let captured = false;
+    const originalSend = WebSocket.prototype.send;
+    context.mock.method(WebSocket.prototype, "send", function (this: WebSocket, ...args: unknown[]) {
+      if (this.url === clientUrl && !captured) {
+        captured = true;
+        this.once("close", () => clientClosed.resolve());
+      }
+      return Reflect.apply(originalSend, this, args);
+    } as typeof WebSocket.prototype.send);
+    const bridge = new CodexMicroRendererBridge(() => {});
+    context.after(() => bridge.close());
+    await bridge.refresh();
+    assert.equal(captured, true);
+    const peer = server.clients.values().next().value;
+    assert.ok(peer);
+    // A peer that stops reading never answers the closing handshake.
+    (peer as unknown as { _socket: Socket })._socket.pause();
+    const started = Date.now();
+    bridge.close();
+    let guard: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        clientClosed.promise,
+        new Promise((_, reject) => {
+          guard = setTimeout(() => reject(new Error("TEST_GUARD_EXPIRED")), 1_500);
+        }),
+      ]);
+    } finally {
+      if (guard) clearTimeout(guard);
+    }
+    assert.ok(Date.now() - started < 1_500, "the disposal bound terminates a silent closing peer");
   });
 }

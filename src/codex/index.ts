@@ -1,3 +1,4 @@
+export * from "./discovery-response.js";
 export * from "./runtime-override.js";
 export * from "./active-catalog-expression.js";
 export * from "./open.js";

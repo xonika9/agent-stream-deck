@@ -19,7 +19,7 @@ import { createServer } from "node:net";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { applyRuntimeOverride, verifyMicroRuntime } from "#codex";
+import { applyRuntimeOverride, cancelResponseBody, readBoundedJson, verifyMicroRuntime } from "#codex";
 import { agentDeckStateRoot, stateRoots } from "../../src/runtime/paths.js";
 import {
   createWatcherPolicyState,
@@ -270,9 +270,12 @@ function hasLoopbackDebugAddress(command: string): boolean {
 }
 
 async function fetchJson<T>(url: string, timeout = 1_000): Promise<T> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(timeout) });
-  if (!response.ok) throw new Error(`${url} returned HTTP ${response.status}.`);
-  return (await response.json()) as T;
+  const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(timeout) });
+  if (!response.ok) {
+    await cancelResponseBody(response);
+    throw new Error(`${url} returned HTTP ${response.status}.`);
+  }
+  return await readBoundedJson<T>(response);
 }
 
 async function healthyDebugPort(main: MainProcess | null): Promise<number | null> {

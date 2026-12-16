@@ -7,12 +7,13 @@ import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { SourceMap } from "node:module";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import test, { after, before } from "node:test";
+import test, { after, before, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
-import type { verifyMicroRuntime } from "#codex";
+import type { applyRuntimeOverride, verifyMicroRuntime } from "#codex";
 // @ts-expect-error Build options are shared with plain ESM release scripts.
 import { buildOptions } from "../scripts/build-options.mjs";
 import type { DeckController } from "#stream-deck";
@@ -20,6 +21,7 @@ import type { Fast } from "#stream-deck";
 
 let launcherDirectory: string;
 let bundledVerifyMicroRuntime: typeof verifyMicroRuntime;
+let bundledApplyRuntimeOverride: typeof applyRuntimeOverride;
 before(async () => {
   launcherDirectory = await mkdtemp(join(tmpdir(), "codex-launcher-bundle-"));
   await cp(fileURLToPath(new URL("../node_modules/ws", import.meta.url)), join(launcherDirectory, "node_modules/ws"), {
@@ -29,7 +31,7 @@ before(async () => {
   const result = await build({
     ...buildOptions("windows", true),
     stdin: {
-      contents: "export { verifyMicroRuntime } from './src/codex/runtime-override.ts';",
+      contents: "export { applyRuntimeOverride, verifyMicroRuntime } from './src/codex/runtime-override.ts';",
       loader: "ts",
       resolveDir: fileURLToPath(new URL("..", import.meta.url)),
     },
@@ -42,7 +44,9 @@ before(async () => {
       output.imports.some((dependency) => dependency.path === "ws" && dependency.external),
     ),
   );
-  ({ verifyMicroRuntime: bundledVerifyMicroRuntime } = await import(pathToFileURL(outfile).href));
+  ({ applyRuntimeOverride: bundledApplyRuntimeOverride, verifyMicroRuntime: bundledVerifyMicroRuntime } = await import(
+    pathToFileURL(outfile).href
+  ));
 });
 after(async () => {
   if (launcherDirectory) await rm(launcherDirectory, { recursive: true, force: true });
@@ -118,6 +122,174 @@ test("bundled ESM actions retain SDK decoration and native press/release behavio
     ["ACT06", 1],
     ["ACT06", 0],
   ]);
+});
+
+type ConnectOptions = { port?: number | string; host?: string; path?: string };
+
+function installOutboundSocketStub(context: TestContext): Array<{ host: string; port: number }> {
+  const attempts: Array<{ host: string; port: number }> = [];
+  const prototype = net.Socket.prototype as unknown as { connect: (...args: unknown[]) => net.Socket };
+  const original = prototype.connect;
+  prototype.connect = function (this: net.Socket, ...args: unknown[]) {
+    const first = Array.isArray(args[0]) ? args[0][0] : args[0];
+    const options = first && typeof first === "object" ? (first as ConnectOptions) : {};
+    const host = options.host ?? "localhost";
+    attempts.push({ host, port: Number(options.port) });
+    if (!options.path && host !== "127.0.0.1" && host !== "::1" && host !== "localhost") {
+      process.nextTick(() => this.destroy(new Error("blocked test outbound socket")));
+      return this;
+    }
+    return original.apply(this, args);
+  };
+  context.after(() => {
+    prototype.connect = original;
+  });
+  return attempts;
+}
+
+async function startCdpFixture(host: string, mode: "verify" | "override") {
+  const server = new WebSocketServer({ host, port: 0 });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  let connections = 0;
+  server.on("connection", (socket) => {
+    connections++;
+    socket.on("message", (raw) => {
+      const message = JSON.parse(String(raw)) as { id: number; params?: { expression?: string } };
+      const expression = message.params?.expression ?? "";
+      const value =
+        mode === "override"
+          ? expression.includes("statsig-unavailable")
+            ? { ready: true }
+            : { slots: Array.from({ length: 6 }, () => ({})) }
+          : { ready: true };
+      socket.send(JSON.stringify({ id: message.id, result: { result: { value } } }));
+    });
+  });
+  return {
+    port: address.port,
+    get connections() {
+      return connections;
+    },
+    close: async () => {
+      for (const socket of server.clients) socket.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test("runtime override rejects discovery redirects before contacting a redirect sink", async (context) => {
+  let sinkRequests = 0;
+  const sink = createServer((_request, response) => {
+    sinkRequests++;
+    response.setHeader("Content-Type", "application/json");
+    response.end("[]");
+  });
+  const redirect = createServer((_request, response) => {
+    response.statusCode = 302;
+    response.setHeader(
+      "Location",
+      `http://127.0.0.1:${(sink.address() as import("node:net").AddressInfo).port}/json/list`,
+    );
+    response.end();
+  });
+  context.after(async () => {
+    await new Promise<void>((resolve) => redirect.close(() => resolve()));
+    await new Promise<void>((resolve) => sink.close(() => resolve()));
+  });
+  await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => redirect.listen(0, "127.0.0.1", resolve));
+  const port = (redirect.address() as import("node:net").AddressInfo).port;
+  for (const call of [bundledApplyRuntimeOverride, bundledVerifyMicroRuntime]) {
+    let guard: NodeJS.Timeout | undefined;
+    try {
+      await assert.rejects(
+        Promise.race([
+          call(port, 120),
+          new Promise((_, reject) => {
+            guard = setTimeout(() => reject(new Error("TEST_GUARD_EXPIRED")), 1_500);
+          }),
+        ]),
+        (error) => error instanceof Error && !error.message.includes("TEST_GUARD_EXPIRED"),
+      );
+    } finally {
+      clearTimeout(guard);
+    }
+  }
+  assert.equal(sinkRequests, 0, "redirect targets must never be requested");
+});
+
+test("runtime override connects only to literal loopback ws destinations on the discovered port", async (context) => {
+  const attempts = installOutboundSocketStub(context);
+  const fixture = await startCdpFixture("127.0.0.1", "verify");
+  const overrideFixture = await startCdpFixture("127.0.0.1", "override");
+  const ipv6Fixture = await startCdpFixture("::1", "verify");
+  let sinkConnections = 0;
+  const sink = net.createServer((socket) => {
+    sinkConnections++;
+    socket.destroy();
+  });
+  context.after(async () => {
+    await fixture.close();
+    await overrideFixture.close();
+    await ipv6Fixture.close();
+    await new Promise<void>((resolve) => sink.close(() => resolve()));
+  });
+  await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
+  const sinkPort = (sink.address() as import("node:net").AddressInfo).port;
+  let targetUrl = "";
+  context.mock.method(globalThis, "fetch", async (input: unknown) => {
+    assert.equal(String(input).endsWith("/json/list"), true);
+    return new Response(JSON.stringify([{ type: "page", url: "app://-/index.html", webSocketDebuggerUrl: targetUrl }]));
+  });
+
+  for (const [name, port, url] of [
+    ["nonlocal name", fixture.port, `ws://localhost:${fixture.port}/main`],
+    ["nonlocal domain", fixture.port, `ws://example.invalid:${fixture.port}/main`],
+    ["wrong port", fixture.port, `ws://127.0.0.1:${sinkPort}/main`],
+    ["credentials", fixture.port, `ws://user:secret@127.0.0.1:${fixture.port}/main`],
+    ["wss scheme", fixture.port, `wss://127.0.0.1:${fixture.port}/main`],
+  ] as const) {
+    targetUrl = url;
+    const beforeAttempts = attempts.length;
+    const beforeFixture = fixture.connections;
+    const beforeSink = sinkConnections;
+    let guard: NodeJS.Timeout | undefined;
+    try {
+      await assert.rejects(
+        Promise.race([
+          bundledVerifyMicroRuntime(port, 120),
+          new Promise((_, reject) => {
+            guard = setTimeout(() => reject(new Error("TEST_GUARD_EXPIRED")), 2_000);
+          }),
+        ]),
+        (error) => error instanceof Error && !error.message.includes("TEST_GUARD_EXPIRED"),
+        name,
+      );
+    } finally {
+      clearTimeout(guard);
+    }
+    assert.equal(attempts.length, beforeAttempts, `${name} must not open an outbound socket`);
+    assert.equal(fixture.connections, beforeFixture, `${name} must not reach the fixture listener`);
+    assert.equal(sinkConnections, beforeSink, `${name} must not reach the redirect sink`);
+  }
+
+  targetUrl = `ws://127.0.0.1:${fixture.port}/main`;
+  assert.deepEqual(await bundledVerifyMicroRuntime(fixture.port, 1_000), { ready: true });
+  assert.equal(fixture.connections, 1);
+
+  targetUrl = `ws://[::1]:${ipv6Fixture.port}/main`;
+  assert.deepEqual(await bundledVerifyMicroRuntime(ipv6Fixture.port, 1_000), { ready: true });
+  assert.equal(ipv6Fixture.connections, 1);
+
+  targetUrl = `ws://127.0.0.1:${overrideFixture.port}/main`;
+  assert.deepEqual(await bundledApplyRuntimeOverride(overrideFixture.port, 1_000), {
+    ready: true,
+    slotsReady: true,
+    slotCount: 6,
+  });
+  assert.equal(overrideFixture.connections, 1);
 });
 
 test("ESM launcher verifies the runtime over loopback HTTP and WebSocket CDP", async (context) => {
@@ -345,4 +517,135 @@ test("launcher relinquishes its process handle after a deadline with a peer that
     timeout: 2_000,
   });
   assert.match(result.stdout, /CDP_DEADLINE_RELEASED/);
+});
+
+test("launcher CDP client ignores malformed envelopes and nonnumeric request IDs", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-cdp-envelope-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  let port = 0;
+  let requests = 0;
+  const server = createServer((_request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      JSON.stringify([
+        { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main` },
+      ]),
+    );
+  });
+  const sockets = new WebSocketServer({ server });
+  const receipt = { ready: true, nativeEventBus: true, hidHandlers: 1, joystickHandlers: 1 };
+  sockets.on("connection", (socket) =>
+    socket.on("message", (raw) => {
+      requests++;
+      const { id } = JSON.parse(String(raw)) as { id: number };
+      socket.send("null");
+      socket.send(JSON.stringify({ method: "Runtime.consoleAPICalled", params: {} }));
+      socket.send(JSON.stringify({ id: String(id), result: { result: { value: { ready: false } } } }));
+      socket.send(JSON.stringify({ id, result: { result: { value: receipt } } }));
+    }),
+  );
+  context.after(async () => {
+    for (const socket of sockets.clients) socket.terminate();
+    await new Promise<void>((resolve) => sockets.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  port = (server.address() as import("node:net").AddressInfo).port;
+  const script = join(directory, "envelope.mjs");
+  await writeFile(
+    script,
+    `
+    import assert from "node:assert/strict";
+    import { verifyMicroRuntime } from ${JSON.stringify(pathToFileURL(join(launcherDirectory, "runtime.mjs")).href)};
+    const receipt = ${JSON.stringify(receipt)};
+    const result = await verifyMicroRuntime(${port}, 2_000);
+    assert.deepEqual(result, receipt);
+    process.stdout.write("CDP_ENVELOPE_SUCCESS\\n");
+  `,
+  );
+  const result = await promisify(execFile)(process.execPath, [script], {
+    cwd: directory,
+    timeout: 3_000,
+  });
+  assert.match(result.stdout, /CDP_ENVELOPE_SUCCESS/);
+  assert.equal(requests, 1);
+});
+
+test("bundled runtime override bounds discovery JSON and recovers after oversized replies", async (context) => {
+  let port = 0;
+  let mode: "small" | "exact" | "advertised" | "chunked-overflow" = "small";
+  const target = () => [
+    { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main` },
+  ];
+  const sizedTargets = (size: number) => {
+    const base = JSON.stringify([{ ...target()[0], padding: "" }]);
+    const overhead = Buffer.byteLength(base);
+    return base.replace('"padding":""', `"padding":"${"x".repeat(size - overhead)}"`);
+  };
+  const responses = new Set<import("node:http").ServerResponse>();
+  const server = createServer((_request, response) => {
+    responses.add(response);
+    response.once("close", () => responses.delete(response));
+    if (mode === "small") {
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify(target()));
+    } else if (mode === "exact") {
+      const body = sizedTargets(1024 * 1024);
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(body)),
+      });
+      response.end(body);
+    } else if (mode === "advertised") {
+      const body = sizedTargets(1024 * 1024 + 1);
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(body)),
+      });
+      response.end(body);
+    } else {
+      const body = sizedTargets(1024 * 1024 + 1);
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.write(body.slice(0, 512 * 1024));
+      response.end(body.slice(512 * 1024));
+    }
+  });
+  let upgrades = 0;
+  const sockets = new WebSocketServer({ server });
+  sockets.on("connection", (socket) => {
+    upgrades++;
+    socket.on("message", (raw) => {
+      const { id } = JSON.parse(String(raw)) as { id: number };
+      socket.send(JSON.stringify({ id, result: { result: { value: { ready: true } } } }));
+    });
+  });
+  context.after(async () => {
+    for (const response of responses) response.destroy();
+    for (const socket of sockets.clients) socket.terminate();
+    await new Promise<void>((resolve) => sockets.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  port = (server.address() as import("node:net").AddressInfo).port;
+
+  assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
+  assert.equal(upgrades, 1);
+
+  mode = "exact";
+  assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
+  assert.equal(upgrades, 2);
+
+  mode = "advertised";
+  await assert.rejects(bundledVerifyMicroRuntime(port, 150), /Timed out waiting for the Codex renderer/);
+  assert.equal(upgrades, 2, "an oversized advertised reply must not open a socket");
+
+  mode = "chunked-overflow";
+  await assert.rejects(bundledVerifyMicroRuntime(port, 150), /Timed out waiting for the Codex renderer/);
+  assert.equal(upgrades, 2, "a chunked overflow must not open a socket");
+
+  mode = "small";
+  assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
+  assert.equal(upgrades, 3, "a subsequent small reply must work");
 });
