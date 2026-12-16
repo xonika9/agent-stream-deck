@@ -2503,7 +2503,7 @@ test("a rejected display write keeps input on the last successfully displayed as
   });
   let writes = 0;
   context.mock.method(key.action, "setImage", async (image: string) => {
-    if (++writes === 2) {
+    if (++writes >= 2) {
       nextWrite.resolve();
       await gate;
     }
