@@ -7,3 +7,4 @@ export function nextReleaseVersion(tags: readonly string[], day?: CalendarDay): 
 export function releaseVersionForPackage(packageVersion: string): string;
 export function manifestVersionForPackage(packageVersion: string): string;
 export function assertManifestMatchesPackage(packageVersion: string, manifestVersion: unknown): void;
+export function assertLockfileMatchesPackage(packageVersion: string, lockfile: unknown): void;

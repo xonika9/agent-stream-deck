@@ -72,3 +72,13 @@ export function assertManifestMatchesPackage(packageVersion, manifestVersion) {
     );
   }
 }
+
+export function assertLockfileMatchesPackage(packageVersion, lockfile) {
+  const lockfileVersion = lockfile?.version;
+  const rootPackageVersion = lockfile?.packages?.[""]?.version;
+  if (lockfileVersion !== packageVersion || rootPackageVersion !== packageVersion) {
+    throw new Error(
+      `Lockfile versions version=${lockfileVersion ?? "<missing>"} and packages[""].version=${rootPackageVersion ?? "<missing>"} do not match package ${packageVersion}.`,
+    );
+  }
+}

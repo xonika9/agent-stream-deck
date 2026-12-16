@@ -425,6 +425,85 @@ test("macOS release packaging preserves executable launchers", async () => {
   assert.match(source, /ditto -c -k/);
 });
 
+test("macOS release packaging reads its version from quoted roots and names versioned archives", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const parent = await realpath(await mkdtemp(join(tmpdir(), "agent-deck-package-")));
+  try {
+    const root = join(parent, "agent's deck");
+    const scripts = join(root, "scripts");
+    const launcher = join(root, "release/agent-deck-launcher-macos");
+    const stubBin = join(parent, "stub bin");
+    const outside = join(parent, "outside");
+    await mkdir(scripts, { recursive: true });
+    await mkdir(launcher, { recursive: true });
+    await mkdir(stubBin, { recursive: true });
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, "sentinel"), "unchanged\n");
+    await writeFile(
+      join(scripts, "package-macos-release.sh"),
+      await readFile(new URL("../scripts/package-macos-release.sh", import.meta.url)),
+    );
+    await writeFile(join(root, "package.json"), '{"version":"31.2.3.4"}\n');
+    const executable = join(launcher, "start-agent-deck.sh");
+    const command = join(launcher, "Start Agent Deck.command");
+    await writeFile(executable, "#!/bin/zsh\n");
+    await writeFile(command, "#!/bin/zsh\n");
+    await chmod(executable, 0o600);
+    await chmod(command, 0o600);
+    await symlink(process.execPath, join(stubBin, "node"));
+    const log = join(parent, "ditto.log");
+    await writeFile(
+      join(stubBin, "ditto"),
+      '#!/bin/zsh\nprint -r -- "count:$#" >> "$DITTO_LOG"\nfor arg in "$@"; do print -r -- "arg:$arg" >> "$DITTO_LOG"; done\n',
+    );
+    await chmod(join(stubBin, "ditto"), 0o755);
+
+    for (const scenario of [
+      { override: undefined, version: "31.2.3.4" },
+      { override: "32.1.2.5", version: "32.1.2.5" },
+    ]) {
+      const expectedOutput = join(root, `outputs/agent-deck-launcher-macos-v${scenario.version}.zip`);
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: outside,
+        PATH: `${stubBin}:${process.env.PATH}`,
+        DITTO_LOG: log,
+      };
+      if (scenario.override === undefined) delete env.CODEX_DECK_RELEASE_VERSION;
+      else env.CODEX_DECK_RELEASE_VERSION = scenario.override;
+      const result = spawnSync("/bin/zsh", [join(scripts, "package-macos-release.sh")], { env, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, "");
+      assert.equal(result.stdout.trim(), `macOS launcher archive created: ${expectedOutput}`);
+      assert.equal(
+        await readFile(log, "utf8"),
+        [
+          "count:6",
+          "arg:-c",
+          "arg:-k",
+          "arg:--norsrc",
+          "arg:--keepParent",
+          `arg:${launcher}`,
+          `arg:${expectedOutput}`,
+          "",
+        ].join("\n"),
+      );
+      await rm(log);
+      for (const path of [executable, command]) {
+        assert.equal((await stat(path)).mode & 0o777, 0o755, `${path} must stay executable`);
+      }
+    }
+
+    assert.deepEqual((await readdir(parent)).sort(), ["agent's deck", "outside", "stub bin"]);
+    assert.deepEqual((await readdir(outside)).sort(), ["sentinel"]);
+    assert.equal(await readFile(join(outside, "sentinel"), "utf8"), "unchanged\n");
+    assert.deepEqual(await readdir(join(root, "outputs")), []);
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
 test("macOS discovery reuses only stable metadata while checking fresh candidates and executables", {
   skip: process.platform !== "darwin",
 }, async () => {

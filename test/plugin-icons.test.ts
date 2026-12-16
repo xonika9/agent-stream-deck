@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { extname, resolve } from "node:path";
 import test from "node:test";
 import { ensurePluginIcons } from "../scripts/plugin-icons.mjs";
 
@@ -38,6 +38,77 @@ async function fixture(t: { after: (cleanup: () => Promise<void>) => void }) {
   await mkdir(resolve(root, "scripts"));
   await cp(resolve("scripts/generate-plugin-icons.mjs"), resolve(root, "scripts/generate-plugin-icons.mjs"));
   return root;
+}
+
+type Manifest = {
+  Icon?: string;
+  CategoryIcon?: string;
+  Actions?: Array<{
+    UUID?: string;
+    Icon?: string;
+    PropertyInspectorPath?: string;
+    States?: Array<{ Image?: string }>;
+  }>;
+};
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function manifestImageMissing(output: string, reference: string): Promise<boolean> {
+  const extension = extname(reference);
+  const base = extension ? reference.slice(0, -extension.length) : reference;
+  const candidates = extension ? [extension] : [".png", ".svg"];
+  for (const candidate of candidates) {
+    const normal = resolve(output, `${base}${candidate}`);
+    const scaled = resolve(output, `${base}@2x${candidate}`);
+    if ((await fileExists(normal)) && (await fileExists(scaled))) return false;
+  }
+  return true;
+}
+
+async function assertManifestAssets(output: string): Promise<void> {
+  const manifest = JSON.parse(await readFile(resolve(output, "manifest.json"), "utf8")) as Manifest;
+  assert.ok(Array.isArray(manifest.Actions) && manifest.Actions.length > 0, "packaged manifest must define actions");
+  const images = new Set<string>();
+  if (manifest.CategoryIcon) images.add(manifest.CategoryIcon);
+  if (manifest.Icon) images.add(manifest.Icon);
+  const inspectors = new Set<string>();
+  for (const action of manifest.Actions) {
+    if (action.Icon) images.add(action.Icon);
+    for (const state of action.States ?? []) if (state.Image) images.add(state.Image);
+    if (action.PropertyInspectorPath) inspectors.add(action.PropertyInspectorPath);
+  }
+  assert.ok(images.size > 0, "packaged manifest must reference icons");
+  assert.ok(inspectors.size > 0, "packaged manifest must reference property inspectors");
+  const missingImages: string[] = [];
+  for (const reference of images) if (await manifestImageMissing(output, reference)) missingImages.push(reference);
+  assert.ok(
+    missingImages.length === 0,
+    `manifest icon references missing from build output (including @2x): ${missingImages.join(", ")}`,
+  );
+  const missingInspectors: string[] = [];
+  for (const reference of inspectors)
+    if (!(await fileExists(resolve(output, reference)))) missingInspectors.push(reference);
+  assert.ok(
+    missingInspectors.length === 0,
+    `manifest property inspector references missing from build output: ${missingInspectors.join(", ")}`,
+  );
+}
+
+async function fullBuildFixture(t: { after: (cleanup: () => Promise<void>) => void }) {
+  const root = await fixture(t);
+  for (const name of ["src", "static", "scripts"]) {
+    await cp(resolve(name), resolve(root, name), { recursive: true });
+  }
+  await cp(resolve("package.json"), resolve(root, "package.json"));
+  await symlink(resolve("node_modules"), resolve(root, "node_modules"), "junction");
+  execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: root });
+  return { root, output: resolve(root, "dist/com.xonika9.codex-deck.sdPlugin") };
 }
 
 async function ageImages(root: string) {
@@ -169,6 +240,56 @@ test("full build reuses images and copies them after clearing the package root",
   await rm(resolve(root, "dist/.plugin-icons-cache.json"));
   execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: root });
   await assertImages(root);
+});
+
+test("isolated build packages every manifest inspector and icon with scale variants", async (t) => {
+  const { output } = await fullBuildFixture(t);
+  await assertManifestAssets(output);
+});
+
+test("manifest asset verification rejects absent inspectors and missing referenced images independently", async (t) => {
+  const { output } = await fullBuildFixture(t);
+  const assets = [
+    { file: "static/imgs/category-icon.svg", reference: "static/imgs/category-icon", kind: "icon" },
+    { file: "static/imgs/category-icon@2x.svg", reference: "static/imgs/category-icon", kind: "icon" },
+    { file: "static/imgs/key.svg", reference: "static/imgs/key", kind: "icon" },
+    { file: "static/imgs/key@2x.svg", reference: "static/imgs/key", kind: "icon" },
+    { file: "static/imgs/plugin-icon.png", reference: "static/imgs/plugin-icon", kind: "icon" },
+    { file: "static/imgs/plugin-icon@2x.png", reference: "static/imgs/plugin-icon", kind: "icon" },
+    {
+      file: "static/property-inspector/agent.html",
+      reference: "static/property-inspector/agent.html",
+      kind: "inspector",
+    },
+    {
+      file: "static/property-inspector/usage-limit.html",
+      reference: "static/property-inspector/usage-limit.html",
+      kind: "inspector",
+    },
+    {
+      file: "static/property-inspector/usage-overview.html",
+      reference: "static/property-inspector/usage-overview.html",
+      kind: "inspector",
+    },
+  ];
+  for (const asset of assets) {
+    const path = resolve(output, asset.file);
+    const contents = await readFile(path);
+    await rm(path);
+    await assert.rejects(assertManifestAssets(output), (error: Error) => {
+      assert.ok(error instanceof Error);
+      assert.match(
+        error.message,
+        asset.kind === "icon"
+          ? /manifest icon references missing from build output/
+          : /manifest property inspector references missing from build output/,
+      );
+      assert.ok(error.message.includes(asset.reference), error.message);
+      return true;
+    });
+    await writeFile(path, contents);
+  }
+  await assertManifestAssets(output);
 });
 
 test("a changed Node or zlib environment invalidates the existing marker", async (t) => {

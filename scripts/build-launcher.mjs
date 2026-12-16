@@ -70,6 +70,7 @@ async function copyPublicDocs(destination) {
     "TROUBLESHOOTING.md",
     "ICON_SETUP.md",
     "OPENCODE_COMPATIBILITY.md",
+    "T3CODE_COMPATIBILITY.md",
   ]) {
     await cp(resolve("docs", filename), resolve(destination, "docs", filename));
   }

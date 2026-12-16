@@ -12,14 +12,14 @@ npx tsx --test --test-name-pattern="usage selection" test/usage.test.ts  # by na
 ```
 
 Before a commit, run the full set from `CONTRIBUTING.md`: `npm run lint`,
-`npm run check:boundaries`, `npm run check`, `npm test`, `npm run validate`.
-After building release artifacts, run `npm run audit:release`.
+`npm run check:boundaries`, `npm run check`, `npm run check:version`, `npm test`,
+`npm run validate`. After building release artifacts, run `npm run audit:release`.
 
 ## Where tests run
 
 - **Locally:** the whole suite. It is fast enough that there is no affected-only mode.
 - **CI** (`.github/workflows/ci.yml`): every push to `main` and every pull request,
-  on `macos-15` and `windows-2025`, runs the same five checks. A red step fails
+  on `macos-15` and `windows-2025`, runs the same six checks. A red step fails
   the run. Work lands directly on `main`, so CI reports after the push: when it
   is red, fix forward at once if the cause is obvious, otherwise revert first.
 - **Platform-only tests** declare it with a skip and a reason, for example

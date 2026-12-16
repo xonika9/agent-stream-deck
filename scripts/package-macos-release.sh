@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
-PACKAGE_VERSION="$(node -p "require('$ROOT/package.json').version")"
+PACKAGE_VERSION="$(node -p 'require(process.argv[1]).version' -- "$ROOT/package.json")"
 VERSION="${CODEX_DECK_RELEASE_VERSION:-$PACKAGE_VERSION}"
 OUTPUT="${1:-$ROOT/outputs/agent-deck-launcher-macos-v$VERSION.zip}"
 mkdir -p "${OUTPUT:h}"

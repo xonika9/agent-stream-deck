@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { agentDeckStateRoot } from "../src/runtime/paths.js";
 import assert from "node:assert/strict";
-import { build } from "esbuild";
+import { build, type Plugin } from "esbuild";
 import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -454,6 +454,180 @@ test("bundled plugin and actions contain rejected SDK connect, command, and aler
     `,
     "ACTIONS_FAILURES_CONTAINED",
   );
+});
+
+const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
+
+const stubSdkSource = `
+const probe = { registrations: [] };
+globalThis.__codexDeckSdkProbe = probe;
+const streamDeck = {
+  logger: { info() {}, warn() {}, error() {}, debug() {} },
+  settings: {
+    onDidReceiveGlobalSettings() {},
+    getGlobalSettings() {
+      return new Promise(() => {});
+    },
+  },
+  actions: {
+    registerAction(action) {
+      probe.registrations.push(action?.manifestId);
+    },
+    onTitleParametersDidChange() {
+      return { dispose() {} };
+    },
+  },
+  connect() {
+    return Promise.resolve();
+  },
+};
+export default streamDeck;
+export function action(definition) {
+  const manifestId = definition.UUID;
+  return function (target) {
+    return class extends target {
+      manifestId = manifestId;
+    };
+  };
+}
+export class SingletonAction {}
+`;
+
+const stubSdkPlugin: Plugin = {
+  name: "codex-deck-stub-sdk",
+  setup(builder) {
+    builder.onResolve({ filter: /^@elgato\/streamdeck$/ }, () => ({
+      path: "@elgato/streamdeck",
+      namespace: "codex-deck-stub-sdk",
+    }));
+    builder.onLoad({ filter: /.*/, namespace: "codex-deck-stub-sdk" }, () => ({
+      contents: stubSdkSource,
+      loader: "js",
+    }));
+  },
+};
+
+type RegistrationProbe = { registrations?: unknown };
+type ManifestLike = { Actions?: Array<{ UUID?: unknown }> };
+
+function globals(): Record<string, unknown> {
+  return globalThis as unknown as Record<string, unknown>;
+}
+
+async function capturePluginRegistrations(entryRoot: string, outfile: string): Promise<Array<string | undefined>> {
+  await build({
+    ...buildOptions("plugin", true),
+    entryPoints: [join(entryRoot, "src/plugin.ts")],
+    outfile,
+    nodePaths: [fileURLToPath(new URL("../node_modules", import.meta.url))],
+    plugins: [stubSdkPlugin],
+  });
+  delete globals().__codexDeckSdkProbe;
+  try {
+    await import(pathToFileURL(outfile).href);
+    const probe = globals().__codexDeckSdkProbe as RegistrationProbe | undefined;
+    assert.ok(Array.isArray(probe?.registrations), "plugin must register actions through the stub SDK");
+    return probe.registrations as Array<string | undefined>;
+  } finally {
+    delete globals().__codexDeckSdkProbe;
+  }
+}
+
+function duplicateValues(values: string[]): string[] {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const value of values) {
+    if (seen.has(value)) repeated.add(value);
+    else seen.add(value);
+  }
+  return [...repeated];
+}
+
+async function verifyPluginManifest(entryRoot: string, outfile: string): Promise<void> {
+  const manifest = JSON.parse(await readFile(join(entryRoot, "static/manifest.json"), "utf8")) as ManifestLike;
+  assert.ok(Array.isArray(manifest.Actions) && manifest.Actions.length > 0, "manifest must define actions");
+  const manifestIds = manifest.Actions.map((action) => action.UUID);
+  assert.ok(
+    manifestIds.every((id) => typeof id === "string" && id.length > 0),
+    "every manifest action must have a non-empty UUID",
+  );
+  const manifestActions = manifestIds as string[];
+  const registered = await capturePluginRegistrations(entryRoot, outfile);
+  assert.ok(
+    registered.length > 0 && registered.every((id) => typeof id === "string" && id.length > 0),
+    "every registered action must carry a non-empty manifest UUID",
+  );
+  const actualIds = registered as string[];
+  const repeatedManifest = duplicateValues(manifestActions);
+  assert.ok(repeatedManifest.length === 0, `manifest action UUIDs must be unique: ${repeatedManifest.join(", ")}`);
+  const repeatedActual = duplicateValues(actualIds);
+  assert.ok(repeatedActual.length === 0, `registered action UUIDs must be unique: ${repeatedActual.join(", ")}`);
+  const registeredSet = new Set(actualIds);
+  const manifestSet = new Set(manifestActions);
+  const missing = manifestActions.filter((id) => !registeredSet.has(id));
+  assert.ok(missing.length === 0, `manifest actions missing registrations: ${missing.join(", ")}`);
+  const extra = actualIds.filter((id) => !manifestSet.has(id));
+  assert.ok(extra.length === 0, `registered actions missing from manifest: ${extra.join(", ")}`);
+  assert.ok(
+    manifestSet.has("com.xonika9.codex-deck.rate-limit-reset"),
+    "the legacy read-only counter must remain in the manifest",
+  );
+  assert.ok(
+    registeredSet.has("com.xonika9.codex-deck.rate-limit-reset"),
+    "the legacy read-only counter must remain registered",
+  );
+}
+
+test("bundled plugin registers every manifest action UUID exactly once", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-deck-plugin-manifest-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await verifyPluginManifest(repositoryRoot, join(directory, "plugin.mjs"));
+});
+
+test("plugin action verification rejects missing registrations and duplicate UUIDs", async (context) => {
+  const scenarios = [
+    {
+      name: "missing-registration",
+      file: "src/plugin.ts",
+      mutate: (source: string) => source.replace("  new KeycapSkills(controller),\n", ""),
+      message: /manifest actions missing registrations: com\.xonika9\.codex-deck\.keycap-skills/,
+    },
+    {
+      name: "duplicate-registration",
+      file: "src/plugin.ts",
+      mutate: (source: string) =>
+        source.replace(
+          "  new KeycapSkills(controller),\n]",
+          "  new KeycapSkills(controller),\n  new KeycapSkills(controller),\n]",
+        ),
+      message: /registered action UUIDs must be unique: com\.xonika9\.codex-deck\.keycap-skills/,
+    },
+    {
+      name: "duplicate-manifest",
+      file: "static/manifest.json",
+      mutate: (source: string) => {
+        const manifest = JSON.parse(source) as { Actions: Array<{ UUID: string }> };
+        const first = manifest.Actions[0];
+        if (!first) throw new Error("fixture manifest has no actions");
+        manifest.Actions.push(first);
+        return JSON.stringify(manifest, null, 2);
+      },
+      message: /manifest action UUIDs must be unique: com\.xonika9\.codex-deck\.agent-1/,
+    },
+  ];
+  for (const scenario of scenarios) {
+    const root = await mkdtemp(join(tmpdir(), `codex-deck-${scenario.name}-`));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    await cp(join(repositoryRoot, "src"), join(root, "src"), { recursive: true });
+    await cp(join(repositoryRoot, "static"), join(root, "static"), { recursive: true });
+    await cp(join(repositoryRoot, "package.json"), join(root, "package.json"));
+    const path = join(root, scenario.file);
+    const original = await readFile(path, "utf8");
+    const mutated = scenario.mutate(original);
+    assert.notEqual(mutated, original, `${scenario.name} mutation must change the fixture`);
+    await writeFile(path, mutated);
+    await assert.rejects(verifyPluginManifest(root, join(root, "plugin.mjs")), scenario.message);
+  }
 });
 
 test("ESM launcher verifies the runtime over loopback HTTP and WebSocket CDP", async (context) => {

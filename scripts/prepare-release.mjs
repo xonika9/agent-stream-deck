@@ -1,9 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { copyFile, mkdir, readFile, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { access, copyFile, mkdir, mkdtemp, readFile, rename as renamePath, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { finalizeReleaseDirectory } from "./finalize-release.mjs";
-import { manifestVersionForPackage, nextReleaseVersion, releaseVersionForPackage } from "./release-version.mjs";
+import {
+  assertLockfileMatchesPackage,
+  manifestVersionForPackage,
+  nextReleaseVersion,
+  releaseVersionForPackage,
+} from "./release-version.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outputsRoot = join(root, "outputs");
@@ -63,14 +70,115 @@ function packageWindowsLauncher(outputPath) {
   run("zip", ["-q", "-r", "-X", outputPath, basename(source)], { cwd: dirname(source) });
 }
 
-async function packageMacLauncher(outputPath, suppliedArchive) {
-  if (suppliedArchive) {
-    await copyFile(suppliedArchive, outputPath);
-    return true;
-  }
+async function packageMacLauncher(outputPath) {
   if (process.platform !== "darwin") return false;
   run("zsh", [join(root, "scripts", "package-macos-release.sh"), outputPath]);
   return true;
+}
+
+async function pathExists(path) {
+  try {
+    await access(path);
+    return true;
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function removeBestEffort(path, label, warn) {
+  try {
+    await rm(path, { recursive: true, force: true });
+  } catch (error) {
+    warn(`Could not remove ${label} at ${path}: ${String(error)}`);
+  }
+}
+
+// Build and audit the candidate beside the destination, then swap directories
+// so a packaging, audit, or final-move failure leaves the previous release intact.
+export async function stageReleaseDirectory(options) {
+  const {
+    destination,
+    pluginSource,
+    pluginName,
+    windowsArchiveName,
+    macArchiveName,
+    suppliedMacArchive = null,
+    packageWindows,
+    packageMac,
+    finalize = finalizeReleaseDirectory,
+    rename = renamePath,
+    warn = console.warn,
+  } = options;
+  const parent = dirname(destination);
+  const name = basename(destination);
+  await mkdir(parent, { recursive: true });
+  const staging = await mkdtemp(join(parent, `.${name}.staging-`));
+  try {
+    await copyFile(pluginSource, join(staging, pluginName));
+    await packageWindows(join(staging, windowsArchiveName));
+    if (suppliedMacArchive) {
+      await copyFile(suppliedMacArchive, join(staging, macArchiveName));
+    } else if (!(await packageMac(join(staging, macArchiveName)))) {
+      warn(
+        "macOS ZIP omitted. Create it on macOS with scripts/package-macos-release.sh, then rerun with --mac-archive.",
+      );
+    }
+    await finalize(staging, { stdio: "inherit" });
+  } catch (error) {
+    await removeBestEffort(staging, "staging directory", warn);
+    throw error;
+  }
+
+  let backup = null;
+  if (await pathExists(destination)) {
+    backup = join(parent, `.${name}.backup-${randomUUID()}`);
+    try {
+      await rename(destination, backup);
+    } catch (error) {
+      await removeBestEffort(staging, "staging directory", warn);
+      throw error;
+    }
+  }
+  try {
+    await rename(staging, destination);
+  } catch (error) {
+    let rollbackError = null;
+    if (backup) {
+      try {
+        await rename(backup, destination);
+      } catch (restoreError) {
+        rollbackError = restoreError;
+      }
+    }
+    await removeBestEffort(staging, "staging directory", warn);
+    if (rollbackError) {
+      throw new AggregateError(
+        [error, rollbackError],
+        `Failed to install ${destination} and restore the previous release from ${backup}.`,
+      );
+    }
+    throw error;
+  }
+  if (backup) await removeBestEffort(backup, "previous release backup", warn);
+  return destination;
+}
+
+export async function validateReleaseVersions(releaseRoot, requestedVersion = null) {
+  const packageJson = JSON.parse(await readFile(join(releaseRoot, "package.json"), "utf8"));
+  const manifest = JSON.parse(await readFile(join(releaseRoot, "static", "manifest.json"), "utf8"));
+  const lockfile = JSON.parse(await readFile(join(releaseRoot, "package-lock.json"), "utf8"));
+  const expectedReleaseVersion = releaseVersionForPackage(packageJson.version);
+  const expectedManifestVersion = manifestVersionForPackage(packageJson.version);
+  const version = requestedVersion || expectedReleaseVersion;
+  assertReleaseVersion(version);
+  assertLockfileMatchesPackage(packageJson.version, lockfile);
+  if (version !== expectedReleaseVersion || manifest.Version !== expectedManifestVersion) {
+    throw new Error(
+      `Release version mismatch: requested=${version}, package=${packageJson.version}, manifest=${manifest.Version}, expected manifest=${expectedManifestVersion}.`,
+    );
+  }
+  return version;
 }
 
 async function main() {
@@ -80,17 +188,7 @@ async function main() {
     console.log(nextReleaseVersion(tags.split("\n").filter(Boolean)));
     return;
   }
-  const packageJson = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
-  const manifest = JSON.parse(await readFile(join(root, "static", "manifest.json"), "utf8"));
-  const expectedReleaseVersion = releaseVersionForPackage(packageJson.version);
-  const expectedManifestVersion = manifestVersionForPackage(packageJson.version);
-  const version = options.version || expectedReleaseVersion;
-  assertReleaseVersion(version);
-  if (version !== expectedReleaseVersion || manifest.Version !== expectedManifestVersion) {
-    throw new Error(
-      `Release version mismatch: requested=${version}, package=${packageJson.version}, manifest=${manifest.Version}, expected manifest=${expectedManifestVersion}.`,
-    );
-  }
+  const version = await validateReleaseVersions(root, options.version);
 
   run(npm, ["run", "lint"]);
   run(npm, ["run", "check:boundaries"]);
@@ -101,25 +199,23 @@ async function main() {
 
   const output = join(outputsRoot, `release-v${version}`);
   if (dirname(output) !== outputsRoot) throw new Error("Release output escaped the outputs directory.");
-  await rm(output, { recursive: true, force: true });
-  await mkdir(output, { recursive: true });
 
+  const manifest = JSON.parse(await readFile(join(root, "static", "manifest.json"), "utf8"));
   const pluginName = `${manifest.UUID}.streamDeckPlugin`;
-  await copyFile(join(root, pluginName), join(output, pluginName));
-
-  const windowsArchive = join(output, `agent-deck-launcher-windows-v${version}.zip`);
-  packageWindowsLauncher(windowsArchive);
-
-  const macArchive = join(output, `agent-deck-launcher-macos-v${version}.zip`);
-  const macIncluded = await packageMacLauncher(macArchive, options.macArchive);
-  if (!macIncluded) {
-    console.warn(
-      "macOS ZIP omitted. Create it on macOS with scripts/package-macos-release.sh, then rerun with --mac-archive.",
-    );
-  }
-
-  await finalizeReleaseDirectory(output);
+  await stageReleaseDirectory({
+    destination: output,
+    pluginSource: join(root, pluginName),
+    pluginName,
+    windowsArchiveName: `agent-deck-launcher-windows-v${version}.zip`,
+    macArchiveName: `agent-deck-launcher-macos-v${version}.zip`,
+    suppliedMacArchive: options.macArchive,
+    packageWindows: packageWindowsLauncher,
+    packageMac: packageMacLauncher,
+  });
   console.log(`Release candidate prepared at: ${output}`);
 }
 
-await main();
+const invokedAsScript =
+  process.argv[1] !== undefined &&
+  realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+if (invokedAsScript) await main();

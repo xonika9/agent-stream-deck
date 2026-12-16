@@ -1,4 +1,4 @@
-import { open, readFile, readdir, stat } from "node:fs/promises";
+import { lstat, open, readFile, readdir } from "node:fs/promises";
 import { basename, extname, isAbsolute, posix, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
 
@@ -26,6 +26,12 @@ const forbiddenFiles = new Set([
   "watcher.log.1",
   "watcher.log.2",
   "watcher.log.3",
+  "watcher.stderr.log",
+  "t3code.json",
+  "t3code-connect.lock",
+  "opencode-identity.key",
+  "opencode.settings",
+  "server-runtime.json",
 ]);
 const protectedKeycaps = new Set(
   "FAST APPR REJ SPLIT MIC CODEX BUG OAI TERM DWN DEL NEW NAV MAGIC DIFF PLAY GIT BRCH MRG PR PAINT LAB PARTY TIME MIND+ MIND- SETUP FOLD UPL APPS".split(
@@ -255,7 +261,11 @@ async function readBoundedArchive(path) {
 }
 
 async function walk(path) {
-  const info = await stat(path);
+  const info = await lstat(path);
+  if (info.isSymbolicLink()) {
+    failures.push(`${path}: symbolic links must not be packaged`);
+    return;
+  }
   if (info.isDirectory()) {
     for (const entry of await readdir(path)) await walk(resolve(path, entry));
     return;

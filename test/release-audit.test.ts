@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -143,6 +143,94 @@ test("release audit inspects supported archives and rejects unsafe entry paths",
     await writeFile(plugin, buildZip([["plugin/manifest.json", "{}\n"]], falseEndSignature));
     const commentResult = spawnSync(process.execPath, [auditScript, plugin], { encoding: "utf8" });
     assert.equal(commentResult.status, 0, commentResult.stderr);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("release audit rejects current private state by basename in trees, ZIPs, and plugins", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-private-name-audit-"));
+  try {
+    const names = [
+      "T3Code.json",
+      "T3Code-Connect.lock",
+      "OpenCode-Identity.Key",
+      "Watcher.Stderr.LOG",
+      "OpenCode.Settings",
+      "Server-Runtime.Json",
+    ];
+    for (const [index, name] of names.entries()) {
+      const dir = join(root, `tree-${index}`);
+      await mkdir(dir);
+      await writeFile(join(dir, name), "fixture\n", "utf8");
+      const treeResult = spawnSync(process.execPath, [auditScript, dir], { encoding: "utf8" });
+      assert.equal(treeResult.status, 1, `${name} in tree`);
+      assert.ok(treeResult.stderr.includes(`${name}: private runtime state must not be packaged`), treeResult.stderr);
+
+      const zip = join(root, `archive-${index}.zip`);
+      await writeFile(zip, buildZip([[`bundle/${name}`, "fixture\n"]]));
+      const zipResult = spawnSync(process.execPath, [auditScript, zip], { encoding: "utf8" });
+      assert.equal(zipResult.status, 1, `${name} in ZIP`);
+      assert.ok(zipResult.stderr.includes(`${name}: private runtime state must not be packaged`), zipResult.stderr);
+
+      const plugin = join(root, `archive-${index}.streamDeckPlugin`);
+      await writeFile(plugin, buildZip([[`plugin/${name}`, "fixture\n"]]));
+      const pluginResult = spawnSync(process.execPath, [auditScript, plugin], { encoding: "utf8" });
+      assert.equal(pluginResult.status, 1, `${name} in plugin`);
+      assert.ok(
+        pluginResult.stderr.includes(`${name}: private runtime state must not be packaged`),
+        pluginResult.stderr,
+      );
+    }
+
+    const publicRoot = join(root, "public");
+    await mkdir(publicRoot);
+    await writeFile(
+      join(publicRoot, "opencode.settings.md"),
+      "Documents mention t3code.json, opencode.settings, and watcher.stderr.log.\n",
+      "utf8",
+    );
+    await writeFile(join(publicRoot, "provider-mark.svg"), "<svg/>\n", "utf8");
+    const publicResult = spawnSync(process.execPath, [auditScript, publicRoot], { encoding: "utf8" });
+    assert.equal(publicResult.status, 0, publicResult.stderr);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("release audit rejects filesystem symlinks without traversing them", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-symlink-audit-"));
+  try {
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    await writeFile(join(outside, "private.txt"), "/Users/private-owner/fixture\n", "utf8");
+    await writeFile(join(outside, "watcher-ready.json"), "{}\n", "utf8");
+    const tree = join(root, "tree");
+    await mkdir(join(tree, "nested"), { recursive: true });
+
+    await symlink(join(outside, "private.txt"), join(tree, "linked.txt"));
+    const fileLink = spawnSync(process.execPath, [auditScript, tree], { encoding: "utf8" });
+    assert.equal(fileLink.status, 1);
+    assert.ok(fileLink.stderr.includes("linked.txt: symbolic links must not be packaged"), fileLink.stderr);
+    assert.doesNotMatch(fileLink.stderr, /private-owner/);
+
+    await rm(join(tree, "linked.txt"));
+    await symlink(outside, join(tree, "linked-dir"));
+    const directoryLink = spawnSync(process.execPath, [auditScript, tree], { encoding: "utf8" });
+    assert.equal(directoryLink.status, 1);
+    assert.ok(directoryLink.stderr.includes("linked-dir: symbolic links must not be packaged"), directoryLink.stderr);
+    assert.doesNotMatch(directoryLink.stderr, /watcher-ready\.json|private-owner/);
+
+    await rm(join(tree, "linked-dir"));
+    await symlink(tree, join(tree, "nested", "loop"));
+    const cycle = spawnSync(process.execPath, [auditScript, tree], { encoding: "utf8" });
+    assert.equal(cycle.status, 1);
+    assert.ok(cycle.stderr.includes("loop: symbolic links must not be packaged"), cycle.stderr);
+    assert.doesNotMatch(cycle.stderr, /ELOOP|too many symbolic links/);
+
+    await rm(join(tree, "nested", "loop"));
+    const clean = spawnSync(process.execPath, [auditScript, tree], { encoding: "utf8" });
+    assert.equal(clean.status, 0, clean.stderr);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
