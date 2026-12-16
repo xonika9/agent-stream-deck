@@ -190,7 +190,8 @@ export function selectAccountUsage(
   codexBarUsage: UsageSnapshot | undefined,
   source: UsageSource = "codex-auto",
 ): AccountUsageSource {
-  const bridgeUsage = localSnapshot?.snapshot.usage;
+  const bridgeStopped = localHealth.state === "degraded" && localHealth.reason === "codex-not-running";
+  const bridgeUsage = bridgeStopped ? undefined : localSnapshot?.snapshot.usage;
   if (localHost?.platform !== "darwin") {
     const localUsage = bridgeUsage;
     const localUsageHealth: HostHealth = localUsage

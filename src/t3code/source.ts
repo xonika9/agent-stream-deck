@@ -457,6 +457,15 @@ export class T3CodeSource {
       status = thread.status === "failed" ? "error" : "unread";
     } else return null;
     const threadKey = environmentThreadKey(namespace, thread.id);
+    const cleanTitle = thread.title
+      .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+      .replace(/\s+/gu, " ")
+      .trim();
+    let title = "";
+    for (const character of cleanTitle) {
+      if (title.length + character.length > 160) break;
+      title += character;
+    }
     return {
       id: index,
       sourceSlot: index,
@@ -465,12 +474,7 @@ export class T3CodeSource {
       host: this.host!,
       threadKey,
       conversationId: threadKey,
-      title:
-        thread.title
-          .replace(/[\p{Cc}\p{Cf}]/gu, " ")
-          .replace(/\s+/gu, " ")
-          .trim()
-          .slice(0, 160) || "T3 Code task",
+      title: title || "T3 Code task",
       status,
       selected: false,
       activityAt: terminalAt ?? workStartedAt,

@@ -11,7 +11,7 @@ Windows: %LOCALAPPDATA%\AgentDeck\icons
 macOS:   ~/Library/Application Support/AgentDeck/icons
 ```
 
-Each SVG must be named after its Codex keycap ID. The known IDs in the tested Codex build are:
+Each SVG must be named after its Codex keycap ID. IDs use only ASCII letters, digits, and `+`, `-`, `_`, or `.`, start with a letter or digit, and are at most 64 characters long. The known IDs in the tested Codex build are:
 
 ```text
 FAST APPR REJ SPLIT MIC CODEX BUG OAI TERM DWN DEL NEW NAV MAGIC DIFF
@@ -27,8 +27,12 @@ Example destination names:
 ```
 
 The plugin reads matching files for the six synchronized physical action slots
-and for the standalone keycap actions. If a file is unavailable, the key still
-receives a readable themed label instead of remaining blank.
+and for the standalone keycap actions. It reads only regular files directly
+inside the icons directory and reads at most 256 KiB per file; path separators,
+parent references, symlinks, non-regular files, and oversized or growing files
+are rejected. If a file is unavailable or rejected, the key still receives a
+readable themed label instead of remaining blank. These checks restrict file
+access only and do not sanitize SVG contents.
 
 ## Ask Codex to copy the existing files locally
 

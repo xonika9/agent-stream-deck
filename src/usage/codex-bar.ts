@@ -1,8 +1,10 @@
+import type { Stats } from "node:fs";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { UsageSnapshot, UsageWindow, UsageWindowKind } from "#agents";
+import type { UsageSnapshot, UsageWindow } from "#agents";
+import { usageWindowKind } from "./usage.js";
 
 const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 export const CODEX_BAR_FRESH_MS = 5 * 60 * 1_000;
@@ -14,12 +16,15 @@ interface SnapshotEntry {
   windows: UsageWindow[];
 }
 
-interface SnapshotCacheEntry {
+interface SnapshotFileSignature {
   dev: number;
   ino: number;
   size: number;
   mtimeMs: number;
   ctimeMs: number;
+}
+
+interface SnapshotCacheEntry extends SnapshotFileSignature {
   entries: SnapshotEntry[];
 }
 
@@ -49,36 +54,30 @@ async function readCandidate(path: string, now: number): Promise<UsageSnapshot |
     handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     const metadata = await handle.stat();
     const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-    if (
-      !metadata.isFile() ||
-      metadata.size <= 0 ||
-      metadata.size > MAX_SNAPSHOT_BYTES ||
-      (uid != null && metadata.uid !== uid) ||
-      (metadata.mode & 0o022) !== 0
-    ) {
+    if (!validSnapshotMetadata(metadata, uid)) {
       snapshotCache.delete(path);
       return;
     }
     const cached = snapshotCache.get(path);
     let entries: SnapshotEntry[];
-    if (
-      cached &&
-      cached.dev === metadata.dev &&
-      cached.ino === metadata.ino &&
-      cached.size === metadata.size &&
-      cached.mtimeMs === metadata.mtimeMs &&
-      cached.ctimeMs === metadata.ctimeMs
-    ) {
+    if (cached && sameFileSignature(cached, metadata)) {
       entries = cached.entries;
     } else {
-      const value = JSON.parse(await handle.readFile("utf8")) as unknown;
+      const buffer = Buffer.alloc(metadata.size);
+      const { bytesRead } = await handle.read(buffer, 0, metadata.size, 0);
+      const after = await handle.stat();
+      if (bytesRead !== metadata.size || !validSnapshotMetadata(after, uid) || !sameFileSignature(metadata, after)) {
+        snapshotCache.delete(path);
+        return;
+      }
+      const value = JSON.parse(buffer.toString("utf8")) as unknown;
       entries = projectCodexBarEntries(value);
       rememberProjection(path, {
-        dev: metadata.dev,
-        ino: metadata.ino,
-        size: metadata.size,
-        mtimeMs: metadata.mtimeMs,
-        ctimeMs: metadata.ctimeMs,
+        dev: after.dev,
+        ino: after.ino,
+        size: after.size,
+        mtimeMs: after.mtimeMs,
+        ctimeMs: after.ctimeMs,
         entries,
       });
     }
@@ -88,6 +87,26 @@ async function readCandidate(path: string, now: number): Promise<UsageSnapshot |
   } finally {
     await handle?.close().catch(() => {});
   }
+}
+
+function validSnapshotMetadata(metadata: Stats, uid: number | undefined): boolean {
+  return (
+    metadata.isFile() &&
+    metadata.size > 0 &&
+    metadata.size <= MAX_SNAPSHOT_BYTES &&
+    (uid == null || metadata.uid === uid) &&
+    (metadata.mode & 0o022) === 0
+  );
+}
+
+function sameFileSignature(left: SnapshotFileSignature, right: SnapshotFileSignature): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeMs === right.mtimeMs &&
+    left.ctimeMs === right.ctimeMs
+  );
 }
 
 function rememberProjection(path: string, entry: SnapshotCacheEntry): void {
@@ -160,7 +179,7 @@ function parseWindow(value: unknown, id: string, rowRemaining?: number): UsageWi
   return [
     {
       id,
-      kind: windowKind(duration),
+      kind: usageWindowKind(duration),
       usedPercent: rowRemaining == null ? used! : 100 - remaining,
       remainingPercent: remaining,
       windowDurationMins: duration,
@@ -175,13 +194,15 @@ function deduplicateWindows(windows: UsageWindow[]): UsageWindow[] {
     const key = window.kind === "other" ? `other:${window.id}` : window.kind;
     if (!result.has(key)) result.set(key, window);
   }
-  return [...result.values()].slice(0, 8);
-}
-
-function windowKind(minutes: number | null): UsageWindowKind {
-  if (minutes === 300) return "five-hour";
-  if (minutes === 10_080) return "weekly";
-  return "other";
+  const unique = [...result.values()];
+  const recognized = unique.filter((window) => window.kind === "five-hour" || window.kind === "weekly").length;
+  let others = 8 - recognized;
+  return unique.filter((window) => {
+    if (window.kind === "five-hour" || window.kind === "weekly") return true;
+    if (others <= 0) return false;
+    others--;
+    return true;
+  });
 }
 
 function isCodexProvider(value: unknown): boolean {

@@ -9,6 +9,7 @@ import {
   renderFallbackKeycap,
   renderHostTargetKey,
   renderImportedKeycap,
+  toDataUrl,
 } from "#stream-deck";
 
 test("healthy empty queue positions use a dedicated solid-black data URI", () => {
@@ -108,9 +109,55 @@ test("agent titles wrap before reaching the horizontal key edges", () => {
 
 test("agent title wrapping preserves Unicode code points", () => {
   assert.doesNotThrow(() => renderAgentKey(0, "123456789😀abc", "thinking", false, 0, "dark"));
-  const svg = renderAgentSvg(0, "123456789😀abc", "thinking", false, 0, "dark");
-  assert.match(svg, />123456789😀<\/text>/);
-  assert.match(svg, />abc<\/text>/);
+  assert.deepEqual(agentTitleLines("123456789😀abc"), ["123456789😀", "abc"]);
+});
+
+test("agent title wrapping keeps grapheme clusters intact at wrap and ellipsis boundaries", () => {
+  assert.deepEqual(agentTitleLines("123456789e\u0301abcdef"), ["123456789e\u0301", "abcdef"]);
+  assert.deepEqual(agentTitleLines("123456789🇺🇸abc"), ["123456789🇺🇸", "abc"]);
+  assert.deepEqual(agentTitleLines("123456789👩🏽‍💻abc"), ["123456789👩🏽‍💻", "abc"]);
+
+  assert.deepEqual(agentTitleLines("alpha beta gamma 12345678e\u0301xyz"), ["alpha beta", "gamma", "12345678e\u0301…"]);
+  assert.deepEqual(agentTitleLines("alpha beta gamma 12345678🇺🇸xyz"), ["alpha beta", "gamma", "12345678🇺🇸…"]);
+  assert.deepEqual(agentTitleLines("alpha beta gamma 12345678👩🏽‍💻xyz"), ["alpha beta", "gamma", "12345678👩🏽‍💻…"]);
+});
+
+test("agent title ASCII wrapping matches the baseline", () => {
+  assert.deepEqual(agentTitleLines("1234567890abcdef"), ["1234567890", "abcdef"]);
+  assert.deepEqual(agentTitleLines("alpha beta gamma 123456789xyz"), ["alpha beta", "gamma", "123456789…"]);
+  assert.deepEqual(agentTitleLines("Investigate yellow triangle"), ["Investigate", "yellow", "triangle"]);
+  assert.deepEqual(agentTitleLines("alpha beta gamma delta epsilon"), ["alpha beta", "gamma", "delta…"]);
+});
+
+test("agent titles normalize malformed UTF-16 and XML-invalid characters", () => {
+  const cases = [
+    ["lone high surrogate", "A\uD800B", "A\uFFFDB"],
+    ["lone low surrogate", "A\uDC00B", "A\uFFFDB"],
+    ["NUL", "A\u0000B", "A B"],
+    ["control", "A\u0001B", "A B"],
+    ["markup", "A<&>B", "A&lt;&amp;&gt;B"],
+    ["emoji", "A😀B", "A😀B"],
+  ] as const;
+  for (const [name, input, expected] of cases) {
+    const svg = renderAgentSvg(0, input, "thinking", false, 0, "dark");
+    assert.doesNotThrow(() => renderAgentKey(0, input, "thinking", false, 0, "dark"), name);
+    const dataUrl = renderAgentKey(0, input, "thinking", false, 0, "dark");
+    const decoded = decodeURIComponent(dataUrl.replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+    assert.equal(decoded, svg, `${name} data URL round-trips`);
+    assert.ok(decoded.includes(`>${expected}</text>`), `${name} escaped title`);
+    assert.equal(decoded.includes("\u0000"), false, `${name} contains no NUL`);
+    assert.equal(decoded.includes("\u0001"), false, `${name} contains no control character`);
+    assert.equal(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(decoded),
+      false,
+      `${name} is well-formed UTF-16`,
+    );
+  }
+  assert.match(renderAgentKey(0, "A & B", "thinking", false, 0, "dark"), /<text[^>]*>A &amp; B<\/text>/);
+  assert.equal(
+    decodeURIComponent(toDataUrl("<svg>A\uD800\u0000B</svg>").replace(/^data:image\/svg\+xml;charset=utf8,/, "")),
+    "<svg>A\uFFFD B</svg>",
+  );
 });
 
 test("user-local monochrome SVGs normalize to an off-white dark glyph", () => {
@@ -124,6 +171,46 @@ test("user-local monochrome SVGs normalize to an off-white dark glyph", () => {
   assert.match(output, /stroke="#F2F2EE"/);
   assert.match(output, /translate\(18\.000 18\.000\) scale\(4\.50000\)/);
   assert.doesNotMatch(output, /#000(?:000)?\b/i);
+});
+
+test("imported SVGs reject nested SVG content and use only the root viewBox", () => {
+  const nested =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg><path d="M2 2h20v20H2z"/></svg>';
+  assert.throws(() => renderImportedKeycap(nested, "dark"), /nested SVG/i);
+
+  const nestedViewBox =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g><svg viewBox="0 0 10 10"/></g></svg>';
+  assert.throws(() => renderImportedKeycap(nestedViewBox, "dark"), /nested SVG/i);
+
+  const nestedOnlyViewBox =
+    '<svg xmlns="http://www.w3.org/2000/svg"><svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg></svg>';
+  assert.throws(() => renderImportedKeycap(nestedOnlyViewBox, "dark"), /usable viewBox/i);
+});
+
+test("imported SVGs recolor paint without changing IDs, references, or text", () => {
+  const input =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    '<defs><path id="black-arrow" d="M1 1h4"/></defs>' +
+    '<use href="#black-arrow" fill="#000"/>' +
+    '<path d="M2 2h20" stroke="white" style="fill: black; stroke: #fff; color: white"/>' +
+    '<rect width="4" height="4" fill="url(#black-arrow)"/>' +
+    '<text fill="white" style="fill: #000">white</text>' +
+    "</svg>";
+  for (const [theme, glyph] of [
+    ["light", "#24292D"],
+    ["dark", "#F2F2EE"],
+  ] as const) {
+    const output = decodeURIComponent(
+      renderImportedKeycap(input, theme).replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
+    );
+    assert.match(output, /id="black-arrow"/);
+    assert.match(output, /href="#black-arrow"/);
+    assert.match(output, /fill="url\(#black-arrow\)"/);
+    assert.match(output, />white<\/text>/);
+    assert.match(output, new RegExp(`<use href="#black-arrow" fill="${glyph}"/>`));
+    assert.match(output, new RegExp(`stroke="${glyph}" style="fill: ${glyph}; stroke: ${glyph}; color: ${glyph}"`));
+    assert.match(output, new RegExp(`<text fill="${glyph}" style="fill: ${glyph}">white</text>`));
+  }
 });
 
 test("original navigation icons use the same dark keycap system", () => {
@@ -181,6 +268,13 @@ test("host target and affected agent keys expose degraded and offline state", ()
   assert.doesNotMatch(offlineAgent, /data-agent-motion=/);
 });
 
+function agentTitleLines(title: string): string[] {
+  const svg = decodeURIComponent(
+    renderAgentKey(0, title, "idle", false, 0, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
+  );
+  return [...svg.matchAll(/<text x="72" y="(?:62|73|90|91|107|120)"[^>]*>([^<]*)<\/text>/g)].map((match) => match[1]!);
+}
+
 function keycapStops(svg: string): string[] {
   const gradient = svg.match(/<linearGradient id="keycap"[^>]*>([\s\S]*?)<\/linearGradient>/)?.[1] ?? "";
   return [...gradient.matchAll(/stop-color="(#[0-9A-F]{6})"/gi)].map((match) => match[1]!);
@@ -202,3 +296,13 @@ function luminance(hex: string): number {
     .map((value) => (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4));
   return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!;
 }
+
+test("imported SVG recolors monochrome CSS paint inside style elements without altering selectors", () => {
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><style>.black-arrow{fill:#000;stroke:black}</style><path class="black-arrow" d="M2 2h20v20H2z"/></svg>';
+  const decode = (uri: string) => decodeURIComponent(uri.replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const darkSvg = decode(renderImportedKeycap(icon, "dark"));
+  assert.match(darkSvg, /\.black-arrow\{fill:#F2F2EE;stroke:#F2F2EE\}/);
+  const lightSvg = decode(renderImportedKeycap(icon, "light"));
+  assert.match(lightSvg, /\.black-arrow\{fill:#24292D;stroke:#24292D\}/);
+});

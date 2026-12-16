@@ -52,6 +52,22 @@ test("usage selection prefers 5-hour but falls back to weekly", () => {
   assert.equal(parseUsageLimitMode("unexpected"), "auto");
 });
 
+test("usage window kinds tolerate one-minute offsets around standard durations", () => {
+  const cases = [
+    [298, "other"],
+    [299, "five-hour"],
+    [300, "five-hour"],
+    [301, "five-hour"],
+    [302, "other"],
+    [10_078, "other"],
+    [10_079, "weekly"],
+    [10_080, "weekly"],
+    [10_081, "weekly"],
+    [10_082, "other"],
+  ] as const;
+  for (const [minutes, kind] of cases) assert.equal(usageWindowKind(minutes), kind, `${minutes} minutes`);
+});
+
 test("usage rendering falls back to light without overriding an available theme", () => {
   const health = { state: "ready", changedAt: 1 } as const;
   assert.equal(usageTheme({ health, usage: usage([weekly]) }), "light");
@@ -152,6 +168,54 @@ test("windows ignores the saved source and matches the current result", () => {
   for (const source of ["codex-bar", "codex-app", "t3-claude"] as const)
     assert.deepEqual(selectAccountUsage(winHost, snapshot, localReady, undefined, source), expected);
   assert.equal(parseUsageSource("t3-claude", "win32"), "codex-auto");
+});
+
+test("stopped Codex drops stale bridge quota and credits while keeping the renderer theme", () => {
+  const bridge = usage([fiveHour]);
+  const codexBar = usage([weekly]);
+  const stopped: HostHealth = { state: "degraded", reason: "codex-not-running", changedAt: 2 };
+  for (const [platform, localHost] of [
+    ["darwin", macHost],
+    ["win32", winHost],
+  ] as const) {
+    const snapshot = localSnapshotWith(bridge, platform);
+    const healthy = selectAccountUsage(localHost, snapshot, localReady, undefined, "codex-auto");
+    assert.deepEqual(healthy.usage?.windows, [fiveHour], `${platform} shows bridge windows while ready`);
+    assert.equal(healthy.usage?.resetCreditsAvailable, 2);
+
+    const stoppedSource = selectAccountUsage(localHost, snapshot, stopped, undefined, "codex-auto");
+    assert.equal(stoppedSource.usage, undefined, `${platform} hides bridge quota while stopped`);
+    assert.equal(stoppedSource.health.state, "degraded");
+    assert.equal(stoppedSource.health.reason, "codex-not-running");
+    assert.equal(stoppedSource.theme, "dark", `${platform} keeps the renderer theme`);
+
+    const recovered = selectAccountUsage(localHost, snapshot, localReady, undefined, "codex-auto");
+    assert.deepEqual(recovered.usage?.windows, [fiveHour], `${platform} repopulates after recovery`);
+    assert.equal(recovered.usage?.resetCreditsAvailable, 2);
+  }
+
+  const stoppedApp = selectAccountUsage(macHost, localSnapshotWith(bridge), stopped, codexBar, "codex-app");
+  assert.equal(stoppedApp.usage, undefined, "app-only hides stale bridge windows");
+  assert.equal(stoppedApp.theme, "dark");
+  const stoppedBar = selectAccountUsage(macHost, localSnapshotWith(bridge), stopped, undefined, "codex-bar");
+  assert.equal(stoppedBar.usage, undefined, "CodexBar-only hides stale bridge credits");
+  const stoppedAuto = selectAccountUsage(macHost, localSnapshotWith(bridge), stopped, codexBar, "codex-auto");
+  assert.deepEqual(stoppedAuto.usage?.windows, [weekly], "automatic keeps fresh CodexBar windows");
+  assert.equal(stoppedAuto.usage?.resetCreditsAvailable, null, "automatic drops stale bridge credits");
+  assert.equal(stoppedAuto.usage?.resetCreditsApplicable, null);
+  assert.equal(stoppedAuto.health.state, "ready");
+  assert.equal(stoppedAuto.theme, "dark");
+});
+
+test("transient bridge failures keep retained usage", () => {
+  const bridge = usage([fiveHour]);
+  const transient: HostHealth = { state: "degraded", reason: "local-bridge-unavailable", changedAt: 2 };
+  const mac = selectAccountUsage(macHost, localSnapshotWith(bridge), transient, undefined, "codex-auto");
+  assert.deepEqual(mac.usage?.windows, [fiveHour]);
+  assert.equal(mac.health.state, "ready");
+  const win = selectAccountUsage(winHost, localSnapshotWith(bridge, "win32"), transient, undefined, "codex-auto");
+  assert.deepEqual(win.usage?.windows, [fiveHour]);
+  assert.equal(win.health.state, "ready");
 });
 
 test("usage settings parse with defaults and legacy mode", () => {

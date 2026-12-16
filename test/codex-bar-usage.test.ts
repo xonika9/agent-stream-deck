@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import fs, { appendFile, chmod, mkdtemp, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CODEX_BAR_FRESH_MS, parseCodexBarUsage, readCodexBarUsage } from "#usage";
+import { CODEX_BAR_FRESH_MS, parseCodexBarUsage, readCodexBarUsage, selectUsageWindow } from "#usage";
 
 const NOW = Date.parse("2026-09-17T20:00:00Z");
 const POSIX_ONLY = { skip: process.platform === "win32" };
@@ -100,6 +101,68 @@ test("projects only bounded Codex quota windows", () => {
     ],
   });
   assert.doesNotMatch(JSON.stringify(usage), /private copy|sessionTokens|costUSD|creditsRemaining/u);
+});
+
+test("recognizes standard windows within one minute of 300 and 10080 minutes", () => {
+  const cases = [
+    [298, "other"],
+    [299, "five-hour"],
+    [300, "five-hour"],
+    [301, "five-hour"],
+    [302, "other"],
+    [10_078, "other"],
+    [10_079, "weekly"],
+    [10_080, "weekly"],
+    [10_081, "weekly"],
+    [10_082, "other"],
+  ] as const;
+  for (const [windowMinutes, kind] of cases) {
+    const usage = parseCodexBarUsage(
+      {
+        entries: [
+          {
+            provider: "codex",
+            updatedAt: NOW,
+            usageRows: [{ id: "row", percentLeft: 50, window: { windowMinutes } }],
+          },
+        ],
+      },
+      NOW,
+    );
+    assert.equal(usage?.windows[0]?.kind, kind, `${windowMinutes} minutes`);
+  }
+});
+
+test("keeps recognized windows when more than eight distinct rows exist", () => {
+  const extraRows = Array.from({ length: 8 }, (_, index) => ({
+    id: `extra-${index}`,
+    percentLeft: 50,
+    window: { windowMinutes: 60 + index },
+  }));
+  const usage = parseCodexBarUsage(
+    {
+      entries: [
+        {
+          provider: "codex",
+          updatedAt: NOW,
+          usageRows: [
+            ...extraRows,
+            { id: "five", percentLeft: 75, window: { windowMinutes: 300 } },
+            { id: "weekly", percentLeft: 40, window: { windowMinutes: 10_080 } },
+          ],
+        },
+      ],
+    },
+    NOW,
+  );
+  assert.ok(usage);
+  assert.equal(usage.windows.length, 8);
+  assert.deepEqual(
+    usage.windows.map((window) => window.id),
+    ["extra-0", "extra-1", "extra-2", "extra-3", "extra-4", "extra-5", "five", "weekly"],
+  );
+  assert.equal(selectUsageWindow(usage, "five-hour")?.id, "five");
+  assert.equal(selectUsageWindow(usage, "weekly")?.id, "weekly");
 });
 
 test("uses primary and secondary when rows are absent", () => {
@@ -223,6 +286,92 @@ test("rejects snapshots above the size limit", POSIX_ONLY, async () => {
     const path = join(root, "widget-snapshot.json");
     await writeFile(path, "x".repeat(1024 * 1024 + 1), { mode: 0o600 });
     assert.equal(await readCodexBarUsage([path], NOW), undefined);
+  });
+});
+
+for (const fault of ["growth", "short read", "same-size ctime change"] as const) {
+  test(
+    `skips an inconsistent ${fault} without caching and retries after a stable read`,
+    POSIX_ONLY,
+    async (context) => {
+      await withDirectory(async (root) => {
+        const unstable = join(root, "unstable.json");
+        const stable = join(root, "stable.json");
+        await writeFile(unstable, snapshotText(NOW - 10_000, 90), { mode: 0o600 });
+        await writeFile(stable, snapshotText(NOW - 20_000, 80), { mode: 0o600 });
+        const originalOpen = fs.open;
+        let injectFault = true;
+        const mockedOpen = context.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+          const handle = await originalOpen(...args);
+          if (!injectFault || args[0] !== unstable) return handle;
+          injectFault = false;
+          const originalRead = handle.read.bind(handle);
+          if (fault === "growth") {
+            context.mock.method(handle, "read", async (...values: Parameters<typeof handle.read>) => {
+              const result = await originalRead(...values);
+              await appendFile(unstable, " ");
+              return result;
+            });
+          } else {
+            let first = true;
+            context.mock.method(
+              handle,
+              "read",
+              async (buffer: Buffer, offset: number, length: number, position: number | null) => {
+                if (first) {
+                  first = false;
+                  if (fault === "short read") return originalRead(buffer, offset, Math.floor(length / 2), position);
+                  await writeFile(unstable, snapshotText(NOW - 10_000, 85), { mode: 0o600 });
+                }
+                return originalRead(buffer, offset, length, position);
+              },
+            );
+          }
+          return handle;
+        });
+        syncBuiltinESMExports();
+        try {
+          assert.equal((await readCodexBarUsage([unstable, stable], NOW))?.windows[0]?.remainingPercent, 80);
+          assert.equal(
+            (await readCodexBarUsage([unstable, stable], NOW))?.windows[0]?.remainingPercent,
+            fault === "same-size ctime change" ? 85 : 90,
+          );
+        } finally {
+          mockedOpen.mock.restore();
+          syncBuiltinESMExports();
+        }
+      });
+    },
+  );
+}
+
+test("reuses the projection for unchanged files and still expires stale entries", POSIX_ONLY, async (context) => {
+  await withDirectory(async (root) => {
+    const path = join(root, "widget-snapshot.json");
+    await writeFile(path, snapshotText(NOW, 75), { mode: 0o600 });
+    const originalOpen = fs.open;
+    let reads = 0;
+    const mockedOpen = context.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+      const handle = await originalOpen(...args);
+      const originalRead = handle.read.bind(handle);
+      context.mock.method(handle, "read", async (...values: Parameters<typeof handle.read>) => {
+        reads += 1;
+        return originalRead(...values);
+      });
+      return handle;
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal((await readCodexBarUsage([path], NOW))?.windows[0]?.remainingPercent, 75);
+      assert.equal(reads, 1);
+      assert.equal((await readCodexBarUsage([path], NOW + 1_000))?.windows[0]?.remainingPercent, 75);
+      assert.equal(reads, 1);
+      assert.equal(await readCodexBarUsage([path], NOW + CODEX_BAR_FRESH_MS + 1), undefined);
+      assert.equal(reads, 1);
+    } finally {
+      mockedOpen.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
 });
 

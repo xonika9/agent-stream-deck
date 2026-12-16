@@ -228,14 +228,156 @@ function svgNumber(value: number, decimals = 3): string {
 }
 
 export function toDataUrl(svg: string): string {
-  return `${DATA_URL_PREFIX}${svg.replace(DATA_URL_ESCAPES, (character) => encodeURIComponent(character))}`;
+  return `${DATA_URL_PREFIX}${normalizeXmlText(svg).replace(DATA_URL_ESCAPES, (character) => encodeURIComponent(character))}`;
+}
+
+const PAINT_PROPERTIES = new Set(["fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"]);
+const MONOCHROME_PAINT = /^(?:currentColor|black|white|#(?:000000|000|ffffff|fff))$/i;
+
+function findMarkupTagEnd(markup: string, start: number): number {
+  let quote = "";
+  for (let index = start; index < markup.length; index++) {
+    const character = markup[index]!;
+    if (quote) {
+      if (character === quote) quote = "";
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character === ">") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function recolorPaint(value: string, glyphColor: string): string {
+  return MONOCHROME_PAINT.test(value.trim()) ? glyphColor : value;
+}
+
+function recolorStyle(style: string, glyphColor: string): string {
+  return style
+    .split(";")
+    .map((declaration) => {
+      const colon = declaration.indexOf(":");
+      if (colon < 0) return declaration;
+      if (!PAINT_PROPERTIES.has(declaration.slice(0, colon).trim().toLowerCase())) return declaration;
+      const match = /^(\s*)([\s\S]*?)(\s*)$/.exec(declaration.slice(colon + 1))!;
+      const value = match[2]!;
+      const important = /^([\s\S]*?)(\s*!important)$/i.exec(value);
+      const recolored = important
+        ? `${recolorPaint(important[1]!, glyphColor)}${important[2]}`
+        : recolorPaint(value, glyphColor);
+      return `${declaration.slice(0, colon + 1)}${match[1]!}${recolored}${match[3]!}`;
+    })
+    .join(";");
+}
+
+function recolorAttributeValue(name: string, value: string, glyphColor: string): string {
+  const lowerName = name.toLowerCase();
+  if (lowerName === "style") return recolorStyle(value, glyphColor);
+  return PAINT_PROPERTIES.has(lowerName) ? recolorPaint(value, glyphColor) : value;
+}
+
+function recolorTagAttributes(tag: string, glyphColor: string): string {
+  let index = 1;
+  while (index < tag.length && !/[\s/>]/.test(tag[index]!)) index++;
+  let output = tag.slice(0, index);
+  while (index < tag.length) {
+    const character = tag[index]!;
+    if (character === ">" || character === "/") return output + tag.slice(index);
+    if (/\s/.test(character)) {
+      output += character;
+      index++;
+      continue;
+    }
+    const nameStart = index;
+    while (index < tag.length && !/[\s=/>]/.test(tag[index]!)) index++;
+    const name = tag.slice(nameStart, index);
+    output += name;
+    const spaceStart = index;
+    while (index < tag.length && /\s/.test(tag[index]!)) index++;
+    output += tag.slice(spaceStart, index);
+    if (tag[index] !== "=") continue;
+    output += "=";
+    index++;
+    const valueSpaceStart = index;
+    while (index < tag.length && /\s/.test(tag[index]!)) index++;
+    output += tag.slice(valueSpaceStart, index);
+    const quote = tag[index];
+    if (quote !== '"' && quote !== "'") {
+      const valueStart = index;
+      while (index < tag.length && !/[\s/>]/.test(tag[index]!)) index++;
+      output += recolorAttributeValue(name, tag.slice(valueStart, index), glyphColor);
+      continue;
+    }
+    index++;
+    const valueStart = index;
+    while (index < tag.length && tag[index] !== quote) index++;
+    output += `${quote}${recolorAttributeValue(name, tag.slice(valueStart, index), glyphColor)}`;
+    if (tag[index] === quote) {
+      output += quote;
+      index++;
+    }
+  }
+  return output;
+}
+
+function rawMarkupTerminator(markup: string, start: number): { terminator: string; openingLength: number } | undefined {
+  for (const [opening, terminator] of [
+    ["<!--", "-->"],
+    ["<![CDATA[", "]]>"],
+    ["<?", "?>"],
+  ] as const) {
+    if (markup.startsWith(opening, start)) return { terminator, openingLength: opening.length };
+  }
+  return undefined;
+}
+
+function recolorStyleBlock(css: string, glyphColor: string): string {
+  return css.replace(/\{([^{}]*)\}/g, (_match, declarations: string) => `{${recolorStyle(declarations, glyphColor)}}`);
+}
+
+function recolorPaintMarkup(markup: string, glyphColor: string): string {
+  let output = "";
+  let index = 0;
+  while (index < markup.length) {
+    const tagStart = markup.indexOf("<", index);
+    if (tagStart < 0) return output + markup.slice(index);
+    output += markup.slice(index, tagStart);
+    const raw = rawMarkupTerminator(markup, tagStart);
+    if (raw) {
+      const end = markup.indexOf(raw.terminator, tagStart + raw.openingLength);
+      if (end < 0) return output + markup.slice(tagStart);
+      output += markup.slice(tagStart, end + raw.terminator.length);
+      index = end + raw.terminator.length;
+      continue;
+    }
+    const tagEnd = findMarkupTagEnd(markup, tagStart + 1);
+    if (tagEnd < 0) return output + markup.slice(tagStart);
+    const tag = markup.slice(tagStart, tagEnd + 1);
+    output += tag.startsWith("<!") ? tag : recolorTagAttributes(tag, glyphColor);
+    index = tagEnd + 1;
+    if (/^<style(?:\s|>)/i.test(tag) && !/\/>\s*$/.test(tag)) {
+      const closeMatch = /<\/style\s*>/i.exec(markup.slice(index));
+      if (!closeMatch) return output + recolorStyleBlock(markup.slice(index), glyphColor);
+      output += recolorStyleBlock(markup.slice(index, index + closeMatch.index), glyphColor);
+      output += closeMatch[0];
+      index += closeMatch.index + closeMatch[0].length;
+    }
+  }
+  return output;
 }
 
 export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): string {
-  const viewBox = svg.match(/viewBox=["']([^"']+)["']/i)?.[1];
-  const rootAttributes = svg.match(/<svg\b([^>]*)>/i)?.[1] ?? "";
-  const body = svg.match(/<svg\b[^>]*>([\s\S]*?)<\/svg>/i)?.[1];
+  const rootOpen = /<svg\b/i.exec(svg);
+  const rootTagEnd = rootOpen ? findMarkupTagEnd(svg, rootOpen.index + rootOpen[0].length) : -1;
+  if (!rootOpen || rootTagEnd < 0) throw new Error("The imported SVG has no usable viewBox.");
+  const rootAttributes = svg.slice(rootOpen.index + rootOpen[0].length, rootTagEnd);
+  const viewBox = rootAttributes.match(/\bviewBox\s*=\s*["']([^"']+)["']/i)?.[1];
+  const bodyStart = rootTagEnd + 1;
+  const closeMatch = /<\/svg\s*>/i.exec(svg.slice(bodyStart));
+  const body = closeMatch ? svg.slice(bodyStart, bodyStart + closeMatch.index) : "";
   if (!viewBox || !body || !/^[\d.\s-]+$/.test(viewBox)) throw new Error("The imported SVG has no usable viewBox.");
+  if (/<svg\b/i.test(body)) throw new Error("The imported SVG contains nested SVG content.");
   const values = viewBox.trim().split(/\s+/).map(Number);
   if (values.length !== 4) throw new Error("The imported SVG viewBox is invalid.");
   const [minX = 0, minY = 0, width = 0, height = 0] = values;
@@ -248,13 +390,9 @@ export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): s
   const scale = Math.min(size / width, size / height);
   const x = 18 + (size - width * scale) / 2 - minX * scale;
   const y = 18 + (size - height * scale) / 2 - minY * scale;
-  const glyph = body
-    .replaceAll("currentColor", glyphColor)
-    .replace(/#(?:000000|000|ffffff|fff)\b/gi, glyphColor)
-    .replace(/\b(?:black|white)\b/gi, glyphColor);
-  const inheritedFill = rootAttributes.match(/\bfill=["'](?:currentColor|#000(?:000)?|#fff(?:fff)?|black|white)["']/i)
-    ? glyphColor
-    : "none";
+  const glyph = recolorPaintMarkup(body, glyphColor);
+  const rootFill = rootAttributes.match(/\bfill\s*=\s*["']([^"']*)["']/i)?.[1];
+  const inheritedFill = rootFill && MONOCHROME_PAINT.test(rootFill.trim()) ? glyphColor : "none";
 
   return toDataUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
     <defs><linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient></defs>
@@ -544,8 +682,30 @@ function usageSignal(remaining: number | null, health: HostHealthState, theme: T
   return remaining <= 20 ? SIGNAL_COLORS[theme].error : SIGNAL_COLORS[theme].complete;
 }
 
+// XML 1.0 permits tab, line feed, carriage return, and printable scalar values. Replace
+// malformed UTF-16 with U+FFFD and other XML-invalid characters with a space so SVG text
+// stays parseable and URI encoding never receives lone surrogates.
+function normalizeXmlText(value: string): string {
+  let result = "";
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code >= 0xd800 && code <= 0xdfff) result += "\uFFFD";
+    else if (
+      code === 0x9 ||
+      code === 0xa ||
+      code === 0xd ||
+      (code >= 0x20 && code <= 0xd7ff) ||
+      (code >= 0xe000 && code <= 0xfffd) ||
+      (code >= 0x10000 && code <= 0x10ffff)
+    )
+      result += character;
+    else result += " ";
+  }
+  return result;
+}
+
 export function escapeXml(value: string): string {
-  return value.replace(
+  return normalizeXmlText(value).replace(
     /[&<>'"]/g,
     (character) =>
       ({
@@ -558,9 +718,15 @@ export function escapeXml(value: string): string {
   );
 }
 
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function graphemes(value: string): string[] {
+  return Array.from(GRAPHEME_SEGMENTER.segment(value), ({ segment }) => segment);
+}
+
 function splitTitle(value: string): [string, string, string] {
-  const clean = value.replace(/\s+/g, " ").trim();
-  const characters = Array.from(clean);
+  const clean = normalizeXmlText(value).replace(/\s+/g, " ").trim();
+  const characters = graphemes(clean);
   if (characters.length <= 10) return [clean, "", ""];
 
   const lines: string[] = [];
@@ -578,7 +744,7 @@ function splitTitle(value: string): [string, string, string] {
     remaining = remaining.slice(breakAt);
     while (remaining[0] === " ") remaining.shift();
   }
-  if (remaining.length && lines.length === 3) lines[2] = `${Array.from(lines[2]!).slice(0, 9).join("")}…`;
+  if (remaining.length && lines.length === 3) lines[2] = `${graphemes(lines[2]!).slice(0, 9).join("")}…`;
   return [lines[0] ?? "", lines[1] ?? "", lines[2] ?? ""];
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import fsPromises, { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import fsPromises, { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -179,10 +179,14 @@ function createDeck(
 async function isolateHome(context: TestContext): Promise<string> {
   const home = await mkdtemp(join(tmpdir(), "codex-deck-home-"));
   const original = process.env.HOME;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
   process.env.HOME = home;
+  process.env.LOCALAPPDATA = home;
   context.after(async () => {
     if (original === undefined) delete process.env.HOME;
     else process.env.HOME = original;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
     await rm(home, { recursive: true, force: true });
   });
   return home;
@@ -193,7 +197,7 @@ async function startDeck(
   context: TestContext,
   deck: Deck,
   options: { settings?: AgentDisplaySettings; mockTimers?: boolean; codexBarAge?: number } = {},
-): Promise<void> {
+): Promise<string> {
   if (options.mockTimers) context.mock.timers.enable({ apis: ["setTimeout"] });
   context.mock.method(streamDeck.settings, "getGlobalSettings", (async () => options.settings ?? {}) as never);
   const home = await isolateHome(context);
@@ -211,6 +215,7 @@ async function startDeck(
   context.after(() => deck.controller.stop());
   await deck.controller.start();
   await drain();
+  return home;
 }
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -294,6 +299,15 @@ function keyLabel(image: string | undefined): string {
 }
 
 const labels = (keys: FakeKey[]) => keys.map((key) => keyLabel(key.images.at(-1)));
+
+const keycapMarkerSvg = (marker: string) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20v20H2z" data-marker="${marker}"/></svg>`;
+
+async function renderedKeyImage(key: FakeKey): Promise<string> {
+  for (let attempt = 0; attempt < 1000 && key.images.length === 0; attempt++) await settle();
+  assert.equal(key.images.length, 1, "the fixed key renders one image");
+  return key.images[0]!;
+}
 
 const BLACK = ["black", "black", "black", "black"];
 
@@ -532,6 +546,62 @@ test("selecting all three sources as a set renders like the legacy All value", a
   deck.controller.setAgentDisplaySettings({ taskSources: ["Codex", "OpenCode", "T3 Code"] });
   await settle();
   assert.deepEqual(labels(keys), legacy);
+});
+
+test("all task sources render malformed and XML-sensitive titles safely", async () => {
+  const deck = createDeck();
+  deck.controller.setAgentDisplaySettings({ taskSource: "All" });
+  await settle();
+  const title = "A\uD800B\uDC00C\u0000D\u0001E&😀";
+  const expected = "A\uFFFDB\uFFFDC D E&amp;😀";
+  const codexSnapshot = createMicroSnapshot();
+  codexSnapshot.slots = [{ ...codexSnapshot.slots[0]!, title }];
+  deck.codex.localSnapshot = { host, snapshot: codexSnapshot, observedAt: Date.now() };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  deck.openCode.openCodeHealth = { state: "ready", changedAt: Date.now() };
+  deck.openCode.openCodeSlots = [
+    {
+      id: 0,
+      sourceSlot: 0,
+      taskSource: "opencode",
+      host,
+      threadKey: "connection\0session",
+      title,
+      status: "working",
+      selected: false,
+      activityAt: 200,
+      observedAt: Date.now(),
+    },
+  ];
+  deck.t3Code.health = { state: "ready", changedAt: Date.now() };
+  deck.t3Code.slots = [
+    {
+      id: 0,
+      sourceSlot: 0,
+      taskSource: "t3code",
+      host,
+      threadKey: "thread",
+      title,
+      status: "working",
+      selected: false,
+      activityAt: 200,
+      observedAt: Date.now(),
+    },
+  ];
+  const keys = registerAgents(deck.controller, 3);
+  deck.controller.setAgentDisplaySettings({ taskSource: "All", activeQueueEnabled: true });
+  await settle();
+  assert.deepEqual(labels(keys), [expected, expected, expected]);
+  for (const key of keys) {
+    const image = key.images.at(-1)!;
+    assert.equal(image.includes("\u0000"), false, "NUL is removed");
+    assert.equal(image.includes("\u0001"), false, "control character is removed");
+    assert.equal(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(image),
+      false,
+      "image is well-formed UTF-16",
+    );
+  }
 });
 
 test("a Codex-only set keeps the saved queue preference off", async (context) => {
@@ -1353,6 +1423,147 @@ for (const [name, platform, barAge, expected] of [
     }
   });
 }
+
+for (const [name, platform] of [
+  ["macOS", "darwin"],
+  ["Windows", "win32"],
+] as const) {
+  test(`usage keys drop stale bridge quota when Codex stops and recover on ${name}`, async (context) => {
+    const deck = createDeck();
+    deck.codex.localHost = { ...host, platform };
+    const bridgeUsage = (usedPercent: number, credits: number): UsageSnapshot => ({
+      windows: [
+        {
+          id: "five-hour",
+          kind: "five-hour",
+          usedPercent,
+          remainingPercent: 100 - usedPercent,
+          windowDurationMins: 300,
+          resetsAt: null,
+        },
+      ],
+      observedAt: Date.now(),
+      resetCreditsAvailable: credits,
+      resetCreditsApplicable: credits,
+    });
+    deck.codex.localSnapshot = {
+      host: deck.codex.localHost,
+      snapshot: { ...snapshot, usage: bridgeUsage(73, 2) },
+      observedAt: Date.now(),
+    };
+    deck.codex.localHealth = { state: "ready", changedAt: Date.now() };
+    await startDeck(context, deck);
+
+    const settings = {
+      mode: "five-hour",
+      topWindow: "five-hour",
+      bottomWindow: "weekly",
+      showRemaining: false,
+      overviewLayout: "bars",
+    } as const;
+    const auto = fakeKey(`${platform}-auto`);
+    deck.controller.registerUsageLimit(auto.action, { ...settings, source: "codex-auto" });
+    const app = fakeKey(`${platform}-app`);
+    deck.controller.registerUsageLimit(app.action, { ...settings, source: "codex-app" });
+    const reset = fakeKey(`${platform}-reset`);
+    deck.controller.registerRateLimitReset(reset.action);
+    await settle();
+    assert.match(auto.images.at(-1)!, /data-usage-used="73"/);
+    assert.match(app.images.at(-1)!, /data-usage-used="73"/);
+    assert.match(reset.images.at(-1)!, /data-reset-credits="2"/);
+
+    deck.codex.localHealth = { state: "degraded", reason: "codex-not-running", changedAt: Date.now() };
+    await deck.controller.toggleTargetHost();
+    await settle();
+    for (const key of [auto, app]) {
+      const image = key.images.at(-1)!;
+      assert.doesNotMatch(image, /data-usage-used=/);
+      assert.match(image, />—<\/text>/);
+      assert.match(image, /data-theme="dark"/);
+    }
+    assert.match(reset.images.at(-1)!, /data-reset-credits="unknown"/);
+    assert.match(reset.images.at(-1)!, />—<\/text>/);
+    assert.match(reset.images.at(-1)!, /data-theme="dark"/);
+
+    deck.codex.localSnapshot = {
+      host: deck.codex.localHost,
+      snapshot: { ...snapshot, usage: bridgeUsage(26, 1) },
+      observedAt: Date.now(),
+    };
+    deck.codex.localHealth = { state: "ready", changedAt: Date.now() };
+    await deck.controller.toggleTargetHost();
+    await settle();
+    assert.match(auto.images.at(-1)!, /data-usage-used="26"/);
+    assert.match(app.images.at(-1)!, /data-usage-used="26"/);
+    assert.match(reset.images.at(-1)!, /data-reset-credits="1"/);
+  });
+}
+
+test("stopped Codex keeps a fresh CodexBar widget but drops stale bridge credits on macOS", {
+  skip: process.platform !== "darwin" ? "CodexBar windows are read only on macOS" : false,
+}, async (context) => {
+  const deck = createDeck();
+  deck.codex.localHost = { ...host, platform: "darwin" };
+  deck.codex.localSnapshot = {
+    host: deck.codex.localHost,
+    snapshot: {
+      ...snapshot,
+      usage: {
+        windows: [
+          {
+            id: "five-hour",
+            kind: "five-hour",
+            usedPercent: 73,
+            remainingPercent: 27,
+            windowDurationMins: 300,
+            resetsAt: null,
+          },
+        ],
+        observedAt: Date.now(),
+        resetCreditsAvailable: 2,
+        resetCreditsApplicable: 2,
+      },
+    },
+    observedAt: Date.now(),
+  };
+  deck.codex.localHealth = { state: "ready", changedAt: Date.now() };
+  await startDeck(context, deck, { codexBarAge: 0 });
+
+  const settings = {
+    mode: "five-hour",
+    topWindow: "five-hour",
+    bottomWindow: "weekly",
+    showRemaining: false,
+    overviewLayout: "bars",
+  } as const;
+  const auto = fakeKey("mac-auto-widget");
+  deck.controller.registerUsageLimit(auto.action, { ...settings, source: "codex-auto" });
+  const app = fakeKey("mac-app-widget");
+  deck.controller.registerUsageLimit(app.action, { ...settings, source: "codex-app" });
+  const reset = fakeKey("mac-reset-widget");
+  deck.controller.registerRateLimitReset(reset.action);
+  await eventually(() => {
+    assert.match(auto.images.at(-1) ?? "", /data-usage-used="41"/);
+    assert.match(app.images.at(-1) ?? "", /data-usage-used="73"/);
+    assert.match(reset.images.at(-1) ?? "", /data-reset-credits="2"/);
+  });
+
+  deck.codex.localHealth = { state: "degraded", reason: "codex-not-running", changedAt: Date.now() };
+  await deck.controller.toggleTargetHost();
+  await settle();
+  assert.match(auto.images.at(-1)!, /data-usage-used="41"/);
+  assert.match(auto.images.at(-1)!, /data-theme="dark"/);
+  assert.doesNotMatch(app.images.at(-1)!, /data-usage-used=/);
+  assert.match(app.images.at(-1)!, />—<\/text>/);
+  assert.match(reset.images.at(-1)!, /data-reset-credits="unknown"/);
+  assert.match(reset.images.at(-1)!, />—<\/text>/);
+
+  deck.codex.localHealth = { state: "ready", changedAt: Date.now() };
+  await deck.controller.toggleTargetHost();
+  await settle();
+  assert.match(app.images.at(-1)!, /data-usage-used="73"/);
+  assert.match(reset.images.at(-1)!, /data-reset-credits="2"/);
+});
 
 function t3UsageSnapshot(windows: UsageSnapshot["windows"]): UsageSnapshot {
   return { windows, observedAt: Date.now(), resetCreditsAvailable: null, resetCreditsApplicable: null };
@@ -3396,24 +3607,51 @@ test("nonempty title events survive an in-flight clear, ignore empty echoes, and
   assert.equal(events.size(), 0);
 });
 
+test("nested SVG user icons render the labeled fallback instead of a truncated body", async (context) => {
+  const deck = createDeck();
+  const home = await startDeck(context, deck, { mockTimers: true });
+  const iconRoot = join(agentDeckStateRoot(process.platform, home, home), "icons");
+  await mkdir(iconRoot, { recursive: true });
+  const nested =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg><path d="M2 2h20v20H2z"/></svg>';
+  await writeFile(join(iconRoot, "nested-icon.svg"), nested);
+  const key = fakeKey("nested-icon-key");
+  deck.controller.registerFixedAction(key.action, { kind: "local", keycapId: "nested-icon" });
+  const image = await renderedKeyImage(key);
+  assert.match(image, /data-icon-source="fallback-label"/);
+  assert.match(image, />nested-icon<\/text>/);
+  assert.doesNotMatch(image, /local-user-file/);
+});
+
 for (const outcome of ["disappearance", "replacement", "stop"] as const) {
   test(`a delayed fixed-key image cannot restore the title context after ${outcome}`, async (context) => {
     const deck = createDeck();
-    await startDeck(context, deck, { mockTimers: true });
+    const home = await startDeck(context, deck, { mockTimers: true });
+    const iconDirectory = join(agentDeckStateRoot(process.platform, home, home), "icons");
+    await mkdir(iconDirectory, { recursive: true });
+    await writeFile(
+      join(iconDirectory, "delayed-title-keycap.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144"><rect width="144" height="144" fill="#f00"/></svg>',
+    );
     const gate = defer();
     const reachedRead = defer();
-    const originalRead = fsPromises.readFile;
-    const read = context.mock.method(fsPromises, "readFile", (async (
-      ...args: Parameters<typeof fsPromises.readFile>
-    ) => {
-      if (basename(String(args[0])) !== "delayed-title-keycap.svg") return originalRead(...args);
+    const readClosed = defer();
+    const originalOpen = fsPromises.open;
+    const opened = context.mock.method(fsPromises, "open", (async (...args: Parameters<typeof fsPromises.open>) => {
+      if (basename(String(args[0])) !== "delayed-title-keycap.svg") return originalOpen(...args);
       reachedRead.resolve();
       await gate.promise;
-      return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144"><rect width="144" height="144" fill="#f00"/></svg>';
-    }) as typeof fsPromises.readFile);
+      const handle = await originalOpen(...args);
+      const originalClose = handle.close.bind(handle);
+      context.mock.method(handle, "close", async () => {
+        await originalClose();
+        readClosed.resolve();
+      });
+      return handle;
+    }) as typeof fsPromises.open);
     syncBuiltinESMExports();
     context.after(() => {
-      read.mock.restore();
+      opened.mock.restore();
       syncBuiltinESMExports();
     });
     const old = fakeKey("delayed-fixed-title");
@@ -3429,21 +3667,139 @@ for (const outcome of ["disappearance", "replacement", "stop"] as const) {
       }
     }
     gate.resolve();
-    await drain();
+    await readClosed.promise;
+    if (replacement) await renderedKeyImage(replacement);
+    else await drain();
     assert.deepEqual(old.titles, [], "a retired action cannot re-create a title clear");
     assert.deepEqual(old.images, [], "a retired action sends no delayed image");
-    if (replacement) {
-      assert.equal(replacement.images.length, 1);
-      assert.deepEqual(replacement.titles, [""]);
-    }
+    if (replacement) assert.deepEqual(replacement.titles, [""]);
     if (outcome === "stop") {
       await deck.controller.start();
-      await drain();
-      assert.equal(old.images.length, 1, "the current fixed registration still renders after restart");
+      await renderedKeyImage(old);
       assert.deepEqual(old.titles, [""]);
     }
   });
 }
+
+test("local keycap icons accept safe IDs and reject escapes, non-regular files, and oversized files", async (context) => {
+  const deck = createDeck();
+  const home = await startDeck(context, deck);
+  const stateRoot = agentDeckStateRoot(process.platform, home, home);
+  const iconDirectory = join(stateRoot, "icons");
+  await mkdir(join(iconDirectory, "nested"), { recursive: true });
+  await writeFile(join(stateRoot, "parent-marker.svg"), keycapMarkerSvg("PARENT_MARKER"));
+  await writeFile(join(iconDirectory, "nested", "slashed.svg"), keycapMarkerSvg("SLASHED_MARKER"));
+  await writeFile(join(iconDirectory, "MIND+.svg"), keycapMarkerSvg("MIND_PLUS_MARKER"));
+  await writeFile(join(iconDirectory, "MIND-.svg"), keycapMarkerSvg("MIND_MINUS_MARKER"));
+  await writeFile(join(iconDirectory, "FAST.svg"), keycapMarkerSvg("FAST_MARKER"));
+  await writeFile(join(iconDirectory, "custom-icon_1.svg"), keycapMarkerSvg("CUSTOM_MARKER"));
+  const bounded = keycapMarkerSvg("BOUNDED_MARKER");
+  const limit = 256 * 1024;
+  await writeFile(join(iconDirectory, "BOUNDED.svg"), bounded + " ".repeat(limit - bounded.length));
+  const oversized = keycapMarkerSvg("OVERSIZED_MARKER");
+  await writeFile(join(iconDirectory, "OVERSIZED.svg"), oversized + " ".repeat(limit));
+  await mkdir(join(iconDirectory, "FOLDER.svg"));
+
+  const renderKeycap = async (keycapId: string): Promise<string> => {
+    const key = fakeKey(`local-icon-${keycapId}`);
+    deck.controller.registerFixedAction(key.action, { kind: "local", keycapId });
+    return renderedKeyImage(key);
+  };
+
+  for (const [keycapId, marker] of [
+    ["MIND+", "MIND_PLUS_MARKER"],
+    ["MIND-", "MIND_MINUS_MARKER"],
+    ["FAST", "FAST_MARKER"],
+    ["custom-icon_1", "CUSTOM_MARKER"],
+    ["BOUNDED", "BOUNDED_MARKER"],
+  ] as const) {
+    const image = await renderKeycap(keycapId);
+    assert.match(image, /data-icon-source="local-user-file"/, `${keycapId} imports the local SVG`);
+    assert.match(image, new RegExp(marker), `${keycapId} renders its local marker`);
+  }
+
+  for (const [keycapId, marker] of [
+    ["../parent-marker", "PARENT_MARKER"],
+    ["..\\parent-marker", "PARENT_MARKER"],
+    ["nested/slashed", "SLASHED_MARKER"],
+    ["nested\\slashed", "SLASHED_MARKER"],
+    ["FOLDER", "FOLDER_MARKER"],
+    ["OVERSIZED", "OVERSIZED_MARKER"],
+  ] as const) {
+    const image = await renderKeycap(keycapId);
+    assert.match(image, /data-icon-source="fallback-label"/, `${keycapId} uses the fallback label`);
+    assert.doesNotMatch(image, new RegExp(marker), `${keycapId} does not render rejected content`);
+  }
+});
+
+test("local keycap icon reads reject symlinks, including escaping links", {
+  skip: process.platform === "win32" ? "Symlink creation requires POSIX permissions" : false,
+}, async (context) => {
+  const deck = createDeck();
+  const home = await startDeck(context, deck);
+  const stateRoot = agentDeckStateRoot(process.platform, home, home);
+  const iconDirectory = join(stateRoot, "icons");
+  await mkdir(iconDirectory, { recursive: true });
+  const outside = join(stateRoot, "outside.svg");
+  await writeFile(outside, keycapMarkerSvg("OUTSIDE_MARKER"));
+  await writeFile(join(iconDirectory, "INSIDE.svg"), keycapMarkerSvg("INSIDE_MARKER"));
+  await symlink(outside, join(iconDirectory, "ESCAPE.svg"));
+  await symlink(join(iconDirectory, "INSIDE.svg"), join(iconDirectory, "LINKED.svg"));
+
+  const renderKeycap = async (keycapId: string): Promise<string> => {
+    const key = fakeKey(`linked-icon-${keycapId}`);
+    deck.controller.registerFixedAction(key.action, { kind: "local", keycapId });
+    return renderedKeyImage(key);
+  };
+
+  const escaping = await renderKeycap("ESCAPE");
+  assert.match(escaping, /data-icon-source="fallback-label"/);
+  assert.doesNotMatch(escaping, /OUTSIDE_MARKER/);
+  const linked = await renderKeycap("LINKED");
+  assert.match(linked, /data-icon-source="fallback-label"/);
+  assert.doesNotMatch(linked, /INSIDE_MARKER/);
+});
+
+test("local keycap icon reads stop at 256 KiB when a file grows during reading", async (context) => {
+  const deck = createDeck();
+  const home = await startDeck(context, deck);
+  const stateRoot = agentDeckStateRoot(process.platform, home, home);
+  const iconDirectory = join(stateRoot, "icons");
+  await mkdir(iconDirectory, { recursive: true });
+  const growPath = join(iconDirectory, "GROWING.svg");
+  await writeFile(growPath, keycapMarkerSvg("GROWING_MARKER"));
+  const originalOpen = fsPromises.open;
+  let observedBytes = 0;
+  let appended = false;
+  const opened = context.mock.method(fsPromises, "open", (async (...args: Parameters<typeof fsPromises.open>) => {
+    const handle = await originalOpen(...args);
+    if (basename(String(args[0])) !== "GROWING.svg") return handle;
+    const originalRead = handle.read.bind(handle);
+    context.mock.method(handle, "read", (async (...readArgs: Parameters<typeof handle.read>) => {
+      if (!appended) {
+        appended = true;
+        await appendFile(growPath, " ".repeat(256 * 1024));
+      }
+      const result = await originalRead(...readArgs);
+      observedBytes += Number(result.bytesRead);
+      return result;
+    }) as typeof handle.read);
+    return handle;
+  }) as typeof fsPromises.open);
+  syncBuiltinESMExports();
+  context.after(() => {
+    opened.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const key = fakeKey("growing-icon");
+  deck.controller.registerFixedAction(key.action, { kind: "local", keycapId: "GROWING" });
+  const image = await renderedKeyImage(key);
+  assert.equal(appended, true);
+  assert.ok(observedBytes <= 256 * 1024, `bounded read observed ${observedBytes} bytes`);
+  assert.match(image, /data-icon-source="fallback-label"/);
+  assert.doesNotMatch(image, /GROWING_MARKER/);
+});
 
 for (const held of ["T3 preparation", "T3 refresh", "quota"] as const) {
   test(`independent controller cadence publishes three Codex revisions during held ${held}`, async (context) => {

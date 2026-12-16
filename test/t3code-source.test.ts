@@ -147,6 +147,26 @@ test("authenticated T3 shell becomes a queue, acknowledges only the displayed re
   }
 });
 
+test("T3 title truncation keeps a surrogate pair crossing the length limit well-formed", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const fixture = await t3Fixture(context);
+  const { source, wait } = fixture;
+  fixture.config.sshConnections = [];
+  await fixture.save();
+  fixture.local.payload = shell("local", `${"a".repeat(159)}😀tail`);
+  try {
+    source.syncDemand("T3 Code", host, false);
+    await wait(() => source.health.state === "ready");
+    const title = source.slots.find((slot) => slot.threadKey === "local")?.title ?? "";
+    assert.equal(title, "a".repeat(159));
+    assert.equal(title.length <= 160, true);
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(title), false);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("T3 logs each connection failure reason once and its recovery without private details", {
   skip: process.platform === "win32",
 }, async () => {
