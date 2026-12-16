@@ -7,7 +7,7 @@ import type { CodexHost, HostHealth, RoutedAgentSlot, TaskSource, TaskSourceSet 
 import { toTaskSourceSet } from "#agents";
 import { agentDeckStateRoot } from "../runtime/paths.js";
 
-import { T3CredentialRejectedError, T3SshUnavailableError, t3SshRequest, validateSshConnection } from "./ssh.js";
+import { T3CredentialRejectedError, T3SshUnavailableError, t3SshRequest, readSavedSshConnections } from "./ssh.js";
 import { readShell } from "./shell-reader.js";
 import { type ThreadRef, sidebarThreads, staysUntilRead } from "./sidebar.js";
 
@@ -39,16 +39,36 @@ export async function validateLocalRuntime(config: RecordValue, runtimePath: str
   const origin = loopbackOrigin(config.origin);
   const token = config.token;
   if (typeof token !== "string" || !/^[A-Za-z0-9._~+/-]{1,8192}={0,2}$/u.test(token)) throw new Error("Invalid token");
-  const runtime = object(JSON.parse(await readFile(runtimePath, "utf8")));
-  if (
-    runtime.version !== 1 ||
-    runtime.origin !== origin ||
-    !Number.isSafeInteger(runtime.pid) ||
-    Number(runtime.pid) <= 0
-  )
-    throw new Error("Invalid runtime");
-  process.kill(Number(runtime.pid), 0);
-  return { origin, token, pid: Number(runtime.pid) };
+  const runtime = object(await readRuntimeFile(runtimePath));
+  if (runtime.version !== 1 || runtime.origin !== origin) throw new Error("Invalid runtime");
+  const pid = runtimePid(runtime.pid);
+  if (pid === undefined) throw new Error("Invalid runtime");
+  process.kill(pid, 0);
+  return { origin, token, pid };
+}
+const MAX_RUNTIME_BYTES = 16_384;
+const MAX_PID = 2_147_483_647;
+function runtimePid(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= MAX_PID ? value : undefined;
+}
+async function readRuntimeFile(path: string): Promise<unknown> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > MAX_RUNTIME_BYTES || stat.uid !== process.getuid?.())
+      throw new Error("Invalid runtime");
+    const buffer = Buffer.alloc(MAX_RUNTIME_BYTES + 1);
+    let length = 0;
+    while (length <= MAX_RUNTIME_BYTES) {
+      const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length > MAX_RUNTIME_BYTES) throw new Error("Invalid runtime");
+    return JSON.parse(buffer.subarray(0, length).toString("utf8"));
+  } finally {
+    await file.close();
+  }
 }
 type RecordValue = Record<string, unknown>;
 type Options = { configPath?: string; runtimePath?: string; foreground?: (threadUrl?: string) => Promise<void> };
@@ -169,26 +189,16 @@ export class T3CodeSource {
         });
       }
       if (generation !== this.generation || !this.demanded) return;
-      let configurationFailed = false;
-      if (config.sshConnections !== undefined) {
-        if (!Array.isArray(config.sshConnections) || config.sshConnections.length > 8) configurationFailed = true;
-        else
-          for (const [index, value] of config.sshConnections.entries()) {
-            try {
-              const connection = validateSshConnection(value);
-              const namespace = `ssh:${connection.environmentId}:`;
-              if (desired.has(namespace)) throw new Error("Duplicate T3 environment");
-              desired.set(namespace, {
-                environmentId: connection.environmentId,
-                label: `SSH connection ${index + 1}`,
-                identity: JSON.stringify([connection.host, connection.environmentId, connection.token]),
-                read: async (request) => object(await t3SshRequest(connection.host, connection, request.signal)),
-                readInterval: SSH_READ_INTERVAL_MS,
-              });
-            } catch {
-              configurationFailed = true;
-            }
-          }
+      const saved = readSavedSshConnections(config.sshConnections);
+      const configurationFailed = saved.invalid;
+      for (const { index, connection } of saved.entries) {
+        desired.set(`ssh:${connection.environmentId}:`, {
+          environmentId: connection.environmentId,
+          label: `SSH connection ${index + 1}`,
+          identity: JSON.stringify([connection.host, connection.environmentId, connection.token]),
+          read: async (request) => object(await t3SshRequest(connection.host, connection, request.signal)),
+          readInterval: SSH_READ_INTERVAL_MS,
+        });
       }
       if (configurationFailed && !this.configurationFailed)
         this.log("T3 Code saved SSH connections are invalid; reconnect with npm run connect:t3:ssh.");

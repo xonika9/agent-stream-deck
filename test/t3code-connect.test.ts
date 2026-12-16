@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile, stat, rm } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtemp, mkdir, readFile, writeFile, stat, rm, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 const connector = new URL("../scripts/connect-t3.mjs", import.meta.url);
 
@@ -12,20 +13,24 @@ test("T3 connector requests only read access, saves a protected token, and never
   skip: process.platform !== "darwin",
 }, async () => {
   const home = await mkdtemp(join(tmpdir(), "deck-t3-connect-"));
+  const subjectTokens: string[] = [];
   const server = createServer(async (request, response) => {
     if (request.url === "/oauth/token") {
       let body = "";
       for await (const chunk of request) body += chunk;
       const params = new URLSearchParams(body);
       assert.equal(params.get("scope"), "orchestration:read");
-      assert.equal(params.get("subject_token"), "pairing-fixture");
+      subjectTokens.push(params.get("subject_token") ?? "");
       assert.equal(params.get("client_label"), "AgentDeck");
       response.setHeader("content-type", "application/json");
       response.end(
         JSON.stringify({ token_type: "Bearer", scope: "orchestration:read", access_token: "access-fixture" }),
       );
     } else {
-      assert.equal(request.url, "/api/orchestration/shell");
+      const shell = new URL(request.url ?? "", "http://127.0.0.1");
+      assert.equal(shell.pathname, "/api/orchestration/shell");
+      assert.equal(shell.searchParams.get("omitIdleSubagents"), "1");
+      assert.equal(shell.searchParams.get("omitOlderSettled"), "1");
       assert.equal(request.headers.authorization, "Bearer access-fixture");
       assert.equal(request.headers["x-t3-orchestration-protocol"], "2");
       response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
@@ -62,20 +67,61 @@ test("T3 connector requests only read access, saves a protected token, and never
     const privateRoot = join(home, "Library", "Application Support", "CodexDeck");
     await mkdir(privateRoot, { recursive: true });
     const remote = { host: "fixture-host", environmentId: "fixture-environment", token: "remote-fixture" };
-    await writeFile(join(privateRoot, "t3code.json"), JSON.stringify({ sshConnections: [remote] }), { mode: 0o600 });
+    const preserved = { future: { nested: { enabled: true } }, sibling: "keep" };
+    await writeFile(join(privateRoot, "t3code.json"), JSON.stringify({ sshConnections: [remote], ...preserved }), {
+      mode: 0o600,
+    });
     const result = await run(JSON.stringify({ credential: "pairing-fixture" }));
     assert.equal(result.code, 0, result.output);
     assert.match(result.output, /T3 Code connected/u);
     assert.doesNotMatch(result.output, /pairing-fixture|access-fixture/u);
     const configPath = join(home, "Library", "Application Support", "CodexDeck", "t3code.json");
     const contents = await readFile(configPath, "utf8");
-    assert.deepEqual(JSON.parse(contents), { origin, token: "access-fixture", sshConnections: [remote] });
+    assert.deepEqual(JSON.parse(contents), {
+      origin,
+      token: "access-fixture",
+      sshConnections: [remote],
+      ...preserved,
+    });
     assert.equal((await stat(configPath)).mode & 0o777, 0o600);
     await assert.rejects(stat(join(home, "Library", "Application Support", "AgentDeck")), { code: "ENOENT" });
     const invalid = await run('{"credential":"private-malformed-fixture"');
     assert.equal(invalid.code, 1);
     assert.doesNotMatch(invalid.output, /private-malformed-fixture/u);
     assert.equal(await readFile(configPath, "utf8"), contents);
+
+    const longCredential = "c".repeat(8192);
+    const longResult = await run(JSON.stringify({ credential: longCredential }));
+    assert.equal(longResult.code, 0, longResult.output);
+    assert.match(longResult.output, /T3 Code connected/u);
+    assert.equal(longResult.output.includes(longCredential), false);
+    assert.equal(await readFile(configPath, "utf8"), contents);
+
+    // The wrapper ceiling counts stdin bytes, not characters: this input is under 16 KiB characters
+    // but over 16 KiB UTF-8 bytes.
+    const byteHeavy = JSON.stringify({ credential: "pairing-fixture", padding: "😀".repeat(6_000) });
+    assert.ok(byteHeavy.length < 16_384 && Buffer.byteLength(byteHeavy) > 16_384);
+    const byteHeavyResult = await run(byteHeavy);
+    assert.equal(byteHeavyResult.code, 1);
+    assert.equal(byteHeavyResult.output.includes("pairing-fixture"), false);
+    assert.equal(await readFile(configPath, "utf8"), contents);
+
+    // A credential over the 8,192-character grammar is rejected even when the wrapper fits under 16 KiB.
+    const overlongCredential = "g".repeat(9000);
+    const overlongInput = JSON.stringify({ credential: overlongCredential });
+    assert.ok(Buffer.byteLength(overlongInput) < 16_384);
+    const overlongResult = await run(overlongInput);
+    assert.equal(overlongResult.code, 1);
+    assert.equal(overlongResult.output.includes(overlongCredential), false);
+    assert.equal(await readFile(configPath, "utf8"), contents);
+
+    const oversizedSecret = `private-oversized-${"z".repeat(17_000)}`;
+    const oversized = await run(JSON.stringify({ credential: oversizedSecret }));
+    assert.equal(oversized.code, 1);
+    assert.equal(oversized.output.includes("private-oversized"), false);
+    assert.doesNotMatch(oversized.output, /zzzz/u);
+    assert.equal(await readFile(configPath, "utf8"), contents);
+    assert.deepEqual(subjectTokens, ["pairing-fixture", longCredential]);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -101,7 +147,10 @@ test("T3 connector accepts a pre-issued read-only bearer session and rejects bro
         }),
       );
     } else {
-      assert.equal(request.url, "/api/orchestration/shell");
+      const shell = new URL(request.url ?? "", "http://127.0.0.1");
+      assert.equal(shell.pathname, "/api/orchestration/shell");
+      assert.equal(shell.searchParams.get("omitIdleSubagents"), "1");
+      assert.equal(shell.searchParams.get("omitOlderSettled"), "1");
       assert.equal(request.headers.authorization, "Bearer session-fixture");
       assert.equal(request.headers["x-t3-orchestration-protocol"], "2");
       response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
@@ -168,6 +217,199 @@ test("T3 connector accepts a pre-issued read-only bearer session and rejects bro
     assert.equal(broadServer.code, 1);
     assert.doesNotMatch(broadServer.output, /session-fixture/u);
     assert.equal(await readFile(configPath, "utf8"), saved);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("T3 connector rejects non-object configuration roots without rewriting or logging them", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), "deck-t3-roots-"));
+  const server = createServer(async (request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/oauth/token") {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      assert.equal(new URLSearchParams(body).get("scope"), "orchestration:read");
+      response.end(
+        JSON.stringify({ token_type: "Bearer", scope: "orchestration:read", access_token: "access-fixture" }),
+      );
+    } else {
+      response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const run = (input: string) =>
+    new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [connector.pathname], {
+        env: { ...process.env, HOME: home },
+        stdio: "pipe",
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, output }));
+      child.stdin.end(input);
+    });
+  try {
+    await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+    await writeFile(
+      join(home, ".t3", "userdata", "server-runtime.json"),
+      JSON.stringify({ version: 1, origin, pid: process.pid }),
+    );
+    const root = join(home, "Library", "Application Support", "AgentDeck");
+    await mkdir(root, { recursive: true });
+    const configPath = join(root, "t3code.json");
+    for (const original of ["null", '[{"marker":"private-root-fixture"}]', '"private-root-fixture"']) {
+      await writeFile(configPath, original, { mode: 0o600 });
+      const result = await run(JSON.stringify({ credential: "pairing-fixture" }));
+      assert.equal(result.code, 1, `${original}: ${result.output}`);
+      assert.doesNotMatch(result.output, /private-root-fixture/u);
+      assert.equal(await readFile(configPath, "utf8"), original);
+      assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("T3 connector rejects unsafe runtime files and invalid PIDs before probing or HTTP", {
+  skip: process.platform !== "darwin",
+  timeout: 15_000,
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), "deck-t3-runtime-connect-"));
+  const runtimeRoot = join(home, ".t3", "userdata");
+  await mkdir(runtimeRoot, { recursive: true });
+  const runtimePath = join(runtimeRoot, "server-runtime.json");
+  const markerPath = join(home, "probe.log");
+  const preloadPath = join(home, "preload.mjs");
+  await writeFile(
+    preloadPath,
+    `import { appendFileSync } from "node:fs";
+const marker = process.env.T3_PROBE_MARKER;
+const realKill = process.kill.bind(process);
+process.kill = (pid, signal) => {
+  appendFileSync(marker, JSON.stringify([pid, signal]) + "\\n");
+  return realKill(pid, signal);
+};
+if (process.env.T3_FAKE_UID) process.getuid = () => Number(process.env.T3_FAKE_UID);
+`,
+  );
+  let requests = 0;
+  const server = createServer(async (request, response) => {
+    requests++;
+    if (request.url === "/oauth/token") {
+      for await (const _chunk of request) {
+        // Drain the token exchange form body.
+      }
+      response.setHeader("content-type", "application/json");
+      response.end(
+        JSON.stringify({ token_type: "Bearer", scope: "orchestration:read", access_token: "access-fixture" }),
+      );
+    } else {
+      assert.equal(request.url, "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1");
+      response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const run = (input: string, fakeUid?: number) =>
+    new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: home,
+        T3_PROBE_MARKER: markerPath,
+      };
+      if (fakeUid !== undefined) env.T3_FAKE_UID = String(fakeUid);
+      const child = spawn(process.execPath, ["--import", pathToFileURL(preloadPath).href, connector.pathname], {
+        env,
+        stdio: "pipe",
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, output }));
+      child.stdin.end(input);
+    });
+  const probes = async () => {
+    const raw = await readFile(markerPath, "utf8").catch(() => "");
+    return raw
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as [unknown, unknown]);
+  };
+  const writeRuntime = async (value: unknown) => {
+    await rm(runtimePath, { recursive: true, force: true });
+    await writeFile(runtimePath, JSON.stringify(value));
+  };
+  const input = JSON.stringify({ credential: "pairing-fixture" });
+  const rejectsBeforeIO = async (fakeUid?: number) => {
+    await rm(markerPath, { force: true });
+    const beforeRequests = requests;
+    const result = await run(input, fakeUid);
+    assert.equal(result.code, 1, result.output);
+    assert.deepEqual(await probes(), []);
+    assert.equal(requests, beforeRequests);
+    assert.doesNotMatch(result.output, /pairing-fixture|access-fixture/u);
+  };
+  const realUid = process.getuid!();
+  try {
+    const symlinkTarget = join(home, "target-runtime.json");
+    await writeFile(symlinkTarget, JSON.stringify({ version: 1, origin, pid: process.pid }));
+    await rm(runtimePath, { recursive: true, force: true });
+    await symlink(symlinkTarget, runtimePath);
+    await rejectsBeforeIO();
+
+    await writeRuntime({ version: 1, origin, pid: process.pid, pad: "x".repeat(20_000) });
+    await rejectsBeforeIO();
+
+    await rm(runtimePath, { recursive: true, force: true });
+    await mkdir(runtimePath);
+    await rejectsBeforeIO();
+
+    await rm(runtimePath, { recursive: true, force: true });
+    execFileSync("/usr/bin/mkfifo", [runtimePath]);
+    await rejectsBeforeIO();
+
+    await writeRuntime({ version: 1, origin, pid: process.pid });
+    await rejectsBeforeIO(realUid === 0 ? 1 : realUid + 1);
+    // Clear the lock file left because the mocked UID prevented lock cleanup from matching real file ownership.
+    await rm(join(home, "Library", "Application Support", "AgentDeck", "t3code-connect.lock"), { force: true });
+
+    for (const pid of [0, -1, true, "123", 1.5, 2_147_483_648]) {
+      await writeRuntime({ version: 1, origin, pid });
+      await rejectsBeforeIO();
+    }
+
+    await writeRuntime({ version: 1, origin, pid: process.pid });
+    await rm(markerPath, { force: true });
+    const beforeRequests = requests;
+    const valid = await run(input);
+    assert.equal(valid.code, 0, valid.output);
+    assert.match(valid.output, /T3 Code connected/u);
+    assert.deepEqual(await probes(), [[process.pid, 0]]);
+    assert.equal(requests, beforeRequests + 2);
+    assert.doesNotMatch(valid.output, /pairing-fixture|access-fixture/u);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -30,7 +30,9 @@ def compact_usage(config):
 def read_usage_config(token):
  ticket_request = urllib.request.Request(origin + "/api/auth/websocket-ticket", data=b"", method="POST", headers={"Authorization": "Bearer " + token})
  with opener.open(ticket_request, timeout=7) as response:
-  ticket = json.loads(response.read(16385))["ticket"]
+  raw = response.read(16385)
+  if len(raw) > 16384: raise ValueError("ticket")
+  ticket = json.loads(raw)["ticket"]
  if not isinstance(ticket, str) or not ticket: raise ValueError("ticket")
  url = urllib.parse.urlsplit(origin)
  connection = socket.create_connection((url.hostname, url.port), timeout=7)

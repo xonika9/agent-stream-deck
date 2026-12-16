@@ -14,6 +14,8 @@ export class T3SshUnavailableError extends Error {
 
 // Distinct remote exit status for an HTTP 401/403 from the remote T3 server.
 const CREDENTIAL_REJECTED_EXIT = 3;
+// Distinct remote exit status for the remote reader's own wall-clock deadline.
+const REMOTE_DEADLINE_EXIT = 4;
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
@@ -36,16 +38,32 @@ try:
  data = json.loads(sys.stdin.read(16385))
  root = os.path.expanduser("~/.t3/userdata")
  path = root + "/server-runtime.json"
- info = os.lstat(path)
- if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 16384: raise ValueError("runtime")
- with open(path) as file: runtime = json.load(file)
+ flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+ fd = os.open(path, flags)
+ try:
+  info = os.fstat(fd)
+  if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 16384: raise ValueError("runtime")
+  chunks = []
+  remaining = 16385
+  while remaining > 0:
+   chunk = os.read(fd, remaining)
+   if not chunk: break
+   chunks.append(chunk)
+   remaining -= len(chunk)
+  raw = b"".join(chunks)
+  if len(raw) > 16384: raise ValueError("runtime")
+ finally:
+  os.close(fd)
+ runtime = json.loads(raw.decode("utf-8"))
+ pid = runtime.get("pid") if isinstance(runtime, dict) else None
+ if type(pid) is not int or not 0 < pid <= 2147483647: raise ValueError("pid")
  origin = runtime["origin"]
  url = urllib.parse.urlsplit(origin)
  if runtime["version"] != 1 or url.scheme != "http" or url.hostname not in ("127.0.0.1", "::1") or url.username or url.password or url.path or url.query or url.fragment: raise ValueError("origin")
- os.kill(runtime["pid"], 0)
+ os.kill(pid, 0)
  with open(root + "/environment-id") as file: identity = file.read().strip()
  if data.get("pair"):
-  process_dir = "/proc/" + str(runtime["pid"])
+  process_dir = "/proc/" + str(pid)
   if os.stat(process_dir).st_uid != os.getuid(): raise ValueError("owner")
   executable = os.readlink(process_dir + "/exe")
   if os.path.basename(executable) != "t3": raise ValueError("executable")
@@ -62,6 +80,8 @@ try:
   print(json.dumps(read_usage(data["token"]) if data.get("usage") else read_shell(data["token"], data["observedAt"])))
 except urllib.error.HTTPError as error:
  sys.exit(${CREDENTIAL_REJECTED_EXIT} if error.code in (401, 403) else 1)
+except TimeoutError:
+ sys.exit(${REMOTE_DEADLINE_EXIT})
 except Exception:
  sys.exit(1)
 `;
@@ -83,6 +103,32 @@ export function validateSshConnection(value: unknown): T3SshConnection {
     throw new Error("Invalid T3 SSH connection");
   validateSshHost(connection.host);
   return connection as T3SshConnection;
+}
+
+export type SavedSshEntry = { index: number; connection: T3SshConnection };
+
+// The saved list is all-or-nothing past eight entries. Otherwise each entry is validated
+// independently, and the first valid entry for an environment is the one admitted.
+export function readSavedSshConnections(value: unknown): { entries: SavedSshEntry[]; invalid: boolean } {
+  if (value === undefined) return { entries: [], invalid: false };
+  if (!Array.isArray(value) || value.length > 8) return { entries: [], invalid: true };
+  const entries: SavedSshEntry[] = [];
+  const environments = new Set<string>();
+  let invalid = false;
+  for (const [index, entry] of value.entries()) {
+    try {
+      const connection = validateSshConnection(entry);
+      if (environments.has(connection.environmentId)) {
+        invalid = true;
+        continue;
+      }
+      environments.add(connection.environmentId);
+      entries.push({ index, connection });
+    } catch {
+      invalid = true;
+    }
+  }
+  return { entries, invalid };
 }
 
 export async function t3SshRequest(host: string, input: object, signal: AbortSignal): Promise<unknown> {
@@ -125,24 +171,65 @@ export async function t3SshRequest(host: string, input: object, signal: AbortSig
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    child.stdout.on("data", (chunk: Buffer) => {
+    const deadlineError = () =>
+      deadline.reason instanceof Error && deadline.reason.name === "TimeoutError"
+        ? deadline.reason
+        : new DOMException("T3 SSH request timed out", "TimeoutError");
+    let settled = false;
+    const cleanup = () => {
+      child.stdout.off("data", onData);
+      child.off("close", onClose);
+      // A late abort can still emit an error on an already-settled child.
+    };
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const succeed = (value: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const failIfAborted = () => {
+      if (deadline.aborted) {
+        fail(deadlineError());
+        return true;
+      }
+      if (signal.aborted) {
+        fail(signal.reason);
+        return true;
+      }
+      return false;
+    };
+    const onData = (chunk: Buffer) => {
+      if (settled) return;
       size += chunk.length;
       if (size > MAX_RESPONSE_BYTES) {
+        fail(new Error("T3 SSH response too large"));
+        child.stdout.destroy();
         child.kill();
-        reject(new Error("T3 SSH response too large"));
       } else chunks.push(chunk);
-    });
-    child.on("error", () =>
-      reject(deadline.aborted ? deadline.reason : new T3SshUnavailableError("T3 SSH unavailable")),
-    );
-    child.on("close", (code) => {
-      if (code === CREDENTIAL_REJECTED_EXIT) return reject(new T3CredentialRejectedError("T3 SSH credential rejected"));
-      if (code !== 0) return reject(new T3SshUnavailableError("T3 SSH unavailable"));
+    };
+    const onError = () => {
+      if (failIfAborted()) return;
+      fail(new T3SshUnavailableError("T3 SSH unavailable"));
+    };
+    const onClose = (code: number | null) => {
+      if (failIfAborted()) return;
+      if (code === REMOTE_DEADLINE_EXIT) return fail(deadlineError());
+      if (code === CREDENTIAL_REJECTED_EXIT) return fail(new T3CredentialRejectedError("T3 SSH credential rejected"));
+      if (code !== 0) return fail(new T3SshUnavailableError("T3 SSH unavailable"));
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        succeed(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       } catch {
-        reject(new Error("Invalid T3 SSH response"));
+        fail(new Error("Invalid T3 SSH response"));
       }
-    });
+    };
+    child.stdout.on("data", onData);
+    child.on("error", onError);
+    child.on("close", onClose);
   });
 }

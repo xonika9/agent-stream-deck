@@ -56,9 +56,12 @@ issues a separate 10-year (`3650d`) `orchestration:read` bearer session through
 `t3 auth session issue`, and verifies its scope against `/api/auth/session` and
 the shell endpoint before saving.
 Both setup commands serialize configuration updates with a user-private lock, so
-concurrent connections cannot overwrite each other. If a setup process is forcibly
-killed, confirm no setup command is running before removing the private
-`t3code-connect.lock` file and retrying. The connector preserves the local connection. Re-running for an already connected alias checks
+concurrent connections cannot overwrite each other. Each new lock records its
+process ID and a random owner token; a lock whose owner process is proven dead
+is reclaimed safely. Legacy empty, symlinked, malformed, unprotected, or
+uncertainly live locks are never reclaimed automatically: confirm no setup
+command is running before removing the private `t3code-connect.lock` file and
+retrying. The connector preserves the local connection. Re-running for an already connected alias checks
 and reuses that session. To replace an older 30-day or revoked session in place,
 run `npm run connect:t3:ssh -- --replace <ssh-alias>`. Up to eight remote connections are supported.
 
@@ -71,7 +74,7 @@ namespaced by environment, so equal thread IDs cannot collide with local tasks.
 
 ## Queue behavior
 
-The source uses `GET /api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1`
+The source and local setup connector use `GET /api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1`
 with `x-t3-orchestration-protocol: 2`, locally and on SSH hosts. With these
 trims T3 reads its thread index first and builds only threads that are not
 settled and subagents that are still live (running, waiting on a request, or with
@@ -121,14 +124,15 @@ The plugin log records each connection's failure once per reason and its
 recovery: a rejected credential (reconnect with the setup command), a stopped
 local server or changed port, a timeout, an SSH or remote server failure, or an
 unsupported response. Lines name only `local` or `SSH connection N`, never
-hosts, tokens or task titles. Remote credential rejection is reported through a
-dedicated reader exit status.
-An isolated HTTP or SSH client deadline instead retains that connection's last
-verified tasks for one failed cycle, with degraded health and unchanged observation
-times. A second consecutive failure clears them; a successful response replaces
-them immediately, including an authoritative empty snapshot. Invalid data,
-authentication failures and configuration changes still clear affected tasks
-immediately. The four-second request budgets remain unchanged.
+hosts, tokens or task titles. Remote credential rejection and the remote reader's
+own wall deadline are reported through dedicated reader exit statuses.
+An isolated HTTP or SSH deadline, including the remote reader's deadline, instead
+retains that connection's last verified tasks for one failed cycle, with degraded
+health and unchanged observation times. A second consecutive failure clears them;
+a successful response replaces them immediately, including an authoritative empty
+snapshot. Invalid data, authentication failures and configuration changes still
+clear affected tasks immediately. The local four-second, SSH eight-second and
+remote seven-second budgets remain unchanged.
 Each environment commits its full verified snapshot independently; pending
 requests preserve the previous snapshot's observation time. A shared 1200-ms
 controller clock triggers the source without waiting for Codex, quota or SDK
@@ -152,11 +156,11 @@ decoded characters and 64 nested containers. At most 10000 relevant tasks and
 eight MiB of their JSON are retained. Malformed or incomplete snapshots are
 rejected atomically, preserving successful environments as before.
 
-SSH polling retains its four-second total budget (pairing setup allows ten
+SSH polling retains its eight-second total budget (pairing setup allows ten
 seconds). The existing remote Python 3 reader performs the same incremental
 scan, removes inactive history and unused metadata on Fedora, and sends only
 queue-relevant fields. Its compact output remains limited to eight MiB. The
-reader also has its own four-second wall deadline, covering processing as well
+reader also has its own seven-second wall deadline, covering processing as well
 as socket waits, so it stops even if its SSH client disconnects mid-scan. The
 ordinary plugin collection still makes the final status, freshness and exact
 acknowledgement checks.

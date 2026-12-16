@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, stat, symlink, writeFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
+import { WebSocketServer } from "ws";
 import { t3SshRequest } from "#t3code";
 import { REMOTE_SHELL_READER } from "../src/t3code/remote-shell.js";
+import { REMOTE_USAGE_READER } from "../src/t3code/remote-usage.js";
 
 test("remote Python reader filters growing history before SSH and fails closed on invalid snapshots", {
   skip: process.platform === "win32",
@@ -197,4 +201,529 @@ except TimeoutError: print(json.dumps({"deadline": True, "closed": closed, "requ
     child.stdin.end(JSON.stringify({ reader: REMOTE_SHELL_READER }));
   });
   assert.deepEqual(JSON.parse(result), { deadline: true, closed: true, requested: [7] });
+});
+
+test("remote Python reader bounds chunked usage ticket replies at 16 KiB and keeps credential classification", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-ticket-"));
+  let ticketSize = 0;
+  let ticketStatus = 200;
+  let ticketRequests = 0;
+  let upgrades = 0;
+  let wsTickets = 0;
+  const server = createServer((request, response) => {
+    if (request.method === "POST" && request.url === "/api/auth/websocket-ticket") {
+      ticketRequests++;
+      assert.equal(request.headers.authorization, "Bearer fixture-token");
+      if (ticketStatus !== 200) {
+        response.writeHead(ticketStatus, { "content-type": "application/json" });
+        response.end("{}");
+        return;
+      }
+      const base = Buffer.from(JSON.stringify({ ticket: "fixture-ticket" }));
+      const body = Buffer.concat([base, Buffer.alloc(ticketSize - base.length, 0x20)]);
+      response.writeHead(200, { "content-type": "application/json" });
+      response.write(body.subarray(0, 1024));
+      setImmediate(() => response.end(body.subarray(1024)));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  server.on("upgrade", () => {
+    upgrades++;
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const wss = new WebSocketServer({ server });
+  wss.on("connection", (socket, request) => {
+    wsTickets++;
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    assert.equal(url.searchParams.get("wsTicket"), "fixture-ticket");
+    socket.on("message", (raw) => {
+      let frame: { _tag?: string; tag?: string } | undefined;
+      try {
+        frame = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+      if (frame?._tag === "Pong") return;
+      if (frame?.tag !== "server.getConfig") return;
+      socket.send(
+        JSON.stringify({
+          _tag: "Exit",
+          requestId: "1",
+          exit: {
+            _tag: "Success",
+            value: {
+              providers: [
+                {
+                  driver: "codex",
+                  usageLimits: {
+                    windows: [{ id: "primary", kind: "session", usedPercent: 13, windowDurationMins: 300 }],
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      );
+    });
+  });
+  const runtimeRoot = join(root, ".t3", "userdata");
+  await mkdir(runtimeRoot, { recursive: true });
+  await writeFile(
+    join(runtimeRoot, "server-runtime.json"),
+    JSON.stringify({ version: 1, pid: process.pid, origin: `http://127.0.0.1:${address.port}` }),
+  );
+  await writeFile(join(runtimeRoot, "environment-id"), "fixture-environment");
+  const spawn = childProcess.spawn;
+  context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+    assert.equal(command, "/usr/bin/ssh");
+    assert.equal(args.includes("fixture-token"), false);
+    return spawn("/bin/sh", ["-c", args.at(-1)!], {
+      ...options,
+      env: { ...process.env, HOME: root },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+  });
+  syncBuiltinESMExports();
+  const collect = () =>
+    t3SshRequest(
+      "fixture-host",
+      { environmentId: "fixture-environment", token: "fixture-token", usage: true },
+      new AbortController().signal,
+    );
+  try {
+    ticketSize = 16_384;
+    const compact = (await collect()) as { providers: Array<{ driver: string }> };
+    assert.equal(compact.providers[0]?.driver, "codex");
+    assert.equal(ticketRequests, 1);
+    assert.equal(upgrades, 1, "an in-budget reply reaches the socket upgrade");
+    assert.equal(wsTickets, 1);
+
+    ticketSize = 16_385;
+    await assert.rejects(collect(), /T3 SSH unavailable/u);
+    assert.equal(ticketRequests, 2);
+    assert.equal(upgrades, 1, "an over-budget reply never reaches the socket upgrade");
+    assert.equal(wsTickets, 1);
+
+    ticketStatus = 401;
+    await assert.rejects(collect(), /T3 SSH credential rejected/u);
+    assert.equal(upgrades, 1);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    wss.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("remote Python usage deadline stops a streaming ticket reply and closes it", {
+  skip: process.platform === "win32",
+}, async () => {
+  const program = `import json, sys, signal, time, urllib.request
+exec(json.load(sys.stdin)["reader"])
+origin = "http://127.0.0.1:12345"
+closed = False
+requested = []
+class Response:
+ def __enter__(self): return self
+ def __exit__(self, *args):
+  global closed
+  closed = True
+ def read(self, size):
+  while True: time.sleep(0.05)
+class Opener:
+ def open(self, *args, **kwargs): return Response()
+opener = Opener()
+def test_deadline(*args): raise RuntimeError("reader exceeded its own deadline")
+signal.signal(signal.SIGALRM, test_deadline)
+signal.setitimer(signal.ITIMER_REAL, 10)
+# Record the deadline the reader asks for and deliver that same alarm sooner, so the
+# timeout and response close run through a real SIGALRM without a 7 s wait.
+real_setitimer = signal.setitimer
+def setitimer(which, seconds):
+ if seconds <= 0: return real_setitimer(which, seconds)
+ requested.append(seconds)
+ return real_setitimer(which, 0.25)
+signal.setitimer = setitimer
+try: read_usage("fixture-token")
+except TimeoutError: print(json.dumps({"deadline": True, "closed": closed, "requested": requested}))
+`;
+  const result = await new Promise<string>((resolve, reject) => {
+    const child = childProcess.spawn("python3", ["-c", program], {
+      stdio: ["pipe", "pipe", "pipe"],
+      signal: AbortSignal.timeout(12_000),
+    });
+    let output = "";
+    let error = "";
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      error += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => (code === 0 ? resolve(output) : reject(new Error(error))));
+    child.stdin.end(JSON.stringify({ reader: REMOTE_USAGE_READER }));
+  });
+  assert.deepEqual(JSON.parse(result), { deadline: true, closed: true, requested: [7] });
+});
+
+test("T3 SSH setup preserves unrelated configuration and rejects non-object roots", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), "deck-t3-ssh-setup-"));
+  const projectRoot = fileURLToPath(new URL("..", import.meta.url));
+  const script = join(projectRoot, "scripts", "connect-t3-ssh.ts");
+  const stub = join(home, "stub-ssh.mjs");
+  const sshLog = join(home, "ssh.jsonl");
+  await writeFile(
+    stub,
+    [
+      'import childProcess from "node:child_process";',
+      'import { EventEmitter } from "node:events";',
+      'import { appendFileSync } from "node:fs";',
+      'import { syncBuiltinESMExports } from "node:module";',
+      "childProcess.spawn = (command) => {",
+      '  if (command !== "/usr/bin/ssh") throw new Error("Unexpected command");',
+      "  const child = new EventEmitter();",
+      "  child.kill = () => {};",
+      "  child.stdout = new EventEmitter();",
+      "  child.stdin = new EventEmitter();",
+      '  child.stdin.end = (chunk = "") => {',
+      "    const request = JSON.parse(chunk);",
+      '    appendFileSync(process.env.STUB_SSH_LOG, JSON.stringify(request) + "\\n");',
+      "    const response = request.pair",
+      '      ? { environmentId: "paired-environment", token: "paired-fixture-token" }',
+      "      : { schemaVersion: 2, threads: [] };",
+      "    queueMicrotask(() => {",
+      '      child.stdout.emit("data", Buffer.from(JSON.stringify(response)));',
+      '      child.emit("close", 0);',
+      "    });",
+      "  };",
+      "  return child;",
+      "};",
+      "syncBuiltinESMExports();",
+    ].join("\n"),
+  );
+  const run = (args: string[]) =>
+    new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const child = childProcess.spawn(
+        process.execPath,
+        ["--import", import.meta.resolve("tsx"), "--import", pathToFileURL(stub).href, script, ...args],
+        {
+          cwd: projectRoot,
+          env: { ...process.env, HOME: home, STUB_SSH_LOG: sshLog },
+          stdio: "pipe",
+        },
+      );
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, output }));
+    });
+  try {
+    const root = join(home, "Library", "Application Support", "AgentDeck");
+    await mkdir(root, { recursive: true });
+    const configPath = join(root, "t3code.json");
+    const remote = { host: "fixture-host", environmentId: "fixture-environment", token: "remote-fixture" };
+    const preserved = {
+      origin: "http://127.0.0.1:12345",
+      token: "local-fixture-token",
+      future: { nested: { enabled: true } },
+      sibling: "keep",
+    };
+    await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [remote] }), { mode: 0o600 });
+    const result = await run(["new-host"]);
+    assert.equal(result.code, 0, result.output);
+    assert.match(result.output, /T3 Code SSH read-only connection ready/u);
+    assert.doesNotMatch(result.output, /paired-fixture-token|local-fixture-token|remote-fixture/u);
+    const saved = await readFile(configPath, "utf8");
+    assert.deepEqual(JSON.parse(saved), {
+      ...preserved,
+      sshConnections: [
+        remote,
+        { host: "new-host", environmentId: "paired-environment", token: "paired-fixture-token" },
+      ],
+    });
+    assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+    assert.ok((await readFile(sshLog, "utf8")).trim().length > 0);
+
+    for (const original of ["null", '[{"marker":"private-root-fixture"}]', '"private-root-fixture"']) {
+      await writeFile(configPath, original, { mode: 0o600 });
+      const invalid = await run(["new-host"]);
+      assert.equal(invalid.code, 1, `${original}: ${invalid.output}`);
+      assert.doesNotMatch(invalid.output, /private-root-fixture/u);
+      assert.equal(await readFile(configPath, "utf8"), original);
+      assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("remote Python runtime validation rejects unsafe files and invalid PIDs before probing or HTTP", {
+  skip: process.platform === "win32",
+  timeout: 20_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-python-runtime-"));
+  const runtimeRoot = join(root, ".t3", "userdata");
+  await mkdir(runtimeRoot, { recursive: true });
+  const runtimePath = join(runtimeRoot, "server-runtime.json");
+  const markerPath = join(root, "probe.log");
+  await writeFile(join(runtimeRoot, "environment-id"), "fixture-environment");
+  await writeFile(
+    join(root, "sitecustomize.py"),
+    `import json, os
+marker = os.environ.get("T3_PY_PROBE_MARKER")
+if marker:
+    real_kill = os.kill
+    def record_kill(pid, signal):
+        with open(marker, "a") as file:
+            file.write(json.dumps([pid, signal]) + "\\n")
+        return real_kill(pid, signal)
+    os.kill = record_kill
+if os.environ.get("T3_PY_FAKE_UID"):
+    os.getuid = lambda: int(os.environ["T3_PY_FAKE_UID"])
+`,
+  );
+  let requests = 0;
+  const server = createServer((_request, response) => {
+    requests++;
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  let fakeUid: number | undefined;
+  const spawn = childProcess.spawn;
+  context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+    assert.equal(command, "/usr/bin/ssh");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: root,
+      PYTHONPATH: root,
+      PYTHONDONTWRITEBYTECODE: "1",
+      T3_PY_PROBE_MARKER: markerPath,
+    };
+    if (fakeUid !== undefined) env.T3_PY_FAKE_UID = String(fakeUid);
+    return spawn("/bin/sh", ["-c", args.at(-1)!], {
+      ...options,
+      env,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+  });
+  syncBuiltinESMExports();
+  const probes = async () => {
+    const raw = await readFile(markerPath, "utf8").catch(() => "");
+    return raw
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as [unknown, unknown]);
+  };
+  const writeRuntime = async (value: unknown) => {
+    await rm(runtimePath, { recursive: true, force: true });
+    await writeFile(runtimePath, JSON.stringify(value));
+  };
+  const collect = () =>
+    t3SshRequest(
+      "fixture-host",
+      { environmentId: "fixture-environment", token: "fixture-token" },
+      new AbortController().signal,
+    );
+  const rejectsBeforeIO = async () => {
+    await rm(markerPath, { force: true });
+    const beforeRequests = requests;
+    await assert.rejects(collect(), /T3 SSH unavailable/u);
+    assert.deepEqual(await probes(), []);
+    assert.equal(requests, beforeRequests);
+  };
+  const realUid = process.getuid!();
+  try {
+    const symlinkTarget = join(root, "target-runtime.json");
+    await writeFile(symlinkTarget, JSON.stringify({ version: 1, origin, pid: process.pid }));
+    await rm(runtimePath, { recursive: true, force: true });
+    await symlink(symlinkTarget, runtimePath);
+    await rejectsBeforeIO();
+
+    await writeRuntime({ version: 1, origin, pid: process.pid, pad: "x".repeat(20_000) });
+    await rejectsBeforeIO();
+
+    await rm(runtimePath, { recursive: true, force: true });
+    await mkdir(runtimePath);
+    await rejectsBeforeIO();
+
+    await rm(runtimePath, { recursive: true, force: true });
+    childProcess.execFileSync("/usr/bin/mkfifo", [runtimePath]);
+    await rejectsBeforeIO();
+
+    await writeRuntime({ version: 1, origin, pid: process.pid });
+    fakeUid = realUid === 0 ? 1 : realUid + 1;
+    await rejectsBeforeIO();
+    fakeUid = undefined;
+
+    for (const pid of [0, -1, true, "123", 1.5, 2_147_483_648]) {
+      await writeRuntime({ version: 1, origin, pid });
+      await rejectsBeforeIO();
+    }
+
+    await writeRuntime({ version: 1, origin, pid: process.pid });
+    await rm(markerPath, { force: true });
+    const beforeRequests = requests;
+    const result = (await collect()) as { schemaVersion: number; threads: unknown[] };
+    assert.equal(result.schemaVersion, 2);
+    assert.deepEqual(result.threads, []);
+    assert.deepEqual(await probes(), [[process.pid, 0]]);
+    assert.equal(requests, beforeRequests + 1);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("SSH request reports the embedded remote deadline as TimeoutError", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-ssh-deadline-"));
+  const runtimeRoot = join(root, ".t3", "userdata");
+  const siteDir = join(root, "python");
+  await mkdir(runtimeRoot, { recursive: true });
+  await mkdir(siteDir, { recursive: true });
+  await writeFile(
+    join(siteDir, "sitecustomize.py"),
+    [
+      "import signal",
+      "_original = signal.setitimer",
+      "def _setitimer(which, seconds, interval=0.0):",
+      " if which == signal.ITIMER_REAL and seconds > 0.25: seconds = 0.25",
+      " return _original(which, seconds, interval)",
+      "signal.setitimer = _setitimer",
+      "",
+    ].join("\n"),
+  );
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.write(" ");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  await writeFile(
+    join(runtimeRoot, "server-runtime.json"),
+    JSON.stringify({ version: 1, pid: process.pid, origin: `http://127.0.0.1:${address.port}` }),
+  );
+  await writeFile(join(runtimeRoot, "environment-id"), "fixture-environment");
+  const spawn = childProcess.spawn;
+  let spawned = 0;
+  context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+    assert.equal(command, "/usr/bin/ssh");
+    assert.equal(args.includes("fixture-token"), false);
+    spawned++;
+    // Run the actual remote program against an isolated runtime and HTTP fixture.
+    return spawn("/bin/sh", ["-c", args.at(-1)!], {
+      ...options,
+      env: { ...process.env, HOME: root, PYTHONPATH: siteDir },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      t3SshRequest(
+        "fixture-host",
+        { environmentId: "fixture-environment", token: "fixture-token" },
+        new AbortController().signal,
+      ),
+      (error: unknown) => error instanceof Error && error.name === "TimeoutError",
+    );
+    assert.equal(spawned, 1);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("SSH requests accept the size ceiling and stop once when output exceeds it", async (context) => {
+  const limit = 8 * 1024 * 1024;
+  const emptyPayload = JSON.stringify({ data: "" });
+  const dataLength = limit - Buffer.byteLength(emptyPayload);
+  const boundaryPayload = JSON.stringify({ data: "x".repeat(dataLength) });
+  assert.equal(Buffer.byteLength(boundaryPayload), limit);
+
+  class FakeInputStream extends EventEmitter {
+    end(_data?: string) {}
+  }
+  class FakeOutputStream extends EventEmitter {
+    destroyed = false;
+    destroy() {
+      this.destroyed = true;
+      this.removeAllListeners("data");
+      this.emit("close");
+    }
+  }
+  class FakeChild extends EventEmitter {
+    readonly stdin = new FakeInputStream();
+    readonly stdout = new FakeOutputStream();
+    kills = 0;
+    kill() {
+      this.kills += 1;
+      return true;
+    }
+  }
+
+  const children: FakeChild[] = [];
+  context.mock.method(childProcess, "spawn", () => {
+    const child = new FakeChild();
+    children.push(child);
+    return child as unknown as ReturnType<typeof childProcess.spawn>;
+  });
+  syncBuiltinESMExports();
+  try {
+    const request = () =>
+      t3SshRequest(
+        "fixture-host",
+        { environmentId: "fixture-environment", token: "fixture-token" },
+        new AbortController().signal,
+      );
+
+    const boundary = request();
+    const boundaryChild = children[0]!;
+    boundaryChild.stdout.emit("data", Buffer.from(boundaryPayload));
+    boundaryChild.emit("close", 0);
+    const parsed = (await boundary) as { data: string };
+    assert.equal(parsed.data.length, dataLength);
+    assert.equal(boundaryChild.kills, 0);
+
+    const oversized = request();
+    const oversizedChild = children[1]!;
+    oversizedChild.stdout.emit("data", Buffer.alloc(limit + 1));
+    await assert.rejects(oversized, /T3 SSH response too large/u);
+    oversizedChild.stdout.emit("data", Buffer.from("additional"));
+    oversizedChild.emit("close", 0);
+    assert.equal(oversizedChild.kills, 1);
+    assert.equal(oversizedChild.stdout.destroyed, true);
+    assert.equal(oversizedChild.stdout.listenerCount("data"), 0);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });

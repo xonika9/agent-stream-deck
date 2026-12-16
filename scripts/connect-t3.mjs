@@ -1,11 +1,35 @@
 import { constants } from "node:fs";
-import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { mkdir, open, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { t3StateRoot, withT3ConfigLock } from "./t3-config-lock.mjs";
 
 const TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]{1,8192}={0,2}$/u;
+const SHELL_PATH = "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1";
+const MAX_STDIN_BYTES = 16 * 1024;
 const REQUIRED_SCOPE = "orchestration:read";
+const MAX_RUNTIME_BYTES = 16_384;
+const MAX_PID = 2_147_483_647;
+
+async function readRuntime(path) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.uid !== process.getuid() || info.size > MAX_RUNTIME_BYTES)
+      throw new Error("A running local T3 Code server is required.");
+    const buffer = Buffer.alloc(MAX_RUNTIME_BYTES + 1);
+    let length = 0;
+    while (length <= MAX_RUNTIME_BYTES) {
+      const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length > MAX_RUNTIME_BYTES) throw new Error("A running local T3 Code server is required.");
+    return JSON.parse(buffer.subarray(0, length).toString("utf8"));
+  } finally {
+    await file.close();
+  }
+}
 
 function isReadOnlyScopes(scopes) {
   return Array.isArray(scopes) && scopes.length === 1 && scopes[0] === REQUIRED_SCOPE;
@@ -88,16 +112,25 @@ async function resolveToken(origin, input) {
 async function connect() {
   // A session or pairing credential arrives through stdin, never argv, logs, or Stream Deck global settings.
   if (process.platform !== "darwin") throw new Error("T3 Code task collection is currently supported on macOS.");
-  let input = "";
+  const chunks = [];
+  let inputBytes = 0;
   for await (const chunk of process.stdin) {
-    input += chunk;
-    if (input.length > 8192) throw new Error("Token input is too large.");
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    inputBytes += bytes.length;
+    if (inputBytes > MAX_STDIN_BYTES) throw new Error("Token input is too large.");
+    chunks.push(bytes);
   }
-  const credentialInput = parseStdin(input);
-  const runtime = JSON.parse(await readFile(join(homedir(), ".t3", "userdata", "server-runtime.json"), "utf8"));
+  const credentialInput = parseStdin(Buffer.concat(chunks, inputBytes).toString("utf8"));
+  const runtime = await readRuntime(join(homedir(), ".t3", "userdata", "server-runtime.json"));
+  if (!runtime || typeof runtime !== "object" || Array.isArray(runtime))
+    throw new Error("A running local T3 Code server is required.");
   const url = new URL(runtime.origin);
   if (
     runtime.version !== 1 ||
+    typeof runtime.pid !== "number" ||
+    !Number.isSafeInteger(runtime.pid) ||
+    runtime.pid <= 0 ||
+    runtime.pid > MAX_PID ||
     url.protocol !== "http:" ||
     !["127.0.0.1", "[::1]"].includes(url.hostname) ||
     url.origin !== runtime.origin
@@ -105,7 +138,7 @@ async function connect() {
     throw new Error("A running local T3 Code server is required.");
   process.kill(runtime.pid, 0);
   const token = await resolveToken(url.origin, credentialInput);
-  const response = await fetch(`${url.origin}/api/orchestration/shell`, {
+  const response = await fetch(`${url.origin}${SHELL_PATH}`, {
     headers: { authorization: `Bearer ${token}`, "x-t3-orchestration-protocol": "2" },
     redirect: "error",
     signal: AbortSignal.timeout(4000),
@@ -115,21 +148,23 @@ async function connect() {
   const root = t3StateRoot();
   await mkdir(root, { recursive: true, mode: 0o700 });
   const path = join(root, "t3code.json");
-  let sshConnections;
+  let config = {};
   try {
     const existing = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       const info = await existing.stat();
       if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0 || info.size > 16384)
         throw new Error("Unprotected configuration");
-      sshConnections = JSON.parse(await existing.readFile("utf8")).sshConnections;
+      const parsed = JSON.parse(await existing.readFile("utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid configuration");
+      config = parsed;
     } finally {
       await existing.close();
     }
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  const contents = `${JSON.stringify({ origin: url.origin, token, sshConnections })}\n`;
+  const contents = `${JSON.stringify({ ...config, origin: url.origin, token })}\n`;
   if (Buffer.byteLength(contents) > 16384) throw new Error("Configuration too large");
   const temporary = `${path}.${process.pid}.tmp`;
   const file = await open(

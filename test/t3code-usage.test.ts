@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { WebSocketServer } from "ws";
 import { T3UsageReader, t3SshRequest } from "#t3code";
@@ -16,7 +18,7 @@ async function loadSample(): Promise<unknown> {
   return JSON.parse(await readFile(FIXTURE_URL, "utf8"));
 }
 
-type TicketMode = "ok" | "unauthorized" | "hang" | "redirect";
+type TicketMode = "ok" | "unauthorized" | "hang" | "redirect" | "padded";
 type WsMode =
   | "sample"
   | "ping-then-sample"
@@ -31,6 +33,7 @@ type UsageServer = {
   origin: string;
   state: {
     ticketMode: TicketMode;
+    ticketSize: number;
     wsMode: WsMode;
     ticketRequests: number;
     configRequests: number;
@@ -46,6 +49,7 @@ type UsageServer = {
 async function startUsageServer(sample: unknown): Promise<UsageServer> {
   const state = {
     ticketMode: "ok" as TicketMode,
+    ticketSize: 0,
     wsMode: "sample" as WsMode,
     ticketRequests: 0,
     configRequests: 0,
@@ -75,6 +79,14 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
         res.writeHead(302, { location: `${redirectOrigin}/elsewhere` });
         res.end();
       } else if (state.ticketMode === "hang") {
+      } else if (state.ticketMode === "padded") {
+        const base = Buffer.from(
+          JSON.stringify({ ticket: "fixture-ticket", expiresAt: new Date(Date.now() + 60_000).toISOString() }),
+        );
+        const body = Buffer.concat([base, Buffer.alloc(state.ticketSize - base.length, 0x20)]);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.write(body.subarray(0, 1024));
+        setImmediate(() => res.end(body.subarray(1024)));
       } else {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ticket: "fixture-ticket", expiresAt: new Date(Date.now() + 60_000).toISOString() }));
@@ -546,6 +558,36 @@ test("T3 usage reader does not follow a ticket redirect", {
   }
 });
 
+test("T3 usage reader bounds chunked ticket replies at 16 KiB", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async () => {
+  const usage = await startUsageServer(await loadSample());
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-ticket-"));
+  const logs: string[] = [];
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, usage.origin);
+    const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+    usage.state.ticketMode = "padded";
+    usage.state.ticketSize = 16_384;
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    assert.equal(usage.state.ticketRequests, 1);
+    assert.equal(usage.state.wsTickets.length, 1, "an in-budget reply reaches the socket upgrade");
+    assert.deepEqual(logs, []);
+
+    usage.state.ticketSize = 16_385;
+    await reader.refresh();
+    assert.equal(reader.health.state, "degraded");
+    assert.equal(usage.state.ticketRequests, 2);
+    assert.equal(usage.state.wsTickets.length, 1, "an over-budget reply never reaches the socket upgrade");
+    assert.deepEqual(logs, ["T3 usage connection unavailable: response is unsupported or too large."]);
+    secretFree(logs);
+  } finally {
+    await usage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("T3 usage reader coalesces a poll while one is pending", {
   skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
 }, async () => {
@@ -586,6 +628,101 @@ test("T3 usage reader yields an empty snapshot for an unavailable provider", {
     assert.equal(reader.snapshots["t3-opencode"], undefined);
   } finally {
     await usage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader applies the saved SSH entry limit, first-valid uniqueness and per-entry validation", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  const local = await startUsageServer(await loadSample());
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-admission-"));
+  const logs: string[] = [];
+  const calls: { host: string; environmentId: string }[] = [];
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, local.origin);
+    const connection = (host: string, environmentId: string) => ({ host, environmentId, token: "fixture-token" });
+    context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+      assert.equal(command, "/usr/bin/ssh");
+      const child = new EventEmitter() as EventEmitter & { stdin: PassThrough; stdout: PassThrough; kill: () => void };
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.kill = () => {};
+      child.stdin.on("finish", () => {
+        const input = JSON.parse(child.stdin.read().toString()) as { host: string; environmentId: string };
+        calls.push({ host: args.at(-2)!, environmentId: input.environmentId });
+        child.stdout.end(
+          JSON.stringify({
+            providers: [
+              {
+                driver: "codex",
+                usageLimits: {
+                  checkedAt: "2026-11-13T01:39:13.318Z",
+                  windows: [{ id: "primary", kind: "session", usedPercent: 13, windowDurationMins: 300 }],
+                },
+              },
+            ],
+          }),
+        );
+        child.emit("close", 0);
+      });
+      options.signal.addEventListener("abort", () => child.emit("error", new Error("aborted")));
+      return child;
+    });
+    syncBuiltinESMExports();
+    const poll = async (sshConnections: unknown[]) => {
+      await writeFile(configPath, JSON.stringify({ origin: local.origin, token: "fixture-token", sshConnections }), {
+        mode: 0o600,
+      });
+      calls.length = 0;
+      const localBefore = local.state.ticketRequests;
+      const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+      await reader.refresh();
+      assert.equal(local.state.ticketRequests, localBefore + 1, "local usage polling continues");
+      assert.equal(reader.health.state, "ready");
+      return [...calls];
+    };
+
+    const excess = await poll(
+      Array.from({ length: 9 }, (_, index) => connection(`fixture-${index}`, `remote-${index}`)),
+    );
+    assert.deepEqual(excess, [], "nine saved entries admit no SSH environment");
+
+    const duplicates = await poll([
+      connection("first-host", "remote"),
+      connection("duplicate-host", "remote"),
+      connection("other-host", "other"),
+    ]);
+    assert.deepEqual(
+      duplicates.sort((a, b) => a.host.localeCompare(b.host)),
+      [
+        { host: "first-host", environmentId: "remote" },
+        { host: "other-host", environmentId: "other" },
+      ],
+    );
+
+    const mixed = await poll([
+      connection("-invalid", "remote"),
+      connection("first-host", "remote"),
+      connection("duplicate-host", "remote"),
+      connection("other-host", "other"),
+    ]);
+    assert.deepEqual(
+      mixed.sort((a, b) => a.host.localeCompare(b.host)),
+      [
+        { host: "first-host", environmentId: "remote" },
+        { host: "other-host", environmentId: "other" },
+      ],
+    );
+    assert.equal(
+      logs.some((line) => /fixture-|duplicate-host|first-host|other-host|-invalid|fixture-token/u.test(line)),
+      false,
+      "saved SSH aliases and credentials never reach logs",
+    );
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    await local.close();
     await rm(root, { recursive: true, force: true });
   }
 });

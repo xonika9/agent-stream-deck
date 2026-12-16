@@ -5,11 +5,12 @@ import { syncBuiltinESMExports } from "node:module";
 import { PassThrough } from "node:stream";
 import { setImmediate as yieldIO } from "node:timers/promises";
 import { createServer } from "node:http";
-import { mkdtemp, writeFile, rm, chmod } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, chmod, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { T3CodeSource } from "#t3code";
+import { validateLocalRuntime } from "../src/t3code/source.js";
 import type { CodexHost } from "#agents";
 
 const host: CodexHost = { hostId: "local", hostName: "Mac", platform: "darwin" };
@@ -389,7 +390,10 @@ async function t3Fixture(context: TestContext) {
       });
       for (const watcher of watchers) watcher();
     });
-    options.signal.addEventListener("abort", () => child.emit("error", new Error("aborted")));
+    options.signal.addEventListener("abort", () => {
+      child.emit("close", null, "SIGTERM");
+      child.emit("error", new Error("aborted"));
+    });
     return child;
   });
   syncBuiltinESMExports();
@@ -523,8 +527,8 @@ test("T3 keeps the verified remote tasks through one SSH deadline, recovers, and
     const remote = source.slots.find((slot) => slot.threadKey === "ssh:remote:task")!;
     context.mock.timers.tick(5000);
     await source.refresh();
-    await waitJob(2);
-    deadlines.at(-1)!.abort(new DOMException("Request deadline", "TimeoutError"));
+    // The remote reader's own deadline exits with its dedicated status, which counts as a timeout.
+    (await waitJob(2)).finish({}, 4);
     await wait(() => source.health.state === "degraded");
     assert.equal(
       source.slots.find((slot) => slot.threadKey === "ssh:remote:task"),
@@ -579,6 +583,43 @@ test("T3 keeps local tasks through one HTTP deadline and clears them on the next
     await source.refresh();
     await wait(() => source.slots.length === 0);
     assert.equal(source.health.state, "degraded");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("T3 clears only the affected SSH environment immediately on auth rejection and malformed replies", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"] });
+  const fixture = await t3Fixture(context);
+  const { source, wait, waitJob } = fixture;
+  try {
+    source.syncDemand("All", host, false);
+    (await waitJob(1)).finish(shell("task", "Remote"));
+    await wait(() => source.health.state === "ready");
+    context.mock.timers.tick(5000);
+    await source.refresh();
+    (await waitJob(2)).finish({}, 3);
+    await wait(() => source.health.state === "degraded");
+    assert.deepEqual(
+      source.slots.map((slot) => slot.threadKey),
+      ["local"],
+      "an auth rejection clears the SSH environment on its first failure",
+    );
+    context.mock.timers.tick(5000);
+    await source.refresh();
+    (await waitJob(3)).finish(shell("task", "Recovered"));
+    await wait(() => source.health.state === "ready");
+    context.mock.timers.tick(5000);
+    await source.refresh();
+    (await waitJob(4)).finish("not a shell object");
+    await wait(() => source.health.state === "degraded");
+    assert.deepEqual(
+      source.slots.map((slot) => slot.threadKey),
+      ["local"],
+      "a malformed reply clears the SSH environment on its first failure",
+    );
   } finally {
     await fixture.close();
   }
@@ -807,6 +848,52 @@ test("T3 admits eight SSH environments concurrently and rejects excess and dupli
     assert.deepEqual([...source.slots], []);
     assert.equal(source.health.state, "degraded");
     assert.equal(fixture.jobs.length, 10);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("T3 admits valid saved SSH siblings after malformed, duplicate and excess entries while local keeps reading", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"] });
+  const fixture = await t3Fixture(context);
+  const { source, wait, waitJob, config, save, local } = fixture;
+  try {
+    config.sshConnections = Array.from({ length: 9 }, (_, index) => ({
+      host: `fixture-${index}`,
+      environmentId: `remote-${index}`,
+      token: "fixture-token",
+    }));
+    await save();
+    source.syncDemand("All", host, false);
+    await source.refresh();
+    await wait(() => source.slots.some((slot) => slot.threadKey === "local"));
+    assert.ok(local.requests > 0);
+    assert.equal(fixture.jobs.length, 0, "nine saved entries admit no SSH environment");
+    assert.equal(source.health.state, "degraded");
+    assert.deepEqual(
+      source.slots.map((slot) => slot.threadKey),
+      ["local"],
+    );
+
+    config.sshConnections = [
+      { host: "-invalid", environmentId: "remote", token: "fixture-token" },
+      { host: "first-host", environmentId: "remote", token: "fixture-token" },
+      { host: "duplicate-host", environmentId: "remote", token: "fixture-token" },
+      { host: "other-host", environmentId: "other", token: "fixture-token" },
+    ];
+    await save();
+    await source.refresh();
+    const first = await waitJob(1);
+    const second = await waitJob(2);
+    assert.deepEqual(fixture.jobs.map((job) => job.input.host).sort(), ["first-host", "other-host"]);
+    assert.deepEqual(fixture.jobs.map((job) => job.input.environmentId).sort(), ["other", "remote"]);
+    first.finish(shell("task", "First"));
+    second.finish(shell("task", "Other"));
+    await wait(() => source.slots.some((slot) => slot.title === "First"));
+    assert.equal(source.health.state, "degraded");
+    assert.ok(local.requests >= 2, "local reads continue for invalid saved SSH configuration");
   } finally {
     await fixture.close();
   }
@@ -1226,5 +1313,169 @@ test("T3 starts on demand using caller cadence without registering another repea
     assert.equal(clock.mock.calls.length, 0, "T3 must reuse the caller's existing cadence to preserve the wake budget");
   } finally {
     await fixture.close();
+  }
+});
+
+test("T3 runtime validation rejects unsafe files and invalid PIDs before probing", {
+  skip: process.platform === "win32",
+  timeout: 10_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-runtime-"));
+  const origin = "http://127.0.0.1:3773";
+  const runtimePath = join(root, "server-runtime.json");
+  const config = { origin, token: "fixture-token" };
+  const realUid = process.getuid!();
+  let uid = realUid;
+  const probes: number[] = [];
+  context.mock.method(process as { getuid: () => number }, "getuid", () => uid);
+  context.mock.method(process, "kill", (pid: number) => {
+    probes.push(pid);
+  });
+  const writeRuntime = async (value: unknown) => {
+    await rm(runtimePath, { recursive: true, force: true });
+    await writeFile(runtimePath, JSON.stringify(value));
+  };
+  try {
+    await writeRuntime({ version: 1, origin, pid: process.pid });
+    assert.deepEqual(await validateLocalRuntime(config, runtimePath), {
+      origin,
+      token: "fixture-token",
+      pid: process.pid,
+    });
+    assert.deepEqual(probes, [process.pid]);
+
+    const symlinkTarget = join(root, "target-runtime.json");
+    await writeFile(symlinkTarget, JSON.stringify({ version: 1, origin, pid: process.pid }));
+    await rm(runtimePath, { recursive: true, force: true });
+    await symlink(symlinkTarget, runtimePath);
+    await assert.rejects(validateLocalRuntime(config, runtimePath));
+
+    await writeRuntime({ version: 1, origin, pid: process.pid, pad: "x".repeat(20_000) });
+    await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
+
+    await rm(runtimePath, { recursive: true, force: true });
+    await mkdir(runtimePath);
+    await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
+
+    await rm(runtimePath, { recursive: true, force: true });
+    childProcess.execFileSync("/usr/bin/mkfifo", [runtimePath]);
+    await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
+
+    await writeRuntime({ version: 1, origin, pid: process.pid });
+    uid = realUid === 0 ? 1 : realUid + 1;
+    await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
+    uid = realUid;
+
+    for (const pid of [0, -1, true, "123", 1.5, 2_147_483_648]) {
+      await writeRuntime({ version: 1, origin, pid });
+      await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
+    }
+    assert.deepEqual(probes, [process.pid], "invalid runtime inputs must not reach a process probe");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 local source rejects invalid runtime inputs before HTTP or probing and reads a valid fixture", {
+  skip: process.platform === "win32",
+  timeout: 10_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-runtime-source-"));
+  const origin = "http://127.0.0.1:3773";
+  const configPath = join(root, "config.json");
+  const runtimePath = join(root, "runtime.json");
+  await writeFile(configPath, JSON.stringify({ origin, token: "fixture-token" }), { mode: 0o600 });
+  const realUid = process.getuid!();
+  let uid = realUid;
+  let requests = 0;
+  const probes: number[] = [];
+  context.mock.method(process as { getuid: () => number }, "getuid", () => uid);
+  context.mock.method(process, "kill", (pid: number) => {
+    probes.push(pid);
+  });
+  context.mock.method(globalThis, "fetch", async () => {
+    requests++;
+    return Response.json(shell("local", "Local"));
+  });
+  const sources: T3CodeSource[] = [];
+  const waitForState = (source: T3CodeSource, state: string) =>
+    new Promise<void>((resolve) => {
+      const unsubscribe = source.subscribe(() => {
+        if (source.health.state === state) {
+          unsubscribe();
+          resolve();
+        }
+      });
+      if (source.health.state === state) {
+        unsubscribe();
+        resolve();
+      }
+    });
+  const createSource = () => {
+    const source = new T3CodeSource(() => {}, {
+      configPath,
+      runtimePath,
+      foreground: async () => {},
+    });
+    sources.push(source);
+    return source;
+  };
+  const writeRuntime = async (value: unknown) => {
+    await rm(runtimePath, { recursive: true, force: true });
+    await writeFile(runtimePath, JSON.stringify(value));
+  };
+  const rejectsBeforeIO = async () => {
+    const beforeProbes = probes.length;
+    const beforeRequests = requests;
+    const source = createSource();
+    const degraded = waitForState(source, "degraded");
+    source.syncDemand("T3 Code", host, false);
+    await degraded;
+    assert.equal(source.health.state, "degraded");
+    assert.equal(probes.length, beforeProbes);
+    assert.equal(requests, beforeRequests);
+  };
+  try {
+    const symlinkTarget = join(root, "target-runtime.json");
+    await writeFile(symlinkTarget, JSON.stringify({ version: 1, origin, pid: process.pid }));
+    await rm(runtimePath, { recursive: true, force: true });
+    await symlink(symlinkTarget, runtimePath);
+    await rejectsBeforeIO();
+
+    await writeRuntime({ version: 1, origin, pid: process.pid, pad: "x".repeat(20_000) });
+    await rejectsBeforeIO();
+
+    await rm(runtimePath, { recursive: true, force: true });
+    await mkdir(runtimePath);
+    await rejectsBeforeIO();
+
+    await rm(runtimePath, { recursive: true, force: true });
+    childProcess.execFileSync("/usr/bin/mkfifo", [runtimePath]);
+    await rejectsBeforeIO();
+
+    await writeRuntime({ version: 1, origin, pid: process.pid });
+    uid = realUid === 0 ? 1 : realUid + 1;
+    await rejectsBeforeIO();
+    uid = realUid;
+
+    for (const pid of [0, -1, true, "123", 1.5, 2_147_483_648]) {
+      await writeRuntime({ version: 1, origin, pid });
+      await rejectsBeforeIO();
+    }
+
+    await writeRuntime({ version: 1, origin, pid: process.pid });
+    const valid = createSource();
+    const ready = waitForState(valid, "ready");
+    valid.syncDemand("T3 Code", host, false);
+    await ready;
+    assert.deepEqual(probes, [process.pid]);
+    assert.equal(requests, 1);
+    assert.deepEqual(
+      valid.slots.map((slot) => [slot.threadKey, slot.title]),
+      [["local", "Local"]],
+    );
+  } finally {
+    for (const source of sources) source.stop();
+    await rm(root, { recursive: true, force: true });
   }
 });

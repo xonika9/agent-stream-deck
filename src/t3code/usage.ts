@@ -8,10 +8,11 @@ import {
   type LocalConnection,
   type LocalConnectionOptions,
 } from "./source.js";
-import { t3SshRequest, validateSshConnection } from "./ssh.js";
+import { readSavedSshConnections, type T3SshConnection, t3SshRequest } from "./ssh.js";
 
 const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_TICKET_BYTES = 16 * 1024;
 const FRESH_MS = 5 * 60_000;
 
 export type T3UsageProvider = "t3-codex" | "t3-claude" | "t3-opencode" | "t3-antigravity";
@@ -102,10 +103,10 @@ export class T3UsageReader {
    * provider. They are account limits, so any environment signed in to the same account reports them.
    */
   private async pollRemote(): Promise<T3UsageSnapshots> {
-    let connections: unknown[] = [];
+    let connections: T3SshConnection[] = [];
     try {
       const config = await readPrivateConfig(this.options.configPath ?? defaultT3ConfigPath());
-      if (Array.isArray(config.sshConnections)) connections = config.sshConnections.slice(0, 8);
+      connections = readSavedSshConnections(config.sshConnections).entries.map(({ connection }) => connection);
     } catch {
       // Without a readable private configuration there are no saved SSH environments to ask.
     }
@@ -114,9 +115,8 @@ export class T3UsageReader {
       return this.remoteSnapshots;
     }
     const results = await Promise.all(
-      connections.map(async (value) => {
+      connections.map(async (connection) => {
         try {
-          const connection = validateSshConnection(value);
           const config = await t3SshRequest(
             connection.host,
             { ...connection, usage: true },
@@ -165,8 +165,9 @@ export class T3UsageReader {
     if (!response.ok) throw new Error("Ticket request failed");
     let body: unknown;
     try {
-      body = await response.json();
-    } catch {
+      body = await readBoundedJson(response, MAX_TICKET_BYTES);
+    } catch (error) {
+      if (isTimeout(error)) throw timeoutError();
       throw new Error("Ticket request failed");
     }
     if (!body || typeof body !== "object" || typeof (body as { ticket?: unknown }).ticket !== "string")
@@ -293,6 +294,28 @@ export class T3UsageReader {
 
 class T3UsageCredentialError extends Error {
   override name = "T3UsageCredentialError";
+}
+
+async function readBoundedJson(response: Response, limit: number): Promise<unknown> {
+  if (!response.body) throw new Error("Empty ticket response");
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) throw new Error("Ticket response too large");
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
 }
 
 function timeoutError(): Error {

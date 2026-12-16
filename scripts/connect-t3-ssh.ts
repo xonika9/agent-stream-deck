@@ -25,7 +25,9 @@ async function connect() {
       const info = await file.stat();
       if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.size > 16384)
         throw new Error("Unprotected configuration");
-      config = JSON.parse(await file.readFile("utf8"));
+      const parsed: unknown = JSON.parse(await file.readFile("utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid configuration");
+      config = parsed as Record<string, unknown>;
     } finally {
       await file.close();
     }
