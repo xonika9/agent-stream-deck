@@ -398,7 +398,8 @@ async function t3Fixture(context: TestContext) {
   });
   syncBuiltinESMExports();
   const opened: (string | undefined)[] = [];
-  const source = new T3CodeSource(() => {}, {
+  const logs: string[] = [];
+  const source = new T3CodeSource((message) => logs.push(message), {
     configPath,
     runtimePath,
     foreground: async (threadUrl) => {
@@ -431,6 +432,7 @@ async function t3Fixture(context: TestContext) {
     });
   return {
     source,
+    logs,
     opened,
     config,
     save,
@@ -730,6 +732,63 @@ test("T3 keeps an opened thread's result until it is read, settled or pressed", 
   }
 });
 
+test("T3 requires a valid positive visit timestamp to retain old terminal results", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const start = 1_000_000;
+  context.mock.timers.enable({ apis: ["Date"], now: start });
+  const fixture = await t3Fixture(context);
+  const { source, wait, waitJob } = fixture;
+  const at = (offset: number) => new Date(start + offset).toISOString();
+  const terminal = at(-600_000);
+  const thread = (id: string, status: string, extra = {}) => ({
+    id,
+    title: id,
+    status,
+    latestRunCompletedAt: terminal,
+    ...extra,
+  });
+  const statuses = async (threads: unknown[]) => {
+    fixture.local.payload = {
+      schemaVersion: 2,
+      threads: [...threads, { id: "marker", title: "m", status: "running" }],
+    };
+    const before = source.slots.find((slot) => slot.threadKey === "marker");
+    await source.refresh();
+    const marker = () => source.slots.find((slot) => slot.threadKey === "marker");
+    await wait(() => marker() !== undefined && marker() !== before);
+    return source.slots.filter((slot) => slot.threadKey !== "marker").map((slot) => [slot.threadKey, slot.status]);
+  };
+  try {
+    source.syncDemand("T3 Code", host, false);
+    await waitJob(1);
+    assert.deepEqual(
+      await statuses([
+        thread("completed-missing", "completed"),
+        thread("failed-missing", "failed"),
+        thread("completed-invalid", "completed", { lastVisitedAt: "not-a-date" }),
+        thread("failed-invalid", "failed", { lastVisitedAt: "not-a-date" }),
+        thread("completed-zero", "completed", { lastVisitedAt: "1970-01-01T00:00:00.000Z" }),
+        thread("failed-zero", "failed", { lastVisitedAt: "1970-01-01T00:00:00.000Z" }),
+        thread("completed-earlier", "completed", { lastVisitedAt: at(-700_000) }),
+        thread("failed-earlier", "failed", { lastVisitedAt: at(-700_000) }),
+        thread("completed-later", "completed", { lastVisitedAt: at(-500_000) }),
+        thread("failed-later", "failed", { lastVisitedAt: at(-500_000) }),
+        thread("completed-recent", "completed", { latestRunCompletedAt: at(-60_000) }),
+        thread("failed-recent", "failed", { latestRunCompletedAt: at(-60_000), lastVisitedAt: "not-a-date" }),
+      ]),
+      [
+        ["completed-earlier", "unread"],
+        ["failed-earlier", "error"],
+        ["completed-recent", "unread"],
+        ["failed-recent", "error"],
+      ],
+    );
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("T3 replacement, removal, disable and stop retire only their own pending generations", {
   skip: process.platform === "win32",
 }, async (context) => {
@@ -794,6 +853,111 @@ test("T3 replacement, removal, disable and stop retire only their own pending ge
     await wait(() => source.slots.some((slot) => slot.title === "Restarted"));
     assert.equal(
       source.slots.some((slot) => slot.title === "Disabled" || slot.title === "Stopped"),
+      false,
+    );
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("T3 keeps SSH ordinal labels and failure logs aligned across reorder and removal", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"] });
+  const fixture = await t3Fixture(context);
+  const { source, logs, config, save, wait, waitJob, jobs } = fixture;
+  const first = { host: "fixture-host-a", environmentId: "remote", token: "fixture-token-a" };
+  const second = { host: "fixture-host-b", environmentId: "other", token: "fixture-token-b" };
+  const nextPublish = () =>
+    new Promise<void>((resolve) => {
+      const unsubscribe = source.subscribe(() => {
+        unsubscribe();
+        resolve();
+      });
+    });
+  try {
+    config.sshConnections = [first, second];
+    await save();
+    source.syncDemand("All", host, false);
+    const initialFirst = await waitJob(1);
+    const initialSecond = await waitJob(2);
+    assert.equal(initialFirst.input.environmentId, "remote");
+    assert.equal(initialSecond.input.environmentId, "other");
+    initialFirst.finish(shell("task", "Private A title"));
+    initialSecond.finish(shell("task", "Private B title"));
+    await wait(() => source.health.state === "ready");
+    assert.deepEqual(logs, []);
+
+    context.mock.timers.tick(5000);
+    await source.refresh();
+    const gated = await waitJob(3);
+    const other = await waitJob(4);
+    assert.equal(gated.input.environmentId, "remote");
+    assert.equal(other.input.environmentId, "other");
+    other.finish(shell("task", "Private B refresh"));
+    await wait(() => source.slots.some((slot) => slot.title === "Private B refresh"));
+
+    config.sshConnections = [second, first];
+    await save();
+    await source.refresh();
+    assert.equal(jobs.length, 4, "reordering retained SSH entries must not start another request");
+    assert.equal(gated.signal.aborted, false, "reordering must not restart a gated request");
+
+    const failed = nextPublish();
+    gated.finish({}, 1);
+    await failed;
+    assert.equal(source.health.state, "degraded");
+    assert.deepEqual(logs, [
+      "T3 Code SSH connection 2 connection unavailable: SSH request or remote T3 server failed.",
+    ]);
+
+    config.sshConnections = [first, second];
+    await save();
+    await source.refresh();
+    assert.equal(jobs.length, 4, "another reorder must not restart degraded environments either");
+    context.mock.timers.tick(5000);
+    await source.refresh();
+    const failedAgain = await waitJob(5);
+    assert.equal(failedAgain.input.environmentId, "remote");
+    const published = nextPublish();
+    failedAgain.finish({}, 1);
+    await published;
+    assert.equal(logs.length, 1, "a label change must not repeat a known failure");
+
+    config.sshConnections = [second];
+    await save();
+    await source.refresh();
+    assert.equal(logs.length, 1, "retiring a failed environment must not log private data");
+    assert.equal(jobs.length, 6, "removing a failed sibling must not touch retained work");
+    assert.equal(jobs[5]!.signal.aborted, false);
+
+    config.sshConnections = [second, first];
+    await save();
+    await source.refresh();
+    const returned = await waitJob(7);
+    assert.equal(returned.input.environmentId, "remote");
+    const failedReturned = nextPublish();
+    returned.finish({}, 1);
+    await failedReturned;
+    assert.deepEqual(logs, [
+      "T3 Code SSH connection 2 connection unavailable: SSH request or remote T3 server failed.",
+      "T3 Code SSH connection 2 connection unavailable: SSH request or remote T3 server failed.",
+    ]);
+
+    context.mock.timers.tick(5000);
+    await source.refresh();
+    const recovered = await waitJob(8);
+    assert.equal(recovered.input.environmentId, "remote");
+    const committed = nextPublish();
+    recovered.finish(shell("task", "Private A recovered"));
+    await committed;
+    assert.deepEqual(logs, [
+      "T3 Code SSH connection 2 connection unavailable: SSH request or remote T3 server failed.",
+      "T3 Code SSH connection 2 connection unavailable: SSH request or remote T3 server failed.",
+      "T3 Code SSH connection 2 connection recovered.",
+    ]);
+    assert.equal(
+      logs.some((line) => /fixture-host|fixture-token|Private A|Private B/u.test(line)),
       false,
     );
   } finally {
@@ -1109,6 +1273,92 @@ test("T3 press opens the exact local or remote thread and falls back to the appl
   }
 });
 
+test("T3 keeps local IDs separate from matching remote keys and escaped local prefixes", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const start = 1_000_000;
+  context.mock.timers.enable({ apis: ["Date"], now: start });
+  const fixture = await t3Fixture(context);
+  const { source, wait, waitJob, opened } = fixture;
+  const at = (offset: number) => new Date(start + offset).toISOString();
+  const completed = (id: string, title: string) => ({
+    id,
+    title,
+    status: "completed",
+    activityRunStartedAt: at(-1000),
+    latestRunCompletedAt: at(0),
+    lastVisitedAt: at(-1),
+  });
+  const marker = { id: "remote-marker", title: "Marker", status: "running", activityRunStartedAt: at(-1000) };
+  const localThreads = [
+    completed("ssh:remote:task", "Local collision"),
+    completed("local:ssh:remote:task", "Local escaped"),
+  ];
+  const remoteThreads = [completed("task", "Remote"), marker];
+  fixture.local.payload = { schemaVersion: 2, threads: localThreads };
+  await writeFile(join(dirname(fixture.runtimePath), "environment-id"), "local-environment\n");
+  const press = async (threadKey: string) => {
+    const assignment = source.slots.find((slot) => slot.threadKey === threadKey)!;
+    assert.equal(await source.open(assignment, new AbortController().signal), true);
+    return opened.at(-1);
+  };
+  const refreshAt = async (job: number, offset: number) => {
+    context.mock.timers.tick(5000);
+    await source.refresh();
+    (await waitJob(job)).finish({ schemaVersion: 2, threads: remoteThreads });
+    await wait(
+      () =>
+        source.health.state === "ready" &&
+        source.slots.length > 0 &&
+        source.slots.every((slot) => slot.observedAt === start + offset),
+    );
+  };
+  try {
+    source.syncDemand("All", host, false);
+    (await waitJob(1)).finish({ schemaVersion: 2, threads: remoteThreads });
+    await wait(() => source.health.state === "ready" && source.slots.length === 4);
+    assert.deepEqual(
+      source.slots.map((slot) => [slot.threadKey, slot.title, slot.status]),
+      [
+        ["local:ssh:remote:task", "Local collision", "unread"],
+        ["local:local:ssh:remote:task", "Local escaped", "unread"],
+        ["ssh:remote:task", "Remote", "unread"],
+        ["ssh:remote:remote-marker", "Marker", "working"],
+      ],
+    );
+    assert.equal(await press("ssh:remote:task"), "t3code://threads/remote/task");
+    assert.deepEqual(
+      source.slots.map((slot) => slot.threadKey),
+      ["local:ssh:remote:task", "local:local:ssh:remote:task", "ssh:remote:remote-marker"],
+    );
+    await refreshAt(2, 5000);
+    assert.deepEqual(
+      source.slots.map((slot) => slot.threadKey),
+      ["local:ssh:remote:task", "local:local:ssh:remote:task", "ssh:remote:remote-marker"],
+    );
+    assert.equal(await press("local:ssh:remote:task"), "t3code://threads/local-environment/ssh%3Aremote%3Atask");
+    assert.deepEqual(
+      source.slots.map((slot) => slot.threadKey),
+      ["local:local:ssh:remote:task", "ssh:remote:remote-marker"],
+    );
+    await refreshAt(3, 10_000);
+    assert.deepEqual(
+      source.slots.map((slot) => slot.threadKey),
+      ["local:local:ssh:remote:task", "ssh:remote:remote-marker"],
+    );
+    assert.equal(
+      await press("local:local:ssh:remote:task"),
+      "t3code://threads/local-environment/local%3Assh%3Aremote%3Atask",
+    );
+    assert.deepEqual(
+      source.slots.map((slot) => slot.threadKey),
+      ["ssh:remote:remote-marker"],
+    );
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("T3 hides threads nested in the left menu and shows their user requests on the visible ancestor", {
   skip: process.platform === "win32",
 }, async (context) => {
@@ -1262,6 +1512,62 @@ test("T3 hides a task delegated from another environment only while its origin i
     assert.deepEqual(await keys([thread("origin")], [{ ...delegated, ...request("user_input") }]), [
       ["origin", "working"],
     ]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("T3 rejects conflicting repeated thread IDs within one environment without affecting another", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const fixture = await t3Fixture(context);
+  const { source, wait, waitJob, local } = fixture;
+  const thread = (id: string, status: string) => ({
+    id,
+    title: `Task ${id}`,
+    status,
+    activityRunStartedAt: new Date(Date.now() - 1000).toISOString(),
+    latestRunCompletedAt: status === "completed" ? new Date().toISOString() : null,
+  });
+  const commitLocal = async (threads: unknown[]) => {
+    local.payload = { schemaVersion: 2, threads: [...threads, thread("marker", "running")] };
+    const committed = new Promise<void>((resolve) => {
+      const unsubscribe = source.subscribe(() => {
+        unsubscribe();
+        resolve();
+      });
+    });
+    await source.refresh();
+    await committed;
+  };
+  try {
+    source.syncDemand("All", host, false);
+    (await waitJob(1)).finish(shell("shared", "Remote"));
+    await wait(() => source.health.state === "ready");
+    assert.deepEqual(
+      source.slots.map((slot) => [slot.threadKey, slot.status]),
+      [
+        ["local", "working"],
+        ["ssh:remote:shared", "working"],
+      ],
+    );
+    await commitLocal([thread("shared", "running"), thread("shared", "completed")]);
+    assert.equal(source.health.state, "degraded");
+    assert.deepEqual(
+      source.slots.map((slot) => [slot.threadKey, slot.status]),
+      [["ssh:remote:shared", "working"]],
+      "the conflicting environment must degrade without publishing ambiguous cards or erasing another environment",
+    );
+    await commitLocal([thread("shared", "running")]);
+    assert.equal(source.health.state, "ready");
+    assert.deepEqual(
+      source.slots.map((slot) => [slot.threadKey, slot.status]),
+      [
+        ["shared", "working"],
+        ["marker", "working"],
+        ["ssh:remote:shared", "working"],
+      ],
+    );
   } finally {
     await fixture.close();
   }

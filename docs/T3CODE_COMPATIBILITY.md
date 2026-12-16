@@ -151,8 +151,8 @@ covered by local fixtures; they do not establish a new live T3/Fedora or physica
 device compatibility result.
 HTTP requests retain their four-second budget. The shell is read incrementally,
 one JSON record at a time; inactive history counts toward neither the retained
-task limit nor an aggregate response-size cap. Each record is limited to 262144
-decoded characters and 64 nested containers. At most 10000 relevant tasks and
+task limit nor an aggregate response-size cap. Each raw JSON record is limited to
+262144 UTF-16 code units and 64 nested containers. At most 10000 relevant tasks and
 eight MiB of their JSON are retained. Malformed or incomplete snapshots are
 rejected atomically, preserving successful environments as before.
 
@@ -192,7 +192,9 @@ addresses, and the raw response never enter logs or stored files.
 The plugin polls at most once a minute, only while at least one usage key
 selects a T3 source, and never starts a second request before the previous
 one finishes. Each request is bounded by a five-second timeout and an
-eight-MiB payload cap. Verified against T3 Code
+eight-MiB payload cap. Stopping the controller cancels any pending ticket,
+websocket, or SSH usage request and discards its late result; a later poll
+starts a fresh generation within the same cadence. Verified against T3 Code
 `0.1.10-nightly.20261111.4544`. The `server.getConfig` shape is not a public
 contract, so an unrecognized response renders as a dash rather than a
 number; check this section again after updating T3 Code.
@@ -203,21 +205,27 @@ websocket on the SSH host's loopback endpoint with that environment's read-only
 session (`server.getConfig` requires only `orchestration:read`) and returns only
 each provider's windows, check time, reset-credit counts, and an unavailable
 marker; labels, messages, and account fingerprints stay on the host. A provider
-keeps its local snapshot when it has windows and otherwise takes the first SSH
-environment that reports windows for it. This covers a provider whose local
-sign-in T3 Code cannot read for limits, such as an Antigravity Google account
-whose macOS login lives in the keychain. When the local server is unreachable
-but an SSH environment answers, keys stay ready on the remote values. The SSH
-request keeps the eight-second budget and seven-second remote deadline of
-task polling; failed SSH environments keep their last values for five minutes.
-Antigravity was verified against T3 Code Nightly with Antigravity CLI `1.5.17`
-on 2026-11-26.
+takes fresh local windows when present, otherwise fresh windows from the first
+SSH environment in configuration order that reports them. Each saved
+environment caches its snapshot by connection identity together with the time it
+last succeeded; removing or changing a connection discards its cached values
+immediately, and reusing a cached value never extends its age. A failed source's
+cached values remain for at most five minutes as a fallback and are marked stale
+per displayed provider, so that provider's key shows the warning colour while
+fresh providers keep their normal colour; recovery clears the warning. This
+covers a provider whose local sign-in T3 Code cannot read for limits, such as an
+Antigravity Google account whose macOS login lives in the keychain. When the
+local server is unreachable but an SSH environment answers, keys stay ready on
+fresh remote values. The SSH request keeps the eight-second budget and
+seven-second remote deadline of task polling. Antigravity was verified against
+T3 Code Nightly with Antigravity CLI `1.5.17` on 2026-11-26.
 
 Windows keys never use this path: a saved T3 source resolves to the
 automatic Codex source there. When the saved session is rejected or the
-server is unreachable, keys show a dash. On timeouts or unrecognized
-responses, keys keep the last good values for five minutes with the warning
-colour, then show a dash.
+server is unreachable, keys show a dash unless another source has cached
+values. On timeouts or unrecognized responses, keys keep the last good values
+from each failed source for at most five minutes with the warning colour, then
+show a dash; recovery restores the normal colour.
 
 ## Evidence
 

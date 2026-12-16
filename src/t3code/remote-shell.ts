@@ -1,5 +1,10 @@
 export const REMOTE_SHELL_READER = String.raw`
 import codecs, datetime, signal
+RECORD_LIMIT = 262144
+def exceeds_record_limit(text):
+ if len(text) <= RECORD_LIMIT // 2: return False
+ if len(text) > RECORD_LIMIT: return True
+ return len(text.encode("utf-16-le")) > RECORD_LIMIT * 2
 class ShellRecords:
  def __init__(self, response):
   self.response, self.buffer, self.eof = response, "", False
@@ -27,7 +32,7 @@ class ShellRecords:
    except ValueError:
     complete = False
    if complete:
-    if end > 262144: raise ValueError("record size")
+    if exceeds_record_limit(self.buffer[:end]): raise ValueError("record size")
     depth, quoted, escaped = 0, False, False
     for char in self.buffer[:end]:
      if quoted:
@@ -41,7 +46,7 @@ class ShellRecords:
      elif char in "]}": depth -= 1
     self.buffer = self.buffer[end:]
     return value
-   if self.eof or len(self.buffer) > 262144: raise ValueError("invalid record")
+   if self.eof or exceeds_record_limit(self.buffer): raise ValueError("invalid record")
    self.more()
  def records(self):
   self.take("{")
@@ -81,7 +86,7 @@ def stays_until_read(thread):
  lineage, source = thread.get("lineage"), thread.get("delegatedFrom")
  nested = isinstance(lineage, dict) and (lineage.get("relationshipToParent") == "subagent" or lineage.get("sideChat") is True)
  delegated = isinstance(source, dict) and isinstance(source.get("environmentId"), str) and isinstance(source.get("threadId"), str)
- return truthy(thread.get("lastVisitedAt")) and not nested and not delegated
+ return timestamp(thread.get("lastVisitedAt")) > 0 and not nested and not delegated
 def compact_thread(thread, now):
  if not isinstance(thread, dict) or not isinstance(thread.get("id"), str) or not thread["id"] or len(thread["id"]) > 512 or not isinstance(thread.get("title"), str) or not isinstance(thread.get("status"), str): raise ValueError("thread")
  if any(truthy(thread.get(key)) for key in ("deletedAt", "archivedAt", "settledAt")) or thread.get("settledOverride") == "settled" or timestamp(thread.get("snoozedUntil")) > now: return None

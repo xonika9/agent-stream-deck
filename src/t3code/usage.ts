@@ -17,7 +17,14 @@ const FRESH_MS = 5 * 60_000;
 
 export type T3UsageProvider = "t3-codex" | "t3-claude" | "t3-opencode" | "t3-antigravity";
 export type T3UsageSnapshots = Partial<Record<T3UsageProvider, UsageSnapshot>>;
+export type T3UsageStale = Partial<Record<T3UsageProvider, boolean>>;
 export type T3UsageReaderOptions = LocalConnectionOptions;
+
+type CachedSource = { identity: string; snapshots: T3UsageSnapshots; readyAt: number };
+type LocalPollResult =
+  | { snapshots: T3UsageSnapshots; identity: string; readyAt: number }
+  | { failure: FailureReason; offline: boolean; identity?: string };
+type RemotePollResult = { fresh: T3UsageSnapshots[]; stale: T3UsageSnapshots[] };
 
 type FailureReason =
   | "credential-rejected"
@@ -35,12 +42,14 @@ const DRIVERS: Record<string, T3UsageProvider> = {
 
 export class T3UsageReader {
   snapshots: T3UsageSnapshots = {};
+  stale: T3UsageStale = {};
   health: HostHealth = { state: "connecting", reason: "awaiting-snapshot", changedAt: Date.now() };
   private pending?: Promise<void>;
-  private lastReadyAt = 0;
+  private abort?: AbortController;
+  private generation = 0;
   private readonly reported = new Map<FailureReason, true>();
-  private remoteSnapshots: T3UsageSnapshots = {};
-  private remoteReadyAt = 0;
+  private localCache?: CachedSource;
+  private readonly remoteCaches = new Map<string, CachedSource>();
   private remoteFailed = false;
 
   constructor(
@@ -50,51 +59,118 @@ export class T3UsageReader {
 
   refresh(): Promise<void> {
     if (this.pending) return this.pending;
-    const pending = this.poll().finally(() => {
-      if (this.pending === pending) this.pending = undefined;
+    const generation = this.generation;
+    const abort = new AbortController();
+    this.abort = abort;
+    const pending = Promise.race([this.poll(generation, abort.signal), this.cancelled(abort.signal)]).finally(() => {
+      if (this.pending === pending) {
+        this.pending = undefined;
+        if (this.abort === abort) this.abort = undefined;
+      }
     });
     this.pending = pending;
     return pending;
   }
 
-  private async poll(): Promise<void> {
+  stop(): void {
+    this.generation++;
+    this.pending = undefined;
+    const abort = this.abort;
+    this.abort = undefined;
+    abort?.abort();
+  }
+
+  private cancelled(signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  private isCurrent(generation: number, signal: AbortSignal): boolean {
+    return generation === this.generation && !signal.aborted;
+  }
+
+  private async poll(generation: number, signal: AbortSignal): Promise<void> {
+    if (!this.isCurrent(generation, signal)) return;
     if (process.platform === "win32") {
       this.enterOffline("unsupported-platform");
       return;
     }
-    const [local, remote] = await Promise.all([this.pollLocal(), this.pollRemote()]);
-    if ("snapshots" in local) this.enterReady(mergeUsage(local.snapshots, remote));
-    else if (Object.values(remote).some((snapshot) => snapshot.windows.length > 0)) {
+    const [local, remote] = await Promise.all([
+      this.pollLocal(generation, signal),
+      this.pollRemote(generation, signal),
+    ]);
+    if (!this.isCurrent(generation, signal) || "cancelled" in local) return;
+    let localFresh: T3UsageSnapshots | undefined;
+    let localStale: T3UsageSnapshots | undefined;
+    if ("snapshots" in local) {
+      this.localCache = { identity: local.identity, snapshots: local.snapshots, readyAt: local.readyAt };
+      localFresh = local.snapshots;
+    } else {
+      if (local.offline || (local.identity !== undefined && local.identity !== this.localCache?.identity))
+        this.localCache = undefined;
+      else if (this.localCache) {
+        if (Date.now() - this.localCache.readyAt > FRESH_MS) this.localCache = undefined;
+        else localStale = this.localCache.snapshots;
+      }
+    }
+    const resolved = resolveUsage(
+      localFresh ? [localFresh, ...remote.fresh] : remote.fresh,
+      localStale ? [localStale, ...remote.stale] : remote.stale,
+    );
+    if (!sameSnapshots(this.snapshots, resolved.snapshots)) this.snapshots = resolved.snapshots;
+    this.stale = resolved.stale;
+    if ("snapshots" in local) {
+      this.enterReady();
+      return;
+    }
+    this.reportFailure(local.failure);
+    if (remote.fresh.some(hasWindows)) {
       // The local server is unusable, but a saved SSH environment still reports the account limits.
-      this.reportFailure(local.failure);
-      this.snapshots = remote;
-      this.lastReadyAt = Date.now();
       this.setHealth({ state: "ready", changedAt: Date.now() });
-    } else if (local.offline) this.enterOffline(local.failure);
-    else this.enterDegraded(local.failure);
+    } else if (local.offline) {
+      if (hasWindows(this.snapshots)) this.setDegraded();
+      else this.setHealth({ state: "offline", changedAt: Date.now() });
+    } else this.setDegraded();
   }
 
-  private async pollLocal(): Promise<{ snapshots: T3UsageSnapshots } | { failure: FailureReason; offline: boolean }> {
+  private async pollLocal(generation: number, signal: AbortSignal): Promise<LocalPollResult | { cancelled: true }> {
     const startedAt = Date.now();
     const remaining = () => REQUEST_TIMEOUT_MS - (Date.now() - startedAt);
+    if (!this.isCurrent(generation, signal)) return { cancelled: true };
     let connection: LocalConnection;
     try {
       connection = await readLocalConnection(this.options);
     } catch {
+      if (!this.isCurrent(generation, signal)) return { cancelled: true };
       return { failure: "runtime-unavailable", offline: true };
     }
+    const identity = JSON.stringify([connection.origin, connection.token, connection.pid]);
+    if (!this.isCurrent(generation, signal)) return { cancelled: true };
     let ticket: string;
     try {
-      ticket = await this.requestTicket(connection, remaining());
+      ticket = await this.requestTicket(connection, remaining(), signal);
     } catch (error) {
-      if (error instanceof T3UsageCredentialError) return { failure: "credential-rejected", offline: true };
-      return { failure: isTimeout(error) ? "timeout" : "invalid-response", offline: false };
+      if (!this.isCurrent(generation, signal)) return { cancelled: true };
+      if (error instanceof T3UsageCredentialError) return { failure: "credential-rejected", offline: true, identity };
+      return { failure: isTimeout(error) ? "timeout" : "invalid-response", offline: false, identity };
     }
+    if (!this.isCurrent(generation, signal)) return { cancelled: true };
     try {
-      const providers = await this.requestProviders(connection.origin, ticket, remaining());
-      return { snapshots: normalizeProviders(providers) };
+      const providers = await this.requestProviders(connection.origin, ticket, remaining(), signal);
+      if (!this.isCurrent(generation, signal)) return { cancelled: true };
+      return { snapshots: normalizeProviders(providers), identity, readyAt: Date.now() };
     } catch (error) {
-      return { failure: isTimeout(error) ? "timeout" : "invalid-response", offline: false };
+      if (!this.isCurrent(generation, signal)) return { cancelled: true };
+      return { failure: isTimeout(error) ? "timeout" : "invalid-response", offline: false, identity };
     }
   }
 
@@ -102,51 +178,71 @@ export class T3UsageReader {
    * Limits from the saved T3 SSH environments, used where the local server reports no windows for a
    * provider. They are account limits, so any environment signed in to the same account reports them.
    */
-  private async pollRemote(): Promise<T3UsageSnapshots> {
+  private async pollRemote(generation: number, signal: AbortSignal): Promise<RemotePollResult> {
     let connections: T3SshConnection[] = [];
     try {
       const config = await readPrivateConfig(this.options.configPath ?? defaultT3ConfigPath());
+      if (!this.isCurrent(generation, signal)) return { fresh: [], stale: [] };
       connections = readSavedSshConnections(config.sshConnections).entries.map(({ connection }) => connection);
     } catch {
+      if (!this.isCurrent(generation, signal)) return { fresh: [], stale: [] };
       // Without a readable private configuration there are no saved SSH environments to ask.
     }
+    if (!this.isCurrent(generation, signal)) return { fresh: [], stale: [] };
     if (connections.length === 0) {
-      this.remoteSnapshots = {};
-      return this.remoteSnapshots;
+      this.remoteCaches.clear();
+      return { fresh: [], stale: [] };
     }
+    const entries = connections.map((connection) => ({
+      identity: JSON.stringify([connection.host, connection.environmentId, connection.token]),
+      connection,
+    }));
+    const active = new Set(entries.map((entry) => entry.identity));
+    for (const identity of this.remoteCaches.keys()) if (!active.has(identity)) this.remoteCaches.delete(identity);
     const results = await Promise.all(
-      connections.map(async (connection) => {
+      entries.map(async ({ identity, connection }) => {
         try {
-          const config = await t3SshRequest(
-            connection.host,
-            { ...connection, usage: true },
-            new AbortController().signal,
-          );
-          return normalizeProviders(config);
+          if (!this.isCurrent(generation, signal)) return { identity, snapshots: undefined, fresh: false as const };
+          const config = await t3SshRequest(connection.host, { ...connection, usage: true }, signal);
+          if (!this.isCurrent(generation, signal)) return { identity, snapshots: undefined, fresh: false as const };
+          const snapshots = normalizeProviders(config);
+          this.remoteCaches.set(identity, { identity, snapshots, readyAt: Date.now() });
+          return { identity, snapshots, fresh: true as const };
         } catch {
-          return undefined;
+          return { identity, snapshots: undefined, fresh: false as const };
         }
       }),
     );
-    const fresh = results.filter((snapshots): snapshots is T3UsageSnapshots => snapshots !== undefined);
+    if (!this.isCurrent(generation, signal)) return { fresh: [], stale: [] };
+    const fresh: T3UsageSnapshots[] = [];
+    const stale: T3UsageSnapshots[] = [];
+    const now = Date.now();
+    for (const result of results) {
+      if (result.fresh) {
+        fresh.push(result.snapshots);
+        continue;
+      }
+      const cached = this.remoteCaches.get(result.identity);
+      if (!cached) continue;
+      if (now - cached.readyAt > FRESH_MS) {
+        this.remoteCaches.delete(result.identity);
+        continue;
+      }
+      stale.push(cached.snapshots);
+    }
     if (fresh.length > 0) {
-      this.remoteSnapshots = fresh.reduce(mergeUsage, {});
-      this.remoteReadyAt = Date.now();
       if (this.remoteFailed) {
         this.remoteFailed = false;
         this.log("T3 usage over SSH recovered.");
       }
-    } else {
-      if (!this.remoteFailed) {
-        this.remoteFailed = true;
-        this.log("T3 usage over SSH unavailable: request or remote T3 server failed.");
-      }
-      if (Date.now() - this.remoteReadyAt > FRESH_MS) this.remoteSnapshots = {};
+    } else if (!this.remoteFailed) {
+      this.remoteFailed = true;
+      this.log("T3 usage over SSH unavailable: request or remote T3 server failed.");
     }
-    return this.remoteSnapshots;
+    return { fresh, stale };
   }
 
-  private async requestTicket(connection: LocalConnection, timeoutMs: number): Promise<string> {
+  private async requestTicket(connection: LocalConnection, timeoutMs: number, signal: AbortSignal): Promise<string> {
     if (timeoutMs <= 0) throw timeoutError();
     let response: Response;
     try {
@@ -154,7 +250,7 @@ export class T3UsageReader {
         method: "POST",
         headers: { authorization: `Bearer ${connection.token}` },
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
       });
     } catch (error) {
       if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"))
@@ -177,39 +273,55 @@ export class T3UsageReader {
     return ticket;
   }
 
-  private requestProviders(origin: string, ticket: string, timeoutMs: number): Promise<unknown> {
+  private requestProviders(origin: string, ticket: string, timeoutMs: number, signal: AbortSignal): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (timeoutMs <= 0) {
         reject(timeoutError());
         return;
       }
+      if (signal.aborted) {
+        reject(abortError());
+        return;
+      }
       let settled = false;
-      const url = new URL("/ws", origin.replace(/^http:/u, "ws:"));
-      url.searchParams.set("orchestrationProtocol", "2");
-      url.searchParams.set("wsTicket", ticket);
-      const socket = new WebSocket(url.toString(), { maxPayload: MAX_PAYLOAD_BYTES });
-      const timer = setTimeout(() => {
-        fail(timeoutError());
-      }, timeoutMs);
+      let socket: WebSocket | undefined;
+      let timer: NodeJS.Timeout | undefined;
+      const onAbort = () => {
+        fail(abortError());
+      };
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+      };
       const fail = (error: Error) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         try {
-          socket.terminate();
+          socket?.terminate();
         } catch {
           // The socket is already gone; the error above carries the outcome.
         }
         reject(error);
       };
+      const url = new URL("/ws", origin.replace(/^http:/u, "ws:"));
+      url.searchParams.set("orchestrationProtocol", "2");
+      url.searchParams.set("wsTicket", ticket);
+      socket = new WebSocket(url.toString(), { maxPayload: MAX_PAYLOAD_BYTES });
+      timer = setTimeout(() => {
+        fail(timeoutError());
+      }, timeoutMs);
+      signal.addEventListener("abort", onAbort, { once: true });
       socket.on("open", () => {
+        if (settled || signal.aborted) return;
         try {
-          socket.send(JSON.stringify({ _tag: "Request", id: "1", tag: "server.getConfig", payload: {}, headers: [] }));
+          socket?.send(JSON.stringify({ _tag: "Request", id: "1", tag: "server.getConfig", payload: {}, headers: [] }));
         } catch {
           fail(new Error("Usage request failed"));
         }
       });
       socket.on("message", (raw) => {
+        if (settled || signal.aborted) return;
         let frame: { _tag?: unknown; requestId?: unknown; exit?: unknown } | undefined;
         try {
           const parsed: unknown = JSON.parse(String(raw));
@@ -220,7 +332,7 @@ export class T3UsageReader {
         if (!frame || frame._tag === "Ping") {
           if (frame?._tag === "Ping") {
             try {
-              socket.send(JSON.stringify({ _tag: "Pong" }));
+              socket?.send(JSON.stringify({ _tag: "Pong" }));
             } catch {
               // A missed pong only delays the Exit; the request timeout still bounds the poll.
             }
@@ -229,9 +341,9 @@ export class T3UsageReader {
         }
         if (frame._tag !== "Exit" || frame.requestId !== "1" || settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         try {
-          socket.close();
+          socket?.close();
         } catch {
           // Closing is best effort; the Exit frame already carries the outcome.
         }
@@ -251,9 +363,7 @@ export class T3UsageReader {
     });
   }
 
-  private enterReady(snapshots: T3UsageSnapshots): void {
-    this.snapshots = snapshots;
-    this.lastReadyAt = Date.now();
+  private enterReady(): void {
     if (this.reported.size > 0) {
       this.reported.clear();
       this.log("T3 usage connection recovered.");
@@ -263,13 +373,14 @@ export class T3UsageReader {
 
   private enterOffline(reason: FailureReason): void {
     this.snapshots = {};
+    this.stale = {};
+    this.localCache = undefined;
+    this.remoteCaches.clear();
     this.reportFailure(reason);
     this.setHealth({ state: "offline", changedAt: Date.now() });
   }
 
-  private enterDegraded(reason: FailureReason): void {
-    if (Date.now() - this.lastReadyAt > FRESH_MS) this.snapshots = {};
-    this.reportFailure(reason);
+  private setDegraded(): void {
     this.setHealth({ state: "degraded", reason: "snapshot-stale", changedAt: Date.now() });
   }
 
@@ -322,6 +433,10 @@ function timeoutError(): Error {
   return new DOMException("Usage request timed out", "TimeoutError");
 }
 
+function abortError(): Error {
+  return new DOMException("Usage request aborted", "AbortError");
+}
+
 function isTimeout(error: unknown): boolean {
   return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 }
@@ -330,22 +445,50 @@ function normalizeProviders(value: unknown): T3UsageSnapshots {
   if (!value || typeof value !== "object" || !Array.isArray((value as { providers?: unknown }).providers))
     throw new Error("Usage response is unsupported");
   const snapshots: T3UsageSnapshots = {};
+  let invalid = false;
   for (const entry of (value as { providers: unknown[] }).providers) {
     const normalized = normalizeProvider(entry);
-    if (normalized) snapshots[normalized.key] = normalized.snapshot;
+    if (normalized === "invalid") invalid = true;
+    else if (normalized) snapshots[normalized.key] = normalized.snapshot;
   }
+  if (invalid && Object.keys(snapshots).length === 0) throw new Error("Usage response is unsupported");
   return snapshots;
 }
 
-/** Per provider, the primary snapshot when it has windows, otherwise the fallback's. */
-function mergeUsage(primary: T3UsageSnapshots, fallback: T3UsageSnapshots): T3UsageSnapshots {
-  const merged: T3UsageSnapshots = { ...fallback };
-  for (const [key, snapshot] of Object.entries(primary) as [T3UsageProvider, UsageSnapshot][])
-    if (snapshot.windows.length > 0 || !merged[key]?.windows.length) merged[key] = snapshot;
-  return merged;
+function hasWindows(snapshots: T3UsageSnapshots): boolean {
+  return Object.values(snapshots).some((snapshot) => snapshot.windows.length > 0);
 }
 
-function normalizeProvider(entry: unknown): { key: T3UsageProvider; snapshot: UsageSnapshot } | null {
+function sameSnapshots(left: T3UsageSnapshots, right: T3UsageSnapshots): boolean {
+  const keys = Object.keys(left) as T3UsageProvider[];
+  return keys.length === Object.keys(right).length && keys.every((key) => left[key] === right[key]);
+}
+
+/** Per provider, the first source with windows wins; an empty snapshot keeps the earlier source's entry. */
+function resolveUsage(
+  fresh: T3UsageSnapshots[],
+  cached: T3UsageSnapshots[],
+): {
+  snapshots: T3UsageSnapshots;
+  stale: T3UsageStale;
+} {
+  const snapshots: T3UsageSnapshots = {};
+  const stale: T3UsageStale = {};
+  const apply = (source: T3UsageSnapshots, sourceStale: boolean) => {
+    for (const [key, snapshot] of Object.entries(source) as [T3UsageProvider, UsageSnapshot][]) {
+      const kept = snapshots[key];
+      if (kept && (kept.windows.length > 0 || snapshot.windows.length === 0)) continue;
+      snapshots[key] = snapshot;
+      if (sourceStale) stale[key] = true;
+      else delete stale[key];
+    }
+  };
+  for (const source of fresh) apply(source, false);
+  for (const source of cached) apply(source, true);
+  return { snapshots, stale };
+}
+
+function normalizeProvider(entry: unknown): { key: T3UsageProvider; snapshot: UsageSnapshot } | "invalid" | null {
   if (!entry || typeof entry !== "object") return null;
   const record = entry as Record<string, unknown>;
   if (typeof record.driver !== "string") return null;
@@ -360,7 +503,7 @@ function normalizeProvider(entry: unknown): { key: T3UsageProvider; snapshot: Us
       key,
       snapshot: { windows: [], observedAt, resetCreditsAvailable: null, resetCreditsApplicable: null },
     };
-  if (!Array.isArray(limits.windows)) return null;
+  if (!Array.isArray(limits.windows)) return "invalid";
   const windows = limits.windows.flatMap((window) => {
     const normalized = normalizeWindow(window);
     if (!normalized) return [];

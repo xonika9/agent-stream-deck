@@ -21,7 +21,7 @@ import {
 } from "./render.js";
 import { openCodexThread } from "#codex";
 import type { OpenCodeSource } from "#opencode";
-import type { T3CodeSource, T3UsageSnapshots } from "#t3code";
+import type { T3CodeSource, T3UsageSnapshots, T3UsageStale } from "#t3code";
 import { visualStatusFromMicro } from "#agents";
 import { parseTaskSources, selectTaskCandidates, taskSourcesEqual, usesActiveQueue } from "#agents";
 import type {
@@ -77,8 +77,10 @@ type DeckControllerDependencies = {
 
 type T3UsageSource = {
   snapshots: T3UsageSnapshots;
+  stale?: T3UsageStale;
   health: HostHealth;
   refresh(): Promise<void>;
+  stop(): void;
 };
 
 export class DeckController {
@@ -201,6 +203,7 @@ export class DeckController {
   }
 
   stop(): void {
+    if (this.stopped) return;
     this.stopped = true;
     this.displayGeneration++;
     this.titleListener?.dispose();
@@ -219,6 +222,7 @@ export class DeckController {
     this.codex.stop();
     this.openCode.stop();
     this.t3Code.stop();
+    this.t3Usage?.stop();
   }
 
   registerAgent(slot: number, action: KeyAction<{}>): void {
@@ -821,8 +825,12 @@ export class DeckController {
 
   private accountUsageSource(source: UsageSource): AccountUsageSource {
     if (isT3UsageSource(source)) {
+      const health = this.t3Usage?.health ?? { state: "offline", changedAt: Date.now() };
       return {
-        health: this.t3Usage?.health ?? { state: "offline", changedAt: Date.now() },
+        health:
+          this.t3Usage?.stale?.[source] === true
+            ? { state: "degraded", reason: "snapshot-stale", changedAt: health.changedAt }
+            : health,
         hostId: this.codex.localHost?.hostId,
         usage: this.t3Usage?.snapshots[source],
         theme: this.codex.localSnapshot?.snapshot.theme,

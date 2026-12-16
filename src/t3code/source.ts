@@ -19,6 +19,8 @@ const SSH_READ_INTERVAL_MS = 5_000;
 // T3 builds only the threads that survive these trims. Keys never show what they drop: settled
 // threads, and idle subagents, which reach a key only while they ask the user and so stay live.
 const SHELL_PATH = "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1";
+const REMOTE_NAMESPACE_PREFIX = "ssh:";
+const LOCAL_ESCAPE_PREFIX = "local:";
 export type LocalConnection = { origin: string; token: string; pid: number };
 export type LocalConnectionOptions = { configPath?: string; runtimePath?: string };
 
@@ -102,7 +104,7 @@ export class T3CodeSource {
   private readonly environments = new Map<string, Environment>();
   private readonly listeners = new Set<() => void>();
   private readonly acknowledged = new Map<string, number>();
-  // Last reported failure per log label, so each transition is logged once.
+  // Last reported failure per environment identity, so each transition is logged once when labels move.
   private readonly reportedFailures = new Map<string, FailureReason>();
   private readonly configPath: string | undefined;
   private readonly runtimePath: string;
@@ -192,7 +194,7 @@ export class T3CodeSource {
       const saved = readSavedSshConnections(config.sshConnections);
       const configurationFailed = saved.invalid;
       for (const { index, connection } of saved.entries) {
-        desired.set(`ssh:${connection.environmentId}:`, {
+        desired.set(`${REMOTE_NAMESPACE_PREFIX}${connection.environmentId}:`, {
           environmentId: connection.environmentId,
           label: `SSH connection ${index + 1}`,
           identity: JSON.stringify([connection.host, connection.environmentId, connection.token]),
@@ -205,9 +207,17 @@ export class T3CodeSource {
       let changed = this.configurationFailed !== configurationFailed;
       this.configurationFailed = configurationFailed;
       for (const [namespace, environment] of this.environments) {
-        if (desired.get(namespace)?.identity === environment.identity) continue;
+        const candidate = desired.get(namespace);
+        if (candidate?.identity === environment.identity) {
+          if (candidate.label !== environment.label) {
+            environment.label = candidate.label;
+            changed = true;
+          }
+          continue;
+        }
         environment.request?.abort();
         this.environments.delete(namespace);
+        this.reportedFailures.delete(environment.identity);
         changed = true;
       }
       for (const [namespace, candidate] of desired) {
@@ -273,12 +283,12 @@ export class T3CodeSource {
         );
         environment.delegations = delegations;
         environment.state = "ready";
-        if (this.reportedFailures.delete(environment.label))
+        if (this.reportedFailures.delete(environment.identity))
           this.log(`T3 Code ${environment.label} connection recovered.`);
         this.publish();
       } catch (error) {
         if (!current()) return;
-        this.reportFailure(environment.label, failureReason(error));
+        this.reportFailure(environment, failureReason(error));
         if (!(error instanceof Error && error.name === "TimeoutError" && environment.state === "ready"))
           environment.slots = [];
         environment.state = "degraded";
@@ -293,10 +303,10 @@ export class T3CodeSource {
     environment.pending = pending;
   }
 
-  private reportFailure(label: string, reason: FailureReason): void {
-    if (this.reportedFailures.get(label) === reason) return;
-    this.reportedFailures.set(label, reason);
-    const reconnect = label === "local" ? "npm run connect:t3" : "npm run connect:t3:ssh";
+  private reportFailure(environment: Environment, reason: FailureReason): void {
+    if (this.reportedFailures.get(environment.identity) === reason) return;
+    this.reportedFailures.set(environment.identity, reason);
+    const reconnect = environment.label === "local" ? "npm run connect:t3" : "npm run connect:t3:ssh";
     const detail = {
       "credential-rejected": `credential rejected; reconnect with ${reconnect}`,
       "runtime-unavailable": "server is not running or its port changed",
@@ -304,11 +314,14 @@ export class T3CodeSource {
       "ssh-unavailable": "SSH request or remote T3 server failed",
       "invalid-response": "response is unsupported or too large",
     }[reason];
-    this.log(`T3 Code ${label} connection unavailable: ${detail}.`);
+    this.log(`T3 Code ${environment.label} connection unavailable: ${detail}.`);
   }
 
   private resetEnvironments(): void {
-    for (const environment of this.environments.values()) environment.request?.abort();
+    for (const environment of this.environments.values()) {
+      environment.request?.abort();
+      this.reportedFailures.delete(environment.identity);
+    }
     this.environments.clear();
   }
 
@@ -340,7 +353,8 @@ export class T3CodeSource {
     const queued = (ref: ThreadRef) =>
       environments.some(
         ({ environmentId, namespace, slots }) =>
-          environmentId === ref.environmentId && slots.some((slot) => slot.threadKey === namespace + ref.threadId),
+          environmentId === ref.environmentId &&
+          slots.some((slot) => slot.threadKey === environmentThreadKey(namespace, ref.threadId)),
       );
     return environments.flatMap(({ slots, delegations }) =>
       slots.filter((slot) => {
@@ -396,7 +410,7 @@ export class T3CodeSource {
       slots.some((slot) => slot.threadKey === threadKey),
     );
     if (!threadKey || !environment?.environmentId) return undefined;
-    const threadId = threadKey.slice(environment.namespace.length);
+    const threadId = environmentThreadId(environment.namespace, threadKey);
     return `t3code://threads/${encodeURIComponent(environment.environmentId)}/${encodeURIComponent(threadId)}`;
   }
 
@@ -436,20 +450,21 @@ export class T3CodeSource {
         terminalAt === undefined ||
         (now - terminalAt > TERMINAL_WINDOW_MS && !staysUntilRead(thread)) ||
         terminalAt > now + 60_000 ||
-        this.acknowledged.get(namespace + thread.id) === terminalAt ||
+        this.acknowledged.get(environmentThreadKey(namespace, thread.id)) === terminalAt ||
         (timestamp(thread.lastVisitedAt) ?? 0) >= terminalAt
       )
         return null;
       status = thread.status === "failed" ? "error" : "unread";
     } else return null;
+    const threadKey = environmentThreadKey(namespace, thread.id);
     return {
       id: index,
       sourceSlot: index,
       catalogIndex: index,
       taskSource: "t3code",
       host: this.host!,
-      threadKey: namespace + thread.id,
-      conversationId: namespace + thread.id,
+      threadKey,
+      conversationId: threadKey,
       title:
         thread.title
           .replace(/[\p{Cc}\p{Cf}]/gu, " ")
@@ -464,6 +479,20 @@ export class T3CodeSource {
       workStartRevision: workStartedAt,
     };
   }
+}
+
+// Remote namespaces keep the ordinary `ssh:<environmentId>:<threadId>` form; local IDs
+// escape the reserved prefixes so an arbitrary local thread ID cannot imitate a remote key.
+function environmentThreadKey(namespace: string, threadId: string): string {
+  if (namespace) return namespace + threadId;
+  return threadId.startsWith(REMOTE_NAMESPACE_PREFIX) || threadId.startsWith(LOCAL_ESCAPE_PREFIX)
+    ? LOCAL_ESCAPE_PREFIX + threadId
+    : threadId;
+}
+
+function environmentThreadId(namespace: string, threadKey: string): string {
+  if (namespace) return threadKey.slice(namespace.length);
+  return threadKey.startsWith(LOCAL_ESCAPE_PREFIX) ? threadKey.slice(LOCAL_ESCAPE_PREFIX.length) : threadKey;
 }
 
 class LocalRuntimeUnavailableError extends Error {

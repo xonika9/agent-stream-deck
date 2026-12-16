@@ -13,15 +13,18 @@ def compact_usage(config):
   if not isinstance(provider, dict) or not isinstance(provider.get("driver"), str) or len(provider["driver"]) > 64: continue
   limits = provider.get("usageLimits")
   if not isinstance(limits, dict): continue
-  usage = {"windows": []}
+  usage = {}
   if isinstance(limits.get("checkedAt"), str) and len(limits["checkedAt"]) <= 64: usage["checkedAt"] = limits["checkedAt"]
   if isinstance(limits.get("unavailable"), dict): usage["unavailable"] = {}
-  for window in limits.get("windows", [])[:32] if isinstance(limits.get("windows"), list) else []:
-   if not isinstance(window, dict) or not isinstance(window.get("id"), str) or len(window["id"]) > 128 or not isinstance(window.get("kind"), str) or len(window["kind"]) > 32: continue
-   item = {"id": window["id"], "kind": window["kind"], "usedPercent": usage_number(window.get("usedPercent"))}
-   if usage_number(window.get("windowDurationMins")) is not None: item["windowDurationMins"] = window["windowDurationMins"]
-   if isinstance(window.get("resetsAt"), str) and len(window["resetsAt"]) <= 64: item["resetsAt"] = window["resetsAt"]
-   usage["windows"].append(item)
+  windows = limits.get("windows")
+  if isinstance(windows, list):
+   usage["windows"] = []
+   for window in windows[:32]:
+    if not isinstance(window, dict) or not isinstance(window.get("id"), str) or len(window["id"]) > 128 or not isinstance(window.get("kind"), str) or len(window["kind"]) > 32: continue
+    item = {"id": window["id"], "kind": window["kind"], "usedPercent": usage_number(window.get("usedPercent"))}
+    if usage_number(window.get("windowDurationMins")) is not None: item["windowDurationMins"] = window["windowDurationMins"]
+    if isinstance(window.get("resetsAt"), str) and len(window["resetsAt"]) <= 64: item["resetsAt"] = window["resetsAt"]
+    usage["windows"].append(item)
   credits = limits.get("resetCredits")
   if isinstance(credits, dict): usage["resetCredits"] = {key: usage_number(credits.get(key)) for key in ("availableCount", "applicableCount")}
   result.append({"driver": provider["driver"], "usageLimits": usage})
@@ -47,10 +50,12 @@ def read_usage_config(token):
    buffer += chunk
   head, buffer = buffer.split(b"\r\n\r\n", 1)
   if not head.startswith(b"HTTP/1.1 101"): raise ValueError("handshake")
-  def send(text):
-   payload, mask = text.encode(), os.urandom(4)
+  def send(data, opcode=1):
+   payload = data if isinstance(data, bytes) else data.encode()
+   mask = os.urandom(4)
    size = len(payload)
-   header = bytes([0x81, 0x80 | size]) if size < 126 else bytes([0x81, 0x80 | 126]) + struct.pack(">H", size)
+   first = 0x80 | opcode
+   header = bytes([first, 0x80 | size]) if size < 126 else bytes([first, 0x80 | 126]) + struct.pack(">H", size)
    connection.sendall(header + mask + bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload)))
   def take(size):
    nonlocal buffer
@@ -68,11 +73,18 @@ def read_usage_config(token):
    size = second & 127
    if size == 126: size = struct.unpack(">H", take(2))[0]
    elif size == 127: size = struct.unpack(">Q", take(8))[0]
-   if len(message) + size > ${8 * 1024 * 1024}: raise ValueError("size")
-   payload, opcode = take(size), first & 15
+   opcode = first & 15
    if opcode == 8: raise ValueError("closed")
-   if opcode in (9, 10): continue
-   message += payload
+   if opcode == 9:
+    if not first & 0x80 or size > 125: raise ValueError("ping")
+    send(take(size), 10)
+    continue
+   if opcode == 10:
+    if not first & 0x80 or size > 125: raise ValueError("pong")
+    take(size)
+    continue
+   if len(message) + size > ${8 * 1024 * 1024}: raise ValueError("size")
+   message += take(size)
    if not first & 0x80: continue
    frame, message = json.loads(message), b""
    if not isinstance(frame, dict): continue

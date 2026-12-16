@@ -25,6 +25,32 @@ test("shell records survive splits inside UTF-8, JSON escapes, numbers and neste
   }
 });
 
+function boundaryRecord(units: number): string {
+  const prefix = '"\\u0001';
+  const remaining = units - prefix.length - 1;
+  const emoji = "😀".repeat(Math.floor(remaining / 2));
+  const ascii = "a".repeat(remaining % 2);
+  return `${prefix}${emoji}${ascii}"`;
+}
+
+test("shell reader counts record size in UTF-16 units for unescaped supplementary characters", async () => {
+  const active = { id: "active", title: "ok\u0001", status: "running" };
+  const snapshot = (units: number) =>
+    `{"schemaVersion":2,"threads":[${JSON.stringify(active)}],"projects":[${boundaryRecord(units)}]}`;
+  assert.equal(boundaryRecord(262_144).length, 262_144);
+  assert.equal(boundaryRecord(262_145).length, 262_145);
+  for (const size of [7, 65_537]) {
+    assert.deepEqual(await readShell(chunks(snapshot(262_144), size), () => true), {
+      schemaVersion: 2,
+      threads: [active],
+    });
+  }
+  await assert.rejects(
+    readShell(chunks(snapshot(262_145), 65_537), () => true),
+    /record too large/u,
+  );
+});
+
 test("shell reader rejects incomplete, ambiguous and malformed snapshots", async () => {
   for (const payload of [
     '{"schemaVersion":2}',

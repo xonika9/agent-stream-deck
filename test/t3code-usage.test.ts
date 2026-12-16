@@ -18,16 +18,32 @@ async function loadSample(): Promise<unknown> {
   return JSON.parse(await readFile(FIXTURE_URL, "utf8"));
 }
 
-type TicketMode = "ok" | "unauthorized" | "hang" | "redirect" | "padded";
+async function sampleFor(driver: string, usedPercent?: number): Promise<unknown> {
+  const sample = (await loadSample()) as {
+    exit: {
+      value: { providers: Array<{ driver: string; usageLimits?: { windows: Array<{ usedPercent: number }> } }> };
+    };
+  };
+  const copy = structuredClone(sample);
+  copy.exit.value.providers = copy.exit.value.providers.filter((provider) => provider.driver === driver);
+  if (usedPercent !== undefined) copy.exit.value.providers[0]!.usageLimits!.windows[0]!.usedPercent = usedPercent;
+  return copy;
+}
+
+type TicketMode = "ok" | "unauthorized" | "hang" | "redirect" | "padded" | "held";
 type WsMode =
   | "sample"
   | "ping-then-sample"
+  | "ws-ping-fragmented"
   | "error-exit"
   | "malformed-exit"
   | "hang"
   | "oversize"
   | "delayed"
-  | "unavailable";
+  | "unavailable"
+  | "malformed-provider"
+  | "empty-windows"
+  | "unknown-driver";
 
 type UsageServer = {
   origin: string;
@@ -38,10 +54,12 @@ type UsageServer = {
     ticketRequests: number;
     configRequests: number;
     pongs: number;
+    wsPongs: string[];
     authorizations: string[];
     wsTickets: string[];
     wsClosed: number;
     redirectHits: number;
+    heldTickets: Array<() => void>;
   };
   close: () => Promise<void>;
 };
@@ -54,10 +72,12 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
     ticketRequests: 0,
     configRequests: 0,
     pongs: 0,
+    wsPongs: [] as string[],
     authorizations: [] as string[],
     wsTickets: [] as string[],
     wsClosed: 0,
     redirectHits: 0,
+    heldTickets: [] as Array<() => void>,
   };
   const redirectTarget = createServer((_req, res) => {
     state.redirectHits++;
@@ -87,6 +107,11 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
         res.writeHead(200, { "content-type": "application/json" });
         res.write(body.subarray(0, 1024));
         setImmediate(() => res.end(body.subarray(1024)));
+      } else if (state.ticketMode === "held") {
+        state.heldTickets.push(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ticket: "fixture-ticket", expiresAt: new Date(Date.now() + 60_000).toISOString() }));
+        });
       } else {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ticket: "fixture-ticket", expiresAt: new Date(Date.now() + 60_000).toISOString() }));
@@ -129,18 +154,80 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
       },
     },
   };
+  const singleProviderExit = (provider: unknown) => ({
+    _tag: "Exit",
+    requestId: "1",
+    exit: { _tag: "Success", value: { providers: [provider] } },
+  });
+  const goodCodexProvider = {
+    driver: "codex",
+    instanceId: "codex",
+    usageLimits: {
+      checkedAt: "2026-11-13T01:39:13.318Z",
+      windows: [
+        {
+          id: "primary",
+          kind: "session",
+          label: "Session",
+          usedPercent: 13,
+          resetsAt: "2026-11-13T06:22:20.000Z",
+          windowDurationMins: 300,
+        },
+      ],
+    },
+  };
   const exitFrame = () => {
     if (state.wsMode === "error-exit") return { _tag: "Exit", requestId: "1", exit: { _tag: "Failure" } };
     if (state.wsMode === "malformed-exit")
       return { _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: { providers: "nope" } } };
     if (state.wsMode === "unavailable") return unavailableExit;
+    if (state.wsMode === "malformed-provider")
+      return singleProviderExit({
+        driver: "codex",
+        instanceId: "codex",
+        usageLimits: { checkedAt: "2026-11-13T01:39:13.318Z", windows: "invalid" },
+      });
+    if (state.wsMode === "empty-windows")
+      return singleProviderExit({
+        driver: "codex",
+        instanceId: "codex",
+        usageLimits: { checkedAt: "2026-11-13T01:39:13.318Z", windows: [] },
+      });
+    if (state.wsMode === "unknown-driver")
+      return {
+        _tag: "Exit",
+        requestId: "1",
+        exit: {
+          _tag: "Success",
+          value: {
+            providers: [
+              goodCodexProvider,
+              {
+                driver: "mystery",
+                instanceId: "mystery",
+                usageLimits: { checkedAt: "2026-11-13T01:39:13.318Z", windows: "invalid" },
+              },
+            ],
+          },
+        },
+      };
     return structuredClone(sample);
   };
   wss.on("connection", (socket, req) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     state.wsTickets.push(url.searchParams.get("wsTicket") ?? "");
+    const wsPingPayload = Buffer.from("01027f80ff", "hex");
+    let pendingFragment: string | undefined;
     socket.on("close", () => {
       state.wsClosed++;
+    });
+    socket.on("pong", (data) => {
+      state.wsPongs.push(Buffer.from(data).toString("hex"));
+      if (pendingFragment !== undefined && Buffer.from(data).equals(wsPingPayload)) {
+        const lastFragment = pendingFragment;
+        pendingFragment = undefined;
+        if (socket.readyState === socket.OPEN) socket.send(lastFragment, { fin: true });
+      }
     });
     socket.on("message", (raw) => {
       let frame: { _tag?: string; tag?: string } | undefined;
@@ -164,6 +251,12 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
       if (state.wsMode === "ping-then-sample" && socket.readyState === socket.OPEN) {
         socket.send(JSON.stringify({ _tag: "Ping" }));
         setTimeout(sendExit, 20);
+      } else if (state.wsMode === "ws-ping-fragmented" && socket.readyState === socket.OPEN) {
+        const text = JSON.stringify(exitFrame());
+        const cut = Math.floor(text.length / 2);
+        socket.send(text.slice(0, cut), { fin: false });
+        pendingFragment = text.slice(cut);
+        socket.ping(wsPingPayload);
       } else if (state.wsMode === "delayed") {
         setTimeout(sendExit, 250);
       } else if (state.wsMode !== "hang") {
@@ -203,6 +296,49 @@ async function waitForMarker(check: () => void): Promise<void> {
     }
   }
   check();
+}
+
+async function writeRemoteEnvironment(
+  root: string,
+  name: string,
+  origin: string,
+  environmentId: string,
+): Promise<string> {
+  const home = join(root, name);
+  const remoteRoot = join(home, ".t3", "userdata");
+  await mkdir(remoteRoot, { recursive: true });
+  await writeFile(join(remoteRoot, "server-runtime.json"), JSON.stringify({ version: 1, pid: process.pid, origin }));
+  await writeFile(join(remoteRoot, "environment-id"), environmentId);
+  return home;
+}
+
+/** Fires the local reader's own request deadline once its hanging socket is observed. */
+async function timeoutLocalPoll(reader: T3UsageReader, usage: UsageServer): Promise<void> {
+  const tickets = usage.state.wsTickets.length;
+  const closed = usage.state.wsClosed;
+  const realSetTimeout = globalThis.setTimeout;
+  let deadline: { timer: NodeJS.Timeout; fire: () => void } | undefined;
+  globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    if (!deadline && typeof delay === "number" && delay >= 1_000 && delay <= 10_000) {
+      const timer = realSetTimeout(() => undefined, 600_000);
+      deadline = { timer, fire: () => callback(...args) };
+      return timer;
+    }
+    return realSetTimeout(callback as () => void, delay, ...args);
+  }) as typeof setTimeout;
+  const pending = reader.refresh();
+  try {
+    await waitForMarker(() =>
+      assert.equal(usage.state.wsTickets.length, tickets + 1, "the reader must reach the local server"),
+    );
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+  assert.ok(deadline, "the reader must schedule its request deadline");
+  clearTimeout(deadline.timer);
+  deadline.fire();
+  await pending;
+  await waitForMarker(() => assert.equal(usage.state.wsClosed, closed + 1, "the timed-out socket must be released"));
 }
 
 function secretFree(logs: string[]): void {
@@ -362,6 +498,172 @@ test("T3 usage reader normalizes the sample windows per provider", {
     assert.equal(usage.state.ticketRequests, 2, "every poll uses a new ticket");
   } finally {
     await usage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader answers WebSocket Ping frames without disturbing fragmented messages", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  const remote = await startUsageServer(await loadSample());
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-ws-ping-"));
+  const remoteHome = join(root, "remote-home");
+  try {
+    remote.state.wsMode = "ws-ping-fragmented";
+    const remoteRoot = join(remoteHome, ".t3", "userdata");
+    await mkdir(remoteRoot, { recursive: true });
+    await writeFile(
+      join(remoteRoot, "server-runtime.json"),
+      JSON.stringify({ version: 1, pid: process.pid, origin: remote.origin }),
+    );
+    await writeFile(join(remoteRoot, "environment-id"), "fixture-environment");
+    const spawn = childProcess.spawn;
+    context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+      assert.equal(command, "/usr/bin/ssh");
+      assert.equal(args.includes("fixture-token"), false);
+      return spawn("/bin/sh", ["-c", args.at(-1)!], {
+        ...options,
+        env: { ...process.env, HOME: remoteHome },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    });
+    syncBuiltinESMExports();
+
+    const connection = { host: "fixture-host", environmentId: "fixture-environment", token: "fixture-token" };
+    const compact = await t3SshRequest("fixture-host", { ...connection, usage: true }, new AbortController().signal);
+    assert.equal(remote.state.configRequests, 1);
+    assert.deepEqual(remote.state.wsPongs, ["01027f80ff"]);
+    assert.deepEqual(compact, {
+      providers: [
+        {
+          driver: "codex",
+          usageLimits: {
+            checkedAt: "2026-11-13T01:39:13.318Z",
+            windows: [
+              {
+                id: "primary",
+                kind: "session",
+                usedPercent: 13,
+                windowDurationMins: 300,
+                resetsAt: "2026-11-13T06:22:20.000Z",
+              },
+              {
+                id: "secondary",
+                kind: "weekly",
+                usedPercent: 95,
+                windowDurationMins: 10080,
+                resetsAt: "2026-11-18T08:49:27.000Z",
+              },
+            ],
+            resetCredits: { availableCount: 3, applicableCount: null },
+          },
+        },
+        {
+          driver: "claudeAgent",
+          usageLimits: {
+            checkedAt: "2026-11-13T01:38:11.034Z",
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session",
+                usedPercent: 7,
+                windowDurationMins: 300,
+                resetsAt: "2026-11-13T05:50:00.179Z",
+              },
+              {
+                id: "seven_day",
+                kind: "weekly",
+                usedPercent: 2,
+                windowDurationMins: 10080,
+                resetsAt: "2026-11-17T16:00:00.179Z",
+              },
+              {
+                id: "seven_day_fable",
+                kind: "weekly",
+                usedPercent: 2,
+                windowDurationMins: 10080,
+                resetsAt: "2026-11-17T16:00:00.179Z",
+              },
+            ],
+          },
+        },
+        {
+          driver: "opencode",
+          usageLimits: {
+            checkedAt: "2026-11-13T01:33:49.195Z",
+            windows: [
+              {
+                id: "go_rolling",
+                kind: "session",
+                usedPercent: 1,
+                windowDurationMins: 300,
+                resetsAt: "2026-11-13T06:14:49.000Z",
+              },
+              {
+                id: "go_weekly",
+                kind: "weekly",
+                usedPercent: 19,
+                windowDurationMins: 10080,
+                resetsAt: "2026-11-16T00:00:00.000Z",
+              },
+              {
+                id: "go_monthly",
+                kind: "monthly",
+                usedPercent: 9,
+                resetsAt: "2026-12-11T23:45:33.000Z",
+              },
+            ],
+          },
+        },
+        {
+          driver: "antigravity",
+          usageLimits: {
+            checkedAt: "2026-11-13T01:36:02.410Z",
+            windows: [
+              {
+                id: "gemini-5h",
+                kind: "session",
+                usedPercent: 12,
+                windowDurationMins: 300,
+                resetsAt: "2026-11-13T05:10:00.000Z",
+              },
+              {
+                id: "3p-5h",
+                kind: "session",
+                usedPercent: 40,
+                windowDurationMins: 300,
+                resetsAt: "2026-11-13T04:30:00.000Z",
+              },
+              {
+                id: "gemini-argon-5h",
+                kind: "session",
+                usedPercent: 70,
+                windowDurationMins: 300,
+                resetsAt: "2026-11-13T04:00:00.000Z",
+              },
+              {
+                id: "gemini-weekly",
+                kind: "weekly",
+                usedPercent: 33,
+                windowDurationMins: 10080,
+                resetsAt: "2026-11-18T00:00:00.000Z",
+              },
+              {
+                id: "3p-weekly",
+                kind: "weekly",
+                usedPercent: 50,
+                windowDurationMins: 10080,
+                resetsAt: "2026-11-19T00:00:00.000Z",
+              },
+            ],
+          },
+        },
+      ],
+    });
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    await remote.close();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -727,6 +1029,285 @@ test("T3 usage reader applies the saved SSH entry limit, first-valid uniqueness 
   }
 });
 
+test("T3 usage reader treats a malformed known provider as invalid and ages out the last value", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"] });
+  const usage = await startUsageServer(await loadSample());
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-malformed-"));
+  const logs: string[] = [];
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, usage.origin);
+    const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    const kept = structuredClone(reader.snapshots);
+    usage.state.wsMode = "malformed-provider";
+    await reader.refresh();
+    assert.equal(reader.health.state, "degraded");
+    assert.deepEqual(reader.snapshots, kept, "the last valid snapshots are retained");
+    assert.deepEqual(logs, ["T3 usage connection unavailable: response is unsupported or too large."]);
+    context.mock.timers.tick(5 * 60_000 + 1_000);
+    await reader.refresh();
+    assert.equal(reader.health.state, "degraded");
+    assert.deepEqual(reader.snapshots, {}, "stale snapshots clear once the last good poll ages out");
+    secretFree(logs);
+  } finally {
+    await usage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader keeps valid empty, unavailable, and extra unknown provider results", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async () => {
+  const usage = await startUsageServer(await loadSample());
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-authoritative-"));
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, usage.origin);
+    const reader = new T3UsageReader(() => {}, { configPath, runtimePath });
+    await reader.refresh();
+    assert.equal(reader.snapshots["t3-codex"]?.windows.length, 2);
+    usage.state.wsMode = "empty-windows";
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    const empty = reader.snapshots["t3-codex"];
+    assert.deepEqual(empty?.windows, [], "valid empty windows clear immediately");
+    assert.equal(reader.snapshots["t3-claude"], undefined);
+    usage.state.wsMode = "sample";
+    await reader.refresh();
+    assert.equal(reader.snapshots["t3-codex"]?.windows.length, 2);
+    usage.state.wsMode = "unavailable";
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    const unavailable = reader.snapshots["t3-codex"];
+    assert.deepEqual(unavailable, {
+      windows: [],
+      observedAt: Date.parse("2026-11-13T01:39:13.318Z"),
+      resetCreditsAvailable: null,
+      resetCreditsApplicable: null,
+    });
+    usage.state.wsMode = "sample";
+    await reader.refresh();
+    assert.equal(reader.snapshots["t3-codex"]?.windows.length, 2);
+    usage.state.wsMode = "unknown-driver";
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    assert.deepEqual(
+      reader.snapshots["t3-codex"]?.windows.map((window) => [window.id, window.usedPercent]),
+      [["primary", 13]],
+      "an extra unknown driver leaves the known result intact",
+    );
+    assert.equal("t3-mystery" in reader.snapshots, false);
+  } finally {
+    await usage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader treats a malformed known provider from the SSH reader as invalid and ages it out", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"] });
+  const local = await startUsageServer(await loadSample());
+  const remote = await startUsageServer(await loadSample());
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-ssh-malformed-"));
+  const remoteHome = join(root, "remote-home");
+  const logs: string[] = [];
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, local.origin);
+    const connection = { host: "fixture-host", environmentId: "fixture-environment", token: "fixture-token" };
+    await writeFile(
+      configPath,
+      JSON.stringify({ origin: local.origin, token: "fixture-token", sshConnections: [connection] }),
+      { mode: 0o600 },
+    );
+    const remoteRoot = join(remoteHome, ".t3", "userdata");
+    await mkdir(remoteRoot, { recursive: true });
+    await writeFile(
+      join(remoteRoot, "server-runtime.json"),
+      JSON.stringify({ version: 1, pid: process.pid, origin: remote.origin }),
+    );
+    await writeFile(join(remoteRoot, "environment-id"), "fixture-environment");
+    const spawn = childProcess.spawn;
+    context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+      assert.equal(command, "/usr/bin/ssh");
+      return spawn("/bin/sh", ["-c", args.at(-1)!], {
+        ...options,
+        env: { ...process.env, HOME: remoteHome },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    });
+    syncBuiltinESMExports();
+
+    await rm(runtimePath);
+    const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    assert.equal(reader.snapshots["t3-codex"]?.windows.length, 2);
+
+    remote.state.wsMode = "malformed-provider";
+    const compact = await t3SshRequest("fixture-host", { ...connection, usage: true }, new AbortController().signal);
+    assert.doesNotMatch(JSON.stringify(compact), /instanceId|label|cursor/u, "only usage fields leave the SSH host");
+    await reader.refresh();
+    assert.equal(reader.snapshots["t3-codex"]?.windows.length, 2, "the last remote value is retained");
+    context.mock.timers.tick(5 * 60_000 + 1_000);
+    await reader.refresh();
+    assert.deepEqual(reader.snapshots, {}, "stale remote snapshots clear once the last good poll ages out");
+    assert.ok(logs.includes("T3 usage over SSH unavailable: request or remote T3 server failed."));
+    secretFree(logs);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    await local.close();
+    await remote.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+type FakeSshChild = EventEmitter & { stdin: PassThrough; stdout: PassThrough; kill: () => void };
+
+async function drainTurns(): Promise<void> {
+  for (let turn = 0; turn < 8; turn++) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+for (const stage of ["ticket", "socket", "ssh"] as const) {
+  test(`T3 usage reader stop cancels a pending ${stage} wait without publishing and allows a later poll`, {
+    skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+  }, async (context) => {
+    const usage = await startUsageServer(await loadSample());
+    const root = await mkdtemp(join(tmpdir(), `deck-t3-usage-stop-${stage}-`));
+    const logs: string[] = [];
+    try {
+      const { configPath, runtimePath } = await writeConnection(root, usage.origin);
+      const connection = { host: "fixture-host", environmentId: "fixture-environment", token: "fixture-token" };
+      if (stage === "ssh") {
+        await writeFile(
+          configPath,
+          JSON.stringify({ origin: usage.origin, token: "fixture-token", sshConnections: [connection] }),
+          { mode: 0o600 },
+        );
+      }
+      const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+      if (stage === "ssh") {
+        usage.state.ticketMode = "unauthorized";
+        const children: FakeSshChild[] = [];
+        const signals: AbortSignal[] = [];
+        context.mock.method(
+          childProcess,
+          "spawn",
+          (command: string, args: string[], options: { signal: AbortSignal }) => {
+            assert.equal(command, "/usr/bin/ssh");
+            assert.equal(args.includes("fixture-token"), false);
+            const child = new EventEmitter() as FakeSshChild;
+            child.stdin = new PassThrough();
+            child.stdout = new PassThrough();
+            child.kill = () => {};
+            signals.push(options.signal);
+            children.push(child);
+            if (children.length > 1) {
+              child.stdin.on("finish", () => {
+                child.stdout.end(
+                  JSON.stringify({
+                    providers: [
+                      {
+                        driver: "codex",
+                        usageLimits: {
+                          checkedAt: "2026-11-13T01:39:13.318Z",
+                          windows: [
+                            {
+                              id: "primary",
+                              kind: "session",
+                              usedPercent: 55,
+                              windowDurationMins: 300,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  }),
+                );
+                child.emit("close", 0);
+              });
+            }
+            return child;
+          },
+        );
+        syncBuiltinESMExports();
+        const pending = reader.refresh();
+        await waitForMarker(() => assert.equal(children.length, 1, "the reader must reach SSH"));
+        assert.equal(signals[0]!.aborted, false);
+        reader.stop();
+        await pending;
+        assert.equal(signals[0]!.aborted, true, "stop must abort the pending SSH request");
+        children[0]!.stdout.end(
+          JSON.stringify({
+            providers: [
+              {
+                driver: "codex",
+                usageLimits: {
+                  checkedAt: "2026-11-13T01:39:13.318Z",
+                  windows: [{ id: "primary", kind: "session", usedPercent: 77, windowDurationMins: 300 }],
+                },
+              },
+            ],
+          }),
+        );
+        children[0]!.emit("close", 0);
+        await drainTurns();
+        assert.equal(reader.health.state, "connecting");
+        assert.deepEqual(reader.snapshots, {});
+        assert.deepEqual(logs, []);
+        usage.state.ticketMode = "ok";
+        usage.state.wsMode = "sample";
+        await reader.refresh();
+        assert.equal(children.length, 2);
+        assert.equal(reader.health.state, "ready");
+        assert.equal(reader.snapshots["t3-codex"]?.windows[0]?.usedPercent, 13);
+      } else if (stage === "ticket") {
+        usage.state.ticketMode = "held";
+        const pending = reader.refresh();
+        await waitForMarker(() => assert.equal(usage.state.ticketRequests, 1, "the reader must reach the ticket"));
+        reader.stop();
+        await pending;
+        usage.state.heldTickets.shift()?.();
+        await drainTurns();
+        assert.equal(reader.health.state, "connecting");
+        assert.deepEqual(reader.snapshots, {});
+        assert.deepEqual(logs, []);
+        usage.state.ticketMode = "ok";
+        await reader.refresh();
+        assert.equal(reader.health.state, "ready");
+        assert.equal(usage.state.ticketRequests, 2);
+        assert.equal(reader.snapshots["t3-codex"]?.windows[0]?.usedPercent, 13);
+      } else {
+        usage.state.wsMode = "hang";
+        const pending = reader.refresh();
+        await waitForMarker(() => assert.equal(usage.state.wsTickets.length, 1, "the reader must reach the socket"));
+        reader.stop();
+        await pending;
+        await waitForMarker(() => assert.equal(usage.state.wsClosed, 1, "the cancelled socket must be released"));
+        assert.equal(reader.health.state, "connecting");
+        assert.deepEqual(reader.snapshots, {});
+        assert.deepEqual(logs, []);
+        usage.state.wsMode = "sample";
+        await reader.refresh();
+        assert.equal(reader.health.state, "ready");
+        assert.equal(usage.state.wsTickets.length, 2);
+        assert.equal(reader.snapshots["t3-codex"]?.windows[0]?.usedPercent, 13);
+      }
+      secretFree(logs);
+    } finally {
+      if (stage === "ssh") {
+        context.mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+      await usage.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("T3 usage reader fills providers the local server reports without windows from a saved SSH environment", {
   skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
 }, async (context) => {
@@ -801,6 +1382,242 @@ test("T3 usage reader fills providers the local server reports without windows f
     syncBuiltinESMExports();
     await local.close();
     await remote.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader expires each saved SSH snapshot from its own success time", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"] });
+  const local = await startUsageServer(await sampleFor("codex"));
+  const remoteA = await startUsageServer(await sampleFor("claudeAgent"));
+  const remoteB = await startUsageServer(await sampleFor("opencode"));
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-cache-"));
+  const logs: string[] = [];
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, local.origin);
+    const connectionA = { host: "fixture-a", environmentId: "env-a", token: "token-a" };
+    const connectionB = { host: "fixture-b", environmentId: "env-b", token: "token-b" };
+    const writeConnections = (connections: unknown[]) =>
+      writeFile(
+        configPath,
+        JSON.stringify({ origin: local.origin, token: "fixture-token", sshConnections: connections }),
+        { mode: 0o600 },
+      );
+    await writeConnections([connectionA, connectionB]);
+    const homeA = await writeRemoteEnvironment(root, "home-a", remoteA.origin, "env-a");
+    const homeB = await writeRemoteEnvironment(root, "home-b", remoteB.origin, "env-b");
+    const homes: Record<string, string> = { "fixture-a": homeA, "fixture-b": homeB };
+    const spawn = childProcess.spawn;
+    context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+      assert.equal(command, "/usr/bin/ssh");
+      assert.equal(
+        args.includes("token-a") || args.includes("token-b") || args.includes("fixture-token"),
+        false,
+        "credentials never enter SSH arguments",
+      );
+      const home = homes[args.at(-2) ?? ""];
+      assert.ok(home, "each saved SSH connection reaches its own stub");
+      return spawn("/bin/sh", ["-c", args.at(-1)!], {
+        ...options,
+        env: { ...process.env, HOME: home },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    });
+    syncBuiltinESMExports();
+    local.state.wsMode = "hang";
+    const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+    await timeoutLocalPoll(reader, local);
+    assert.equal(reader.health.state, "ready");
+    assert.deepEqual(reader.stale, {});
+    const claude = reader.snapshots["t3-claude"];
+    const opencode = reader.snapshots["t3-opencode"];
+    assert.ok(claude && opencode);
+
+    context.mock.timers.tick(4 * 60_000);
+    remoteA.state.wsMode = "error-exit";
+    await timeoutLocalPoll(reader, local);
+    assert.equal(reader.health.state, "ready");
+    assert.equal(reader.snapshots["t3-claude"], claude, "the failed environment reuses its cached snapshot");
+    assert.deepEqual(reader.snapshots["t3-opencode"], opencode);
+    assert.deepEqual(reader.stale, { "t3-claude": true }, "only the cached provider is stale");
+    await timeoutLocalPoll(reader, local);
+    assert.deepEqual(reader.stale, { "t3-claude": true }, "repeated reuse does not refresh the cached age");
+
+    context.mock.timers.tick(60_000 + 1_000);
+    await timeoutLocalPoll(reader, local);
+    assert.equal(reader.health.state, "ready");
+    assert.equal(reader.snapshots["t3-claude"], undefined, "the failed environment expires after five minutes");
+    assert.deepEqual(reader.snapshots["t3-opencode"], opencode);
+    assert.deepEqual(reader.stale, {});
+    await timeoutLocalPoll(reader, local);
+    assert.equal(reader.snapshots["t3-claude"], undefined, "repeated polls do not restore an expired cache");
+
+    remoteB.state.wsMode = "error-exit";
+    await timeoutLocalPoll(reader, local);
+    assert.equal(reader.health.state, "degraded");
+    assert.deepEqual(reader.snapshots["t3-opencode"], opencode);
+    assert.deepEqual(reader.stale, { "t3-opencode": true });
+    await timeoutLocalPoll(reader, local);
+    assert.deepEqual(reader.snapshots["t3-opencode"], opencode, "cached provider stays until its own five minutes");
+    context.mock.timers.tick(5 * 60_000 + 1_000);
+    await timeoutLocalPoll(reader, local);
+    assert.deepEqual(reader.snapshots, {}, "both failed snapshots disappear just past five minutes");
+    assert.deepEqual(reader.stale, {});
+    await timeoutLocalPoll(reader, local);
+    assert.deepEqual(reader.snapshots, {}, "repeated failed polls keep expired snapshots gone");
+
+    remoteB.state.wsMode = "sample";
+    await timeoutLocalPoll(reader, local);
+    assert.equal(reader.health.state, "ready");
+    assert.deepEqual(reader.snapshots["t3-opencode"], opencode, "recovery publishes fresh windows");
+    assert.deepEqual(reader.stale, {});
+    secretFree(logs);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    await local.close();
+    await remoteA.close();
+    await remoteB.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader discards cached values when a saved connection changes or is removed", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  const local = await startUsageServer(await sampleFor("codex"));
+  const remoteA = await startUsageServer(await sampleFor("claudeAgent"));
+  const remoteB = await startUsageServer(await sampleFor("opencode"));
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-identity-"));
+  const logs: string[] = [];
+  try {
+    local.state.wsMode = "unavailable";
+    const { configPath, runtimePath } = await writeConnection(root, local.origin);
+    const connectionA = { host: "fixture-a", environmentId: "env-a", token: "token-a" };
+    const connectionB = { host: "fixture-b", environmentId: "env-b", token: "token-b" };
+    const writeConnections = (connections: unknown[]) =>
+      writeFile(
+        configPath,
+        JSON.stringify({ origin: local.origin, token: "fixture-token", sshConnections: connections }),
+        { mode: 0o600 },
+      );
+    await writeConnections([connectionA, connectionB]);
+    const homeA = await writeRemoteEnvironment(root, "home-a", remoteA.origin, "env-a");
+    const homeB = await writeRemoteEnvironment(root, "home-b", remoteB.origin, "env-b");
+    const homes: Record<string, string> = { "fixture-a": homeA, "fixture-b": homeB };
+    const spawn = childProcess.spawn;
+    context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+      assert.equal(command, "/usr/bin/ssh");
+      return spawn("/bin/sh", ["-c", args.at(-1)!], {
+        ...options,
+        env: { ...process.env, HOME: homes[args.at(-2) ?? ""]! },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    });
+    syncBuiltinESMExports();
+    const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    assert.ok(reader.snapshots["t3-claude"] && reader.snapshots["t3-opencode"]);
+    assert.deepEqual(reader.stale, {});
+
+    remoteA.state.wsMode = "error-exit";
+    remoteB.state.wsMode = "error-exit";
+    await reader.refresh();
+    assert.deepEqual(reader.stale, { "t3-claude": true, "t3-opencode": true });
+    assert.ok(reader.snapshots["t3-claude"] && reader.snapshots["t3-opencode"]);
+
+    await writeConnections([{ ...connectionA, token: "token-replaced" }, connectionB]);
+    await reader.refresh();
+    assert.equal(
+      reader.snapshots["t3-claude"],
+      undefined,
+      "a changed connection identity discards its cache immediately",
+    );
+    assert.ok(reader.snapshots["t3-opencode"], "unchanged connection keeps its cached value");
+    assert.deepEqual(reader.stale, { "t3-opencode": true });
+
+    await writeConnections([{ ...connectionA, token: "token-replaced" }]);
+    await reader.refresh();
+    assert.equal(reader.snapshots["t3-opencode"], undefined, "a removed connection discards its cache immediately");
+    assert.deepEqual(reader.stale, {});
+
+    remoteA.state.wsMode = "sample";
+    remoteB.state.wsMode = "sample";
+    await writeConnections([connectionA, connectionB]);
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    assert.ok(reader.snapshots["t3-claude"] && reader.snapshots["t3-opencode"]);
+    assert.deepEqual(reader.stale, {}, "recovery clears stale marks");
+    secretFree(logs);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    await local.close();
+    await remoteA.close();
+    await remoteB.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader prefers fresh local windows then fresh SSH in configuration order", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  const local = await startUsageServer(await sampleFor("codex", 13));
+  const remoteA = await startUsageServer(await sampleFor("codex", 55));
+  const remoteB = await startUsageServer(await sampleFor("codex", 77));
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-order-"));
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, local.origin);
+    const connectionA = { host: "fixture-a", environmentId: "env-a", token: "token-a" };
+    const connectionB = { host: "fixture-b", environmentId: "env-b", token: "token-b" };
+    const writeConnections = (connections: unknown[]) =>
+      writeFile(
+        configPath,
+        JSON.stringify({ origin: local.origin, token: "fixture-token", sshConnections: connections }),
+        { mode: 0o600 },
+      );
+    await writeConnections([connectionA, connectionB]);
+    const homeA = await writeRemoteEnvironment(root, "home-a", remoteA.origin, "env-a");
+    const homeB = await writeRemoteEnvironment(root, "home-b", remoteB.origin, "env-b");
+    const homes: Record<string, string> = { "fixture-a": homeA, "fixture-b": homeB };
+    const spawn = childProcess.spawn;
+    context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+      assert.equal(command, "/usr/bin/ssh");
+      return spawn("/bin/sh", ["-c", args.at(-1)!], {
+        ...options,
+        env: { ...process.env, HOME: homes[args.at(-2) ?? ""]! },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    });
+    syncBuiltinESMExports();
+    const reader = new T3UsageReader(() => {}, { configPath, runtimePath });
+    await reader.refresh();
+    assert.equal(reader.snapshots["t3-codex"]?.windows[0]?.usedPercent, 13, "fresh local windows win");
+
+    local.state.wsMode = "error-exit";
+    await reader.refresh();
+    assert.equal(
+      reader.snapshots["t3-codex"]?.windows[0]?.usedPercent,
+      55,
+      "first SSH environment supplies fresh windows",
+    );
+
+    await writeConnections([connectionB, connectionA]);
+    await reader.refresh();
+    assert.equal(
+      reader.snapshots["t3-codex"]?.windows[0]?.usedPercent,
+      77,
+      "SSH precedence follows configuration order",
+    );
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    await local.close();
+    await remoteA.close();
+    await remoteB.close();
     await rm(root, { recursive: true, force: true });
   }
 });

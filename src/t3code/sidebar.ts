@@ -11,7 +11,8 @@ function isNested(thread: RecordValue): boolean {
 // T3 marks a thread unread only once the user has opened it. Work another agent drives may never be opened,
 // and its accumulated history must not reach the queue, so it does not wait to be read.
 export function staysUntilRead(thread: RecordValue): boolean {
-  return Boolean(thread.lastVisitedAt) && !isNested(thread) && delegation(thread) === undefined;
+  const visitedAt = typeof thread.lastVisitedAt === "string" ? Date.parse(thread.lastVisitedAt) : NaN;
+  return Number.isSafeInteger(visitedAt) && visitedAt > 0 && !isNested(thread) && delegation(thread) === undefined;
 }
 
 // Mirrors which nested requests T3 surfaces to the user: the calling agent answers an ordinary
@@ -41,7 +42,12 @@ export function sidebarThreads(
   threads: RecordValue[],
   isShown: (thread: RecordValue) => boolean,
 ): { thread: RecordValue; asked: boolean; delegatedFrom?: ThreadRef }[] {
-  const byId = new Map(threads.map((thread) => [thread.id, thread]));
+  // Parent lookup and slot keys require one retained row per case-sensitive identity in this environment.
+  const byId = new Map<unknown, RecordValue>();
+  for (const thread of threads) {
+    if (byId.has(thread.id)) throw new Error("Conflicting thread identity");
+    byId.set(thread.id, thread);
+  }
   const asked = new Set<RecordValue>();
   for (const thread of threads) {
     const hideable = isNested(thread) || delegation(thread) !== undefined;

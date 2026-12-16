@@ -127,9 +127,13 @@ function createT3UsageStub(): T3UsageStub {
     snapshots: {},
     health: { state: "connecting", reason: "awaiting-snapshot", changedAt: 1 },
     refreshCalls: 0,
+    stopCalls: 0,
     async refresh() {
       stub.refreshCalls++;
       await stub.refreshGate;
+    },
+    stop() {
+      stub.stopCalls++;
     },
   };
   return stub;
@@ -137,10 +141,13 @@ function createT3UsageStub(): T3UsageStub {
 
 type T3UsageStub = {
   snapshots: Partial<Record<"t3-codex" | "t3-claude" | "t3-opencode", UsageSnapshot>>;
+  stale?: Partial<Record<"t3-codex" | "t3-claude" | "t3-opencode", boolean>>;
   health: HostHealth;
   refreshCalls: number;
+  stopCalls: number;
   refreshGate?: Promise<void>;
   refresh(): Promise<void>;
+  stop(): void;
 };
 
 function createDeck(
@@ -1445,6 +1452,35 @@ test("T3 usage polls only with a T3 key and at most once every 60 seconds", asyn
   assert.equal(deck.t3Usage.refreshCalls, 2, "the next minute polls again");
 });
 
+test("controller stop notifies T3 usage once and a restarted generation polls within the normal cadence", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const deck = createDeck();
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck);
+  const key = fakeKey("t3-usage-stop");
+  const settings = {
+    source: "t3-claude" as const,
+    mode: "five-hour" as const,
+    topWindow: "five-hour" as const,
+    bottomWindow: "weekly" as const,
+    showRemaining: false,
+    overviewLayout: "bars" as const,
+  };
+  deck.controller.registerUsageLimit(key.action, settings);
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 1);
+  deck.controller.stop();
+  assert.equal(deck.t3Usage.stopCalls, 1, "controller stop notifies T3 usage exactly once");
+  deck.controller.stop();
+  assert.equal(deck.t3Usage.stopCalls, 1, "repeated stop does not notify T3 usage again");
+  await deck.controller.start();
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 1, "restart keeps the existing usage cadence");
+  context.mock.timers.tick(60_000);
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 2, "the restarted generation polls again after the normal cadence");
+});
+
 test("T3 usage shows retained windows while degraded and a dash while offline", async () => {
   const deck = createDeck();
   deck.t3Usage.snapshots = { "t3-opencode": t3UsageSnapshot(monthlyNine) };
@@ -1470,6 +1506,59 @@ test("T3 usage shows retained windows while degraded and a dash while offline", 
   const offline = key.images.at(-1)!;
   assert.doesNotMatch(offline, /data-usage-used=/);
   assert.match(offline, />—<\/text>/);
+});
+
+test("T3 usage warns only for stale providers and clears the warning on recovery", async () => {
+  const deck = createDeck();
+  deck.t3Usage.snapshots = {
+    "t3-codex": t3UsageSnapshot([
+      {
+        id: "primary",
+        kind: "five-hour",
+        usedPercent: 13,
+        remainingPercent: 87,
+        windowDurationMins: 300,
+        resetsAt: null,
+      },
+    ]),
+    "t3-claude": t3UsageSnapshot([
+      {
+        id: "five_hour",
+        kind: "five-hour",
+        usedPercent: 7,
+        remainingPercent: 93,
+        windowDurationMins: 300,
+        resetsAt: null,
+      },
+    ]),
+  };
+  deck.t3Usage.stale = { "t3-claude": true };
+  deck.t3Usage.health = { state: "ready", changedAt: 1 };
+  const codexKey = fakeKey("fresh-codex");
+  const claudeKey = fakeKey("stale-claude");
+  const settings = {
+    mode: "five-hour" as const,
+    topWindow: "five-hour" as const,
+    bottomWindow: "weekly" as const,
+    showRemaining: false,
+    overviewLayout: "bars" as const,
+  };
+  deck.controller.registerUsageLimit(codexKey.action, { ...settings, source: "t3-codex" });
+  deck.controller.registerUsageLimit(claudeKey.action, { ...settings, source: "t3-claude" });
+  await settle();
+
+  assert.match(codexKey.images.at(-1)!, /data-usage-used="13"/);
+  assert.match(codexKey.images.at(-1)!, /#21D653/, "the fresh provider keeps the normal colour");
+  assert.doesNotMatch(codexKey.images.at(-1)!, /#FF7A1A/);
+  assert.match(claudeKey.images.at(-1)!, /data-usage-used="7"/);
+  assert.match(claudeKey.images.at(-1)!, /#FF7A1A/, "only the cached provider shows the warning colour");
+
+  deck.t3Usage.stale = {};
+  deck.t3Usage.health = { state: "ready", changedAt: 2 };
+  await deck.controller.toggleTargetHost();
+  await settle();
+  assert.match(claudeKey.images.at(-1)!, /#21D653/, "recovery restores the normal colour");
+  assert.doesNotMatch(claudeKey.images.at(-1)!, /#FF7A1A/);
 });
 
 test("usage key presses send no commands and spend no reset credits", async () => {

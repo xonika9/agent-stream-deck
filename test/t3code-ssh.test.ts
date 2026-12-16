@@ -28,6 +28,7 @@ test("remote Python reader filters growing history before SSH and fails closed o
     thread("done", "completed", { latestRunCompletedAt: iso() }),
     thread("failed", "failed", { latestRunCompletedAt: iso() }),
     thread("unread", "completed", { latestRunCompletedAt: iso(-600_000), lastVisitedAt: iso(-700_000) }),
+    thread("failed-unread", "failed", { latestRunCompletedAt: iso(-600_000), lastVisitedAt: iso(-700_000) }),
     thread("subagent", "waiting", {
       creationSource: "mcp",
       delegatedFrom: { environmentId: "origin-environment", threadId: "origin", title: "must-not-cross-ssh" },
@@ -40,6 +41,32 @@ test("remote Python reader filters growing history before SSH and fails closed o
     thread("settled", "running", { settledOverride: "settled" }),
     thread("snoozed", "running", { snoozedUntil: iso(60_000) }),
     thread("viewed", "completed", { latestRunCompletedAt: iso(), lastVisitedAt: iso() }),
+    thread("old-completed-missing", "completed", { latestRunCompletedAt: iso(-600_000) }),
+    thread("old-failed-missing", "failed", { latestRunCompletedAt: iso(-600_000) }),
+    thread("old-completed-invalid", "completed", {
+      latestRunCompletedAt: iso(-600_000),
+      lastVisitedAt: "not-a-date",
+    }),
+    thread("old-failed-invalid", "failed", {
+      latestRunCompletedAt: iso(-600_000),
+      lastVisitedAt: "not-a-date",
+    }),
+    thread("old-completed-zero", "completed", {
+      latestRunCompletedAt: iso(-600_000),
+      lastVisitedAt: "1970-01-01T00:00:00.000Z",
+    }),
+    thread("old-failed-zero", "failed", {
+      latestRunCompletedAt: iso(-600_000),
+      lastVisitedAt: "1970-01-01T00:00:00.000Z",
+    }),
+    thread("old-completed-later", "completed", {
+      latestRunCompletedAt: iso(-600_000),
+      lastVisitedAt: iso(-500_000),
+    }),
+    thread("old-failed-later", "failed", {
+      latestRunCompletedAt: iso(-600_000),
+      lastVisitedAt: iso(-500_000),
+    }),
     ...[
       { lineage: { parentThreadId: "working", relationshipToParent: "subagent" } },
       { lineage: { parentThreadId: "working", relationshipToParent: "fork", sideChat: true } },
@@ -101,12 +128,12 @@ test("remote Python reader filters growing history before SSH and fails closed o
     assert.equal(result.schemaVersion, 2);
     assert.deepEqual(
       result.threads.map((item) => item.id),
-      ["working", "approval", "background", "done", "failed", "unread", "subagent"],
+      ["working", "approval", "background", "done", "failed", "unread", "failed-unread", "subagent"],
     );
     assert.equal(result.threads[0]?.title, 'Задача 😀 ["{}"]');
     assert.equal(result.threads[1]?.pendingRuntimeRequest, true);
     assert.deepEqual(result.threads[2]?.pendingBackgroundTasks, [true]);
-    assert.deepEqual(result.threads[6], {
+    assert.deepEqual(result.threads[7], {
       id: "subagent",
       title: 'Задача 😀 ["{}"]',
       status: "waiting",
@@ -148,6 +175,74 @@ test("remote Python reader filters growing history before SSH and fails closed o
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(root, { recursive: true, force: true });
   }
+});
+
+function boundaryRecord(units: number): string {
+  const prefix = '"\\u0001';
+  const remaining = units - prefix.length - 1;
+  const emoji = "😀".repeat(Math.floor(remaining / 2));
+  const ascii = "a".repeat(remaining % 2);
+  return `${prefix}${emoji}${ascii}"`;
+}
+
+test("remote Python reader matches the local UTF-16 unit record ceiling with split emoji input", {
+  skip: process.platform === "win32",
+}, async () => {
+  const active = { id: "active", title: "ok\u0001", status: "running" };
+  const snapshot = (units: number) =>
+    `{"schemaVersion":2,"threads":[${JSON.stringify(active)}],"projects":[${boundaryRecord(units)}]}`;
+  const program = `import base64, json, sys, urllib.request
+config = json.load(sys.stdin)
+exec(config["reader"])
+origin = "http://127.0.0.1:12345"
+raw = base64.b64decode(config["payload"])
+class Response:
+ def __init__(self):
+  self.first, self.offset = True, config["split"]
+ def __enter__(self): return self
+ def __exit__(self, *args): pass
+ def read1(self, size):
+  if self.first:
+   self.first = False
+   return raw[:self.offset]
+  if self.offset >= len(raw): return b""
+  end = min(len(raw), self.offset + 65536)
+  chunk = raw[self.offset:end]
+  self.offset = end
+  return chunk
+class Opener:
+ def __init__(self): self.response = Response()
+ def open(self, *args, **kwargs): return self.response
+opener = Opener()
+try:
+ print(json.dumps({"result": read_shell("fixture-token", 0)}))
+except Exception as error:
+ print(json.dumps({"error": str(error)}))
+`;
+  const run = (units: number) => {
+    const raw = Buffer.from(snapshot(units));
+    const emoji = Buffer.from("😀");
+    const split = raw.indexOf(emoji) + 1;
+    assert.ok(split > 1 && split < raw.length);
+    const result = childProcess.spawnSync("python3", ["-c", program], {
+      input: JSON.stringify({ reader: REMOTE_SHELL_READER, payload: raw.toString("base64"), split }),
+      encoding: "utf8",
+      signal: AbortSignal.timeout(12_000),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout) as { result?: { schemaVersion: number; threads: unknown[] }; error?: string };
+  };
+  const passed = run(262_144);
+  assert.equal(passed.error, undefined);
+  assert.deepEqual(passed.result?.threads, [
+    {
+      ...active,
+      pendingRuntimeRequest: false,
+      hasActionableProposedPlan: false,
+      pendingBackgroundTasks: [],
+    },
+  ]);
+  assert.deepEqual(run(262_145), { error: "record size" });
 });
 
 test("remote Python deadline stops a continuously readable shell and closes the response", {
