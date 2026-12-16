@@ -57,8 +57,16 @@ type MicroActionRegistration = { action: KeyAction<{}>; slot: MicroActionSlot };
 type UsageLimitRegistration = { action: KeyAction<{}>; settings: UsageKeySettings };
 type UsageOverviewRegistration = { action: KeyAction<{}>; settings: UsageKeySettings };
 type ActionIdentity = { id: string };
-type DisplayState = { action: KeyAction<{}>; generation: number; revision: number; cleared: boolean; image?: string };
-type AgentPress = { assignment?: RoutedAgentSlot; down: Promise<void>; abort: AbortController };
+type DisplayState = {
+  action: KeyAction<{}>;
+  generation: number;
+  revision: number;
+  cleared: boolean;
+  image?: string;
+  /** Last agent route delivered to this registration; `null` is an explicit empty slot. */
+  route?: RoutedAgentSlot | null;
+};
+type AgentPress = { assignment?: RoutedAgentSlot; down: Promise<void>; abort: AbortController; failed: boolean };
 type AgentButton = { press?: AgentPress; active: Set<AgentPress>; tail?: Promise<void> };
 type DisplayPass = { promise: Promise<void>; resolve(): void; reject(error: unknown): void };
 export type AgentDisplaySettings = {
@@ -112,8 +120,11 @@ export class DeckController {
   private t3UsageInFlight?: Promise<void>;
   private lastT3UsagePoll = 0;
   private sourceUnsubscribes: (() => void)[] = [];
+  private readonly stopListeners = new Set<() => void>();
   private projectionQueued = false;
   private codexStarted = false;
+  private codexStartInFlight?: Promise<void>;
+  private codexStartRetryAt = 0;
   private stopped = false;
   private animationFrame = 0;
   private lastAssignmentSignature = "";
@@ -124,7 +135,10 @@ export class DeckController {
   private activeQueueEnabled = false;
   private taskSource: TaskSourceSet = new Set(["Codex"]);
 
-  constructor(private readonly sources: DeckControllerDependencies) {}
+  constructor(
+    private readonly sources: DeckControllerDependencies,
+    private readonly platform: NodeJS.Platform = process.platform,
+  ) {}
 
   private get codex(): CodexSource {
     return this.sources.codex;
@@ -149,6 +163,8 @@ export class DeckController {
     this.quotaInFlight = undefined;
     this.t3UsageInFlight = undefined;
     this.codexStarted = false;
+    this.codexStartInFlight = undefined;
+    this.codexStartRetryAt = 0;
     this.displayStates.clear();
     this.stopped = false;
     for (const unsubscribe of this.sourceUnsubscribes) unsubscribe();
@@ -172,17 +188,11 @@ export class DeckController {
     void this.syncTaskSourceDemand().catch((error) =>
       streamDeck.logger.error(`Source preparation failed: ${String(error)}`),
     );
+    const starting = this.startCodex(generation);
     this.refreshOwners();
     this.scheduleRefresh(generation);
     this.scheduleAnimation(generation);
-    await this.codex.start();
-    if (!this.isCurrentGeneration(generation)) return;
-    this.codexStarted = true;
-    void this.syncTaskSourceDemand().catch((error) =>
-      streamDeck.logger.error(`Source preparation failed: ${String(error)}`),
-    );
-    void this.refresh();
-    void this.refreshDisplay().catch((error) => streamDeck.logger.error(`Display projection failed: ${String(error)}`));
+    await starting;
   }
 
   private isCurrentGeneration(generation: number): boolean {
@@ -195,23 +205,31 @@ export class DeckController {
       if (!this.isCurrentGeneration(generation)) return;
       this.showContextRings = settings.showContextRings !== false;
       this.activeQueueEnabled = settings.activeQueueEnabled === true;
-      this.taskSource = parseTaskSources(settings);
+      this.taskSource = parseTaskSources(settings, this.platform);
     } catch (error) {
       if (this.isCurrentGeneration(generation))
         streamDeck.logger.warn(`Agent display settings were unavailable; using defaults: ${String(error)}`);
     }
   }
 
+  onStop(listener: () => void): () => void {
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
+  }
+
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
     this.displayGeneration++;
+    for (const listener of this.stopListeners) listener();
     this.titleListener?.dispose();
     this.titleListener = undefined;
     this.displayStates.clear();
     for (const unsubscribe of this.sourceUnsubscribes) unsubscribe();
     this.sourceUnsubscribes = [];
     this.codexStarted = false;
+    this.codexStartInFlight = undefined;
+    this.codexStartRetryAt = 0;
     this.refreshInFlight = undefined;
     this.quotaInFlight = undefined;
     this.t3UsageInFlight = undefined;
@@ -241,7 +259,7 @@ export class DeckController {
   setAgentDisplaySettings(settings: AgentDisplaySettings): void {
     const showContextRings = settings.showContextRings !== false;
     const activeQueueEnabled = settings.activeQueueEnabled === true;
-    const taskSource = parseTaskSources(settings);
+    const taskSource = parseTaskSources(settings, this.platform);
     const contextRingsChanged = this.showContextRings !== showContextRings;
     const activeQueueChanged = this.activeQueueEnabled !== activeQueueEnabled;
     const taskSourceChanged = !taskSourcesEqual(this.taskSource, taskSource);
@@ -372,29 +390,45 @@ export class DeckController {
         }
       });
     }
-    const button = this.agentButtons.get(action.id) ?? { active: new Set<AgentPress>() };
+    const existing = this.agentButtons.get(action.id);
+    if (existing?.press && !existing.press.failed) return existing.press.down;
+    const button = existing ?? { active: new Set<AgentPress>() };
     this.agentButtons.set(action.id, button);
-    const assignment = this.routedSlots[slot];
+    if (button.press) button.active.delete(button.press);
+    const state = this.displayStates.get(action.id);
+    const route = state && state.generation === this.displayGeneration ? state.route : undefined;
+    const displayed = route !== undefined ? (route ?? undefined) : this.routedSlots[slot];
+    const assignment = displayed && this.isAssignmentSourceEnabled(displayed) ? displayed : undefined;
     const emptyAllowed = this.effectiveActiveQueueEnabled();
     const abort = new AbortController();
+    const press: AgentPress = { assignment, down: Promise.resolve(), abort, failed: false };
     const down = this.enqueueAgent(action.id, button, async () => {
       if (abort.signal.aborted) return;
-      if (!assignment) {
+      const current = press.assignment;
+      if (!current) {
         if (emptyAllowed) return;
         throw new Error(`No Codex task is assigned to global agent slot ${slot + 1}.`);
       }
-      if (assignment.taskSource === "t3code") {
-        if (await this.t3Code.open(assignment, abort.signal)) await this.refreshDisplay();
+      if (!this.isAssignmentSourceEnabled(current)) {
+        press.assignment = undefined;
+        if (emptyAllowed) return;
+        throw new Error(`No Codex task is assigned to global agent slot ${slot + 1}.`);
+      }
+      if (current.taskSource === "t3code") {
+        if (await this.t3Code.open(current, abort.signal)) await this.refreshDisplay();
         return;
       }
-      if (assignment.taskSource === "opencode") {
-        if (await this.openCode.open(assignment, abort.signal)) await this.refreshDisplay();
+      if (current.taskSource === "opencode") {
+        if (await this.openCode.open(current, abort.signal)) await this.refreshDisplay();
         return;
       }
-      if (!assignment.threadKey) throw new Error("The selected Codex task has no stable thread identity.");
-      await this.codex.microBridge.sendAgent(assignment.sourceSlot, 1, assignment.threadKey, abort.signal);
+      if (!current.threadKey) throw new Error("The selected Codex task has no stable thread identity.");
+      await this.codex.microBridge.sendAgent(current.sourceSlot, 1, current.threadKey, abort.signal);
     });
-    const press = { assignment, down, abort };
+    press.down = down;
+    void down.catch(() => {
+      press.failed = true;
+    });
     button.press = press;
     button.active.add(press);
     return down;
@@ -438,6 +472,35 @@ export class DeckController {
     await openCodexThread("new");
   }
 
+  private startCodex(generation: number): Promise<void> {
+    if (this.codexStartInFlight) return this.codexStartInFlight;
+    const pending = (async () => {
+      try {
+        await this.codex.start();
+      } catch (error) {
+        if (this.isCurrentGeneration(generation)) this.codexStartRetryAt = Date.now() + 30_000;
+        throw error;
+      }
+      if (!this.isCurrentGeneration(generation)) return;
+      this.codexStarted = true;
+      this.codexStartRetryAt = 0;
+      void this.syncTaskSourceDemand().catch((error) =>
+        streamDeck.logger.error(`Source preparation failed: ${String(error)}`),
+      );
+      void this.refresh();
+      void this.refreshDisplay().catch((error) =>
+        streamDeck.logger.error(`Display projection failed: ${String(error)}`),
+      );
+    })();
+    this.codexStartInFlight = pending;
+    void pending
+      .finally(() => {
+        if (this.codexStartInFlight === pending) this.codexStartInFlight = undefined;
+      })
+      .catch(() => undefined);
+    return pending;
+  }
+
   private refresh(): Promise<void> {
     if (this.stopped || !this.codexStarted) return Promise.resolve();
     if (this.refreshInFlight) return this.refreshInFlight;
@@ -459,6 +522,18 @@ export class DeckController {
 
   private refreshOwners(): void {
     if (this.stopped) return;
+    const startGeneration = this.displayGeneration;
+    if (
+      !this.codexStarted &&
+      !this.codexStartInFlight &&
+      this.isCurrentGeneration(startGeneration) &&
+      Date.now() >= this.codexStartRetryAt
+    ) {
+      void this.startCodex(startGeneration).catch((error) => {
+        if (this.isCurrentGeneration(startGeneration))
+          streamDeck.logger.error(`Codex initialization failed: ${String(error)}`);
+      });
+    }
     void this.refresh();
     void this.t3Code.refresh().catch((error) => streamDeck.logger.error(`T3 refresh failed: ${String(error)}`));
     void this.syncOpenCodeDemand().catch((error) =>
@@ -673,11 +748,12 @@ export class DeckController {
 
   private async renderAgent({ action, slot }: AgentRegistration): Promise<void> {
     const agent = this.routedSlots[slot];
+    const route = agent ?? null;
     const health = this.agentHealth(agent);
     const codexStopped = slot < 4 && health.state === "degraded" && health.reason === "codex-not-running";
     const healthyQueueGap = this.effectiveActiveQueueEnabled() && !agent && health.state === "ready";
     if (codexStopped || healthyQueueGap) {
-      await this.setImage(action, renderAgentBlackKey());
+      await this.setImage(action, renderAgentBlackKey(), undefined, null);
       return;
     }
     const unavailableTitle =
@@ -706,6 +782,8 @@ export class DeckController {
         agent?.contextUsedPercent,
         this.showContextRings && (!agent?.taskSource || agent.taskSource === "codex"),
       ),
+      undefined,
+      route,
     );
   }
 
@@ -723,9 +801,13 @@ export class DeckController {
   private async renderMicroAction({ action, slot }: MicroActionRegistration): Promise<void> {
     const state = this.displayState(action);
     const snapshot = this.targetSnapshot();
-    const keycapId = snapshot?.layout.slots[slot]?.keycapId;
-    if (!keycapId) return;
-    const image = await this.keycapImage(keycapId, snapshot?.theme ?? "dark");
+    if (!snapshot) return;
+    const keycapId = snapshot.layout.slots[slot]?.keycapId;
+    if (!keycapId) {
+      await this.setImage(action, renderFallbackKeycap("", snapshot.theme), state);
+      return;
+    }
+    const image = await this.keycapImage(keycapId, snapshot.theme);
     if (image) await this.setImage(action, image, state);
   }
 
@@ -870,7 +952,12 @@ export class DeckController {
     );
   }
 
-  private async setImage(action: KeyAction<{}>, image: string, state = this.displayState(action)): Promise<void> {
+  private async setImage(
+    action: KeyAction<{}>,
+    image: string,
+    state = this.displayState(action),
+    route?: RoutedAgentSlot | null,
+  ): Promise<void> {
     if (!state || !this.isCurrentDisplay(state)) return;
     if (!state.cleared) {
       const revision = state.revision;
@@ -878,9 +965,13 @@ export class DeckController {
       if (!this.isCurrentDisplay(state)) return;
       if (state.revision === revision) state.cleared = true;
     }
-    if (!this.isCurrentDisplay(state) || state.image === image) return;
-    await action.setImage(image);
-    if (this.isCurrentDisplay(state)) state.image = image;
+    if (!this.isCurrentDisplay(state)) return;
+    if (state.image !== image) {
+      await action.setImage(image);
+      if (!this.isCurrentDisplay(state)) return;
+      state.image = image;
+    }
+    if (route !== undefined) state.route = route;
   }
 
   private resetDisplayState(action: KeyAction<{}>): void {
@@ -889,6 +980,12 @@ export class DeckController {
 
   private effectiveActiveQueueEnabled(): boolean {
     return usesActiveQueue(this.taskSource, this.activeQueueEnabled);
+  }
+
+  private isAssignmentSourceEnabled(assignment: RoutedAgentSlot): boolean {
+    if (assignment.taskSource === "opencode") return this.taskSource.has("OpenCode");
+    if (assignment.taskSource === "t3code") return this.taskSource.has("T3 Code");
+    return this.taskSource.has("Codex");
   }
 
   private renderUsageAction(label: string, action: KeyAction<{}>): void {

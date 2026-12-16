@@ -258,15 +258,105 @@ test("Agent inspector saves a single OpenCode source with its legacy value", asy
   ]);
 });
 
-test("Agent inspector on Windows disables OpenCode and T3 Code", async () => {
-  const { element, connect, receiveSettings, checkedSources } = await loadInspector();
+const INSPECTOR_SOURCE_CASES: ReadonlyArray<{
+  name: string;
+  settings: Record<string, unknown>;
+  mac: string[];
+  macActiveQueue: boolean;
+}> = [
+  {
+    name: "legacy All",
+    settings: { taskSource: "All" },
+    mac: ["Codex", "OpenCode", "T3 Code"],
+    macActiveQueue: true,
+  },
+  {
+    name: "legacy Both",
+    settings: { taskSource: "Both" },
+    mac: ["Codex", "OpenCode", "T3 Code"],
+    macActiveQueue: true,
+  },
+  { name: "OpenCode alone", settings: { taskSource: "OpenCode" }, mac: ["OpenCode"], macActiveQueue: true },
+  { name: "T3 Code alone", settings: { taskSource: "T3 Code" }, mac: ["T3 Code"], macActiveQueue: true },
+  { name: "Codex alone", settings: { taskSource: "Codex" }, mac: ["Codex"], macActiveQueue: false },
+  {
+    name: "mixed Codex and T3 array",
+    settings: { taskSources: ["Codex", "T3 Code"] },
+    mac: ["Codex", "T3 Code"],
+    macActiveQueue: true,
+  },
+  {
+    name: "all three array",
+    settings: { taskSources: ["Codex", "OpenCode", "T3 Code"] },
+    mac: ["Codex", "OpenCode", "T3 Code"],
+    macActiveQueue: true,
+  },
+  { name: "empty array", settings: { taskSources: [] }, mac: ["Codex"], macActiveQueue: false },
+  { name: "non-array taskSources", settings: { taskSources: "All" }, mac: ["Codex"], macActiveQueue: false },
+  { name: "garbage array", settings: { taskSources: ["bogus"] }, mac: ["Codex"], macActiveQueue: false },
+  { name: "unknown legacy value", settings: { taskSource: "unexpected" }, mac: ["Codex"], macActiveQueue: false },
+];
+
+for (const platform of ["windows", "mac"] as const) {
+  for (const item of INSPECTOR_SOURCE_CASES) {
+    test(`Agent inspector ${platform} shows ${item.name}`, async () => {
+      const { element, connect, receiveSettings, checkedSources } = await loadInspector();
+      const socket =
+        platform === "windows"
+          ? connect(JSON.stringify({ application: { platform: "windows" } }))
+          : connect(JSON.stringify({ application: { platform: "macos" } }));
+      receiveSettings(socket, item.settings);
+      const ids = {
+        Codex: "task-source-codex",
+        OpenCode: "task-source-opencode",
+        "T3 Code": "task-source-t3",
+      } as const;
+      if (platform === "windows") {
+        assert.deepEqual(checkedSources(), ["Codex"], item.name);
+        for (const id of Object.values(ids)) assert.equal(element(id).disabled, true, `${item.name} locks ${id}`);
+        assert.equal(element("active-queue").checked, false, "Windows honors the saved queue preference");
+        assert.equal(element("active-queue").disabled, false);
+        assert.match(element("task-source-help").textContent, /Windows supports Codex tasks only/);
+      } else {
+        assert.deepEqual(checkedSources(), item.mac, item.name);
+        for (const source of ["Codex", "OpenCode", "T3 Code"] as const) {
+          const locked = item.mac.length === 1 && item.mac[0] === source;
+          assert.equal(element(ids[source]).disabled, locked, `${item.name} lock state for ${source}`);
+        }
+        assert.equal(element("active-queue").checked, item.macActiveQueue, `${item.name} queue`);
+        assert.equal(element("active-queue").disabled, item.macActiveQueue, `${item.name} queue lock`);
+      }
+    });
+  }
+}
+
+test("Agent inspector on Windows keeps the saved Active queue preference and source fields", async () => {
+  const { element, connect, receiveSettings, change, checkedSources } = await loadInspector();
   const socket = connect(JSON.stringify({ application: { platform: "windows" } }));
-  receiveSettings(socket, { taskSource: "All" });
-  assert.deepEqual(checkedSources(), ["Codex", "OpenCode", "T3 Code"]);
-  assert.equal(element("task-source-codex").disabled, false);
-  assert.equal(element("task-source-opencode").disabled, true);
-  assert.equal(element("task-source-t3").disabled, true);
-  assert.match(element("task-source-help").textContent, /Windows supports Codex tasks only/);
+  const rawSettings = {
+    taskSources: ["Codex", "OpenCode"],
+    taskSource: "All",
+    activeQueueEnabled: true,
+    showContextRings: true,
+    futureSetting: 7,
+  };
+  receiveSettings(socket, rawSettings);
+  assert.deepEqual(checkedSources(), ["Codex"]);
+  assert.equal(element("active-queue").checked, true);
+  assert.equal(element("active-queue").disabled, false);
+
+  socket.sent = [];
+  change("show-context-rings", { checked: false });
+  change("active-queue", { checked: false });
+  change("task-source-opencode", { checked: true });
+  assert.deepEqual(
+    socket.sent.map((message) => message.payload),
+    [
+      { ...rawSettings, showContextRings: false },
+      { ...rawSettings, showContextRings: false, activeQueueEnabled: false },
+    ],
+  );
+  assert.deepEqual(checkedSources(), ["Codex"], "source fields remain saved but are not shown on Windows");
 });
 
 test("Agent inspector toggles save their global keys without dropping other settings", async () => {

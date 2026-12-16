@@ -66,13 +66,13 @@
     }
 
     function applySettings() {
-      const selected = selectedSources(globalSettings);
-      const soleId = selected.length === 1 ? CHECKBOX_IDS[selected[0]] : null;
       const windows = platform === "windows";
+      const selected = windows ? ["Codex"] : selectedSources(globalSettings);
+      const soleId = selected.length === 1 ? CHECKBOX_IDS[selected[0]] : null;
       for (const name of SOURCE_NAMES) {
         const box = document.getElementById(CHECKBOX_IDS[name]);
         box.checked = selected.includes(name);
-        box.disabled = box.id === soleId || (windows && name !== "Codex");
+        box.disabled = windows || box.id === soleId;
       }
       document.getElementById("show-context-rings").checked = globalSettings.showContextRings !== false;
       const forcedQueue = selected.some((name) => name !== "Codex");
@@ -83,13 +83,12 @@
         ? "OpenCode and T3 Code always use the Active queue. Return to Codex alone to restore your saved preference."
         : "Uses Codex's full native pinned + unpinned sidebar catalog when available, with a fallback to the six Micro slots. Place Agent 1 through Agent N contiguously.";
       document.getElementById("task-source-help").textContent = windows
-        ? "Windows supports Codex tasks only; OpenCode and T3 Code stay off on this computer."
+        ? "Windows supports Codex tasks only; Codex stays locked on and OpenCode and T3 Code stay off on this computer."
         : "Applies to all six Agent keys. Any combination works; T3 Code requires separate read-only connections, see the plugin documentation.";
     }
 
-    function onSourceChange(event) {
-      const changedName = SOURCE_NAMES.find((name) => CHECKBOX_IDS[name] === event.target.id);
-      if (platform === "windows" && changedName !== "Codex") {
+    function onSourceChange() {
+      if (platform === "windows") {
         applySettings();
         return;
       }

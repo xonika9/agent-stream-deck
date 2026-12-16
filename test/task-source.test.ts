@@ -44,6 +44,44 @@ test("the new task sources array wins over the legacy value, garbage means Codex
   assert.deepEqual(sorted(parseTaskSources({ taskSources: "All" })), ["Codex"]);
 });
 
+const PLATFORM_SOURCE_CASES: ReadonlyArray<{
+  name: string;
+  settings: unknown;
+  mac: string[];
+}> = [
+  { name: "legacy All", settings: { taskSource: "All" }, mac: ["Codex", "OpenCode", "T3 Code"] },
+  { name: "legacy Both", settings: { taskSource: "Both" }, mac: ["Codex", "OpenCode", "T3 Code"] },
+  { name: "OpenCode alone", settings: { taskSource: "OpenCode" }, mac: ["OpenCode"] },
+  { name: "T3 Code alone", settings: { taskSource: "T3 Code" }, mac: ["T3 Code"] },
+  { name: "Codex alone", settings: { taskSource: "Codex" }, mac: ["Codex"] },
+  { name: "mixed Codex and T3 array", settings: { taskSources: ["Codex", "T3 Code"] }, mac: ["Codex", "T3 Code"] },
+  {
+    name: "mixed OpenCode and T3 array",
+    settings: { taskSources: ["T3 Code", "OpenCode"] },
+    mac: ["OpenCode", "T3 Code"],
+  },
+  {
+    name: "all three array",
+    settings: { taskSources: ["T3 Code", "Codex", "OpenCode"] },
+    mac: ["Codex", "OpenCode", "T3 Code"],
+  },
+  { name: "empty array", settings: { taskSources: [] }, mac: ["Codex"] },
+  { name: "non-array taskSources", settings: { taskSources: "All" }, mac: ["Codex"] },
+  { name: "garbage array", settings: { taskSources: ["bogus", null, 7] }, mac: ["Codex"] },
+  { name: "mixed valid and garbage array", settings: { taskSources: [1, "OpenCode", null] }, mac: ["OpenCode"] },
+  { name: "unknown legacy value", settings: { taskSource: "unexpected" }, mac: ["Codex"] },
+  { name: "null settings", settings: null, mac: ["Codex"] },
+];
+
+for (const platform of ["darwin", "win32"] as const) {
+  test(`${platform} platform selection applies supported task sources`, () => {
+    const expected = (mac: string[]) => (platform === "win32" ? ["Codex"] : mac);
+    for (const item of PLATFORM_SOURCE_CASES) {
+      assert.deepEqual(sorted(parseTaskSources(item.settings, platform)), expected(item.mac), item.name);
+    }
+  });
+}
+
 test("the legacy single value is preserved for rollback", () => {
   assert.equal(parseTaskSource(undefined), "Codex");
   assert.equal(parseTaskSource("unexpected"), "Codex");

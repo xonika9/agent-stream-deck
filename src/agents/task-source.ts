@@ -12,22 +12,27 @@ export function parseTaskSource(value: unknown): TaskSource {
   return value === "OpenCode" || value === "T3 Code" || value === "All" ? value : "Codex";
 }
 
-/** Selected task sources. A present `taskSources` array wins; otherwise the legacy value applies. */
-export function parseTaskSources(settings: unknown): TaskSourceSet {
+/**
+ * Selected task sources. A present `taskSources` array wins; otherwise the legacy value applies.
+ * When a platform is supplied, only macOS keeps combinations; other platforms support Codex only.
+ */
+export function parseTaskSources(settings: unknown, platform?: NodeJS.Platform): TaskSourceSet {
   const record =
     settings !== null && typeof settings === "object" && !Array.isArray(settings)
       ? (settings as Record<string, unknown>)
       : {};
   const raw = record.taskSources;
+  let selected: TaskSourceSet;
   if (raw !== undefined) {
     if (!Array.isArray(raw)) return new Set<TaskSourceName>(["Codex"]);
     const names = new Set(raw.filter(isTaskSourceName));
     const ordered = taskSourceNames(names);
-    return new Set<TaskSourceName>(ordered.length > 0 ? ordered : (["Codex"] as const));
+    selected = new Set<TaskSourceName>(ordered.length > 0 ? ordered : (["Codex"] as const));
+  } else {
+    const legacy = parseTaskSource(record.taskSource);
+    selected = legacy === "All" ? new Set<TaskSourceName>(TASK_SOURCE_NAMES) : new Set<TaskSourceName>([legacy]);
   }
-  const legacy = parseTaskSource(record.taskSource);
-  if (legacy === "All") return new Set<TaskSourceName>(TASK_SOURCE_NAMES);
-  return new Set<TaskSourceName>([legacy]);
+  return platform !== undefined && platform !== "darwin" ? new Set<TaskSourceName>(["Codex"]) : selected;
 }
 
 export function toTaskSourceSet(sources: TaskSourceSet | TaskSource): TaskSourceSet {

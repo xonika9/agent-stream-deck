@@ -34,7 +34,7 @@ Codex runs locally on each platform. macOS also supports local OpenCode and T3 C
 
 ## Task sources and controls
 
-Choose the global task sources in any **Agent** action's Stream Deck property inspector with the `Codex`, `OpenCode`, and `T3 Code` checkboxes; any non-empty combination works and the last checked box stays on. Checking all three matches the old `All` value, and saved `Both` settings resolve to all three. The inspector writes both the new `taskSources` list and the closest legacy `taskSource` value (`All` for combinations) so an older plugin version keeps working. Selecting anything besides Codex alone enables **Active queue** while preserving the saved Codex-only preference. On Windows only Codex applies, so the OpenCode and T3 Code boxes stay off.
+Choose the global task sources in any **Agent** action's Stream Deck property inspector with the `Codex`, `OpenCode`, and `T3 Code` checkboxes; any non-empty combination works and the last checked box stays on. Checking all three matches the old `All` value, and saved `Both` settings resolve to all three. The inspector writes both the new `taskSources` list and the closest legacy `taskSource` value (`All` for combinations) so an older plugin version keeps working. Selecting anything besides Codex alone enables **Active queue** while preserving the saved Codex-only preference. On Windows only Codex applies: its box stays checked and locked, the OpenCode and T3 Code boxes stay off, and **Active queue** keeps the saved preference.
 
 | Source | Setup | What a task key does |
 | --- | --- | --- |

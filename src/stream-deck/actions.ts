@@ -12,6 +12,19 @@ import type { OfficialKeycapId } from "#codex";
 import type { MicroActionSlot, MicroDirection, ReasoningAdjustment } from "#agents";
 import { parseUsageSettings } from "#usage";
 
+async function reportActionFailure(
+  action: { showAlert(): Promise<void> },
+  message: string,
+  error: unknown,
+): Promise<void> {
+  streamDeck.logger.error(`${message}: ${String(error)}`);
+  try {
+    await action.showAlert();
+  } catch {
+    streamDeck.logger.error(`${message}: alert delivery failed`);
+  }
+}
+
 abstract class AgentAction extends SingletonAction {
   constructor(
     private readonly controller: DeckController,
@@ -32,8 +45,7 @@ abstract class AgentAction extends SingletonAction {
     try {
       await this.controller.sendAgent(this.slot, 1, ev.action);
     } catch (error) {
-      streamDeck.logger.error(`Agent key ${this.slot + 1} failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, `Agent key ${this.slot + 1} failed`, error);
     }
   }
 
@@ -41,8 +53,7 @@ abstract class AgentAction extends SingletonAction {
     try {
       await this.controller.sendAgent(this.slot, 0, ev.action);
     } catch (error) {
-      streamDeck.logger.error(`Agent key ${this.slot + 1} failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, `Agent key ${this.slot + 1} failed`, error);
     }
   }
 }
@@ -104,8 +115,7 @@ abstract class MicroKeyAction extends SingletonAction {
     try {
       await this.controller.sendMicroAction(this.slot, 1);
     } catch (error) {
-      streamDeck.logger.error(`Micro action ${this.slot} failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, `Micro action ${this.slot} failed`, error);
     }
   }
 
@@ -113,8 +123,7 @@ abstract class MicroKeyAction extends SingletonAction {
     try {
       await this.controller.sendMicroAction(this.slot, 0);
     } catch (error) {
-      streamDeck.logger.error(`Micro action ${this.slot} failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, `Micro action ${this.slot} failed`, error);
     }
   }
 }
@@ -140,8 +149,7 @@ abstract class JoystickAction extends SingletonAction {
     try {
       await this.controller.sendJoystick(this.direction, 1);
     } catch (error) {
-      streamDeck.logger.error(`Joystick ${this.direction} failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, `Joystick ${this.direction} failed`, error);
     }
   }
 
@@ -149,8 +157,7 @@ abstract class JoystickAction extends SingletonAction {
     try {
       await this.controller.sendJoystick(this.direction, 0);
     } catch (error) {
-      streamDeck.logger.error(`Joystick ${this.direction} failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, `Joystick ${this.direction} failed`, error);
     }
   }
 }
@@ -172,8 +179,7 @@ class EncoderAction extends SingletonAction {
     try {
       await this.controller.sendEncoder(1);
     } catch (error) {
-      streamDeck.logger.error(`Reasoning encoder failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, "Reasoning encoder failed", error);
     }
   }
 
@@ -181,8 +187,7 @@ class EncoderAction extends SingletonAction {
     try {
       await this.controller.sendEncoder(0);
     } catch (error) {
-      streamDeck.logger.error(`Reasoning encoder failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, "Reasoning encoder failed", error);
     }
   }
 }
@@ -195,6 +200,7 @@ abstract class ReasoningAdjustmentAction extends SingletonAction {
     private readonly direction: ReasoningAdjustment,
   ) {
     super();
+    controller.onStop(() => this.stopAll());
   }
 
   override onWillAppear(ev: WillAppearEvent): void {
@@ -228,8 +234,7 @@ abstract class ReasoningAdjustmentAction extends SingletonAction {
     } catch (error) {
       if (this.holds.get(ev.action.id) !== hold) return;
       this.stop(ev.action.id);
-      streamDeck.logger.error(`Reasoning ${this.direction} failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, `Reasoning ${this.direction} failed`, error);
       return;
     }
     if (this.holds.get(ev.action.id) === hold) {
@@ -241,6 +246,11 @@ abstract class ReasoningAdjustmentAction extends SingletonAction {
     const hold = this.holds.get(id);
     if (hold?.timer) clearTimeout(hold.timer);
     this.holds.delete(id);
+  }
+
+  private stopAll(): void {
+    for (const hold of this.holds.values()) if (hold.timer) clearTimeout(hold.timer);
+    this.holds.clear();
   }
 }
 
@@ -264,8 +274,7 @@ abstract class DirectKeycapAction extends SingletonAction {
     try {
       await this.controller.runKeycap(this.keycapId);
     } catch (error) {
-      streamDeck.logger.error(`Keycap ${this.keycapId} failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, `Keycap ${this.keycapId} failed`, error);
     }
   }
 }
@@ -538,8 +547,7 @@ export class NewTask extends SingletonAction {
     try {
       await this.controller.createTask();
     } catch (error) {
-      streamDeck.logger.error(`New task failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, "New task failed", error);
     }
   }
 }
@@ -562,8 +570,7 @@ export class HostToggle extends SingletonAction {
     try {
       await this.controller.toggleTargetHost();
     } catch (error) {
-      streamDeck.logger.error(`Host toggle failed: ${String(error)}`);
-      await ev.action.showAlert();
+      await reportActionFailure(ev.action, "Host toggle failed", error);
     }
   }
 }

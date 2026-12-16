@@ -47,6 +47,12 @@ async function loadInspector(page: string, ids: string[]) {
       this.readyState = FakeWebSocket.OPEN;
       this.listeners.get("open")?.({});
     }
+    receive(data: string): void {
+      this.listeners.get("message")?.({ data });
+    }
+    receiveEvent(event: unknown): void {
+      this.receive(JSON.stringify(event));
+    }
   }
   const window: {
     connectElgatoStreamDeckSocket?: (
@@ -394,4 +400,111 @@ test("usage overview leaves Show remaining unchecked and saves nothing without t
   const socket = connect({ source: "codex-auto", topWindow: "five-hour", bottomWindow: "weekly" });
   assert.equal(element("remaining").checked, false);
   assert.deepEqual(settingsSent(socket), []);
+});
+
+test("usage limit applies current settings updates without echoing and ignores malformed or foreign events", async () => {
+  const { element, connect, toggle, settingsSent } = await loadInspector("usage-limit.html", [
+    "source",
+    "mode",
+    "remaining",
+  ]);
+  const socket = connect({ source: "codex-auto", mode: "weekly", futureSetting: 1 });
+  socket.sent = [];
+  socket.receiveEvent({
+    event: "didReceiveSettings",
+    context: "action-context",
+    payload: { settings: { source: "t3-claude", mode: "weekly-fable", showRemaining: true, futureSetting: 7 } },
+  });
+  assert.equal(element("source").value, "t3-claude");
+  assert.equal(element("mode").value, "weekly-fable");
+  assert.equal(element("remaining").checked, true);
+  socket.receive("not json");
+  socket.receiveEvent({ event: "didReceiveSettings", context: "action-context" });
+  socket.receiveEvent({ event: "didReceiveSettings", context: "action-context", payload: { settings: null } });
+  socket.receiveEvent({ event: "didReceiveSettings", context: "action-context", payload: { settings: ["bogus"] } });
+  socket.receiveEvent({
+    event: "didReceiveGlobalSettings",
+    context: "action-context",
+    payload: { settings: { source: "codex-bar", mode: "auto", showRemaining: false } },
+  });
+  socket.receiveEvent({
+    event: "didReceiveSettings",
+    context: "other-action-context",
+    payload: { settings: { source: "codex-bar", mode: "auto", showRemaining: false } },
+  });
+  assert.equal(element("source").value, "t3-claude");
+  assert.equal(element("mode").value, "weekly-fable");
+  assert.equal(element("remaining").checked, true);
+  assert.deepEqual(socket.sent, [], "receiving settings does not echo a save");
+  toggle("remaining", false);
+  assert.deepEqual(settingsSent(socket), [
+    { source: "t3-claude", mode: "weekly-fable", futureSetting: 7, showRemaining: false },
+  ]);
+});
+
+test("usage overview applies current settings updates without echoing and ignores malformed or foreign events", async () => {
+  const { element, connect, toggle, settingsSent } = await loadInspector("usage-overview.html", [
+    "source",
+    "layout",
+    "top",
+    "bottom",
+    "remaining",
+  ]);
+  const socket = connect({
+    source: "codex-auto",
+    topWindow: "five-hour",
+    bottomWindow: "weekly",
+    futureSetting: 1,
+  });
+  socket.sent = [];
+  socket.receiveEvent({
+    event: "didReceiveSettings",
+    context: "action-context",
+    payload: {
+      settings: {
+        source: "t3-opencode",
+        topWindow: "monthly",
+        bottomWindow: "weekly",
+        overviewLayout: "split",
+        showRemaining: true,
+        futureSetting: 7,
+      },
+    },
+  });
+  assert.equal(element("source").value, "t3-opencode");
+  assert.equal(element("layout").value, "split");
+  assert.equal(element("top").value, "monthly");
+  assert.equal(element("bottom").value, "weekly");
+  assert.equal(element("remaining").checked, true);
+  socket.receive("not json");
+  socket.receiveEvent({ event: "didReceiveSettings", context: "action-context" });
+  socket.receiveEvent({ event: "didReceiveSettings", context: "action-context", payload: { settings: null } });
+  socket.receiveEvent({ event: "didReceiveSettings", context: "action-context", payload: { settings: ["bogus"] } });
+  socket.receiveEvent({
+    event: "didReceiveGlobalSettings",
+    context: "action-context",
+    payload: { settings: { source: "codex-bar", topWindow: "weekly", bottomWindow: "five-hour" } },
+  });
+  socket.receiveEvent({
+    event: "didReceiveSettings",
+    context: "other-action-context",
+    payload: { settings: { source: "codex-bar", topWindow: "weekly", bottomWindow: "five-hour" } },
+  });
+  assert.equal(element("source").value, "t3-opencode");
+  assert.equal(element("layout").value, "split");
+  assert.equal(element("top").value, "monthly");
+  assert.equal(element("bottom").value, "weekly");
+  assert.equal(element("remaining").checked, true);
+  assert.deepEqual(socket.sent, [], "receiving settings does not echo a save");
+  toggle("remaining", false);
+  assert.deepEqual(settingsSent(socket), [
+    {
+      source: "t3-opencode",
+      topWindow: "monthly",
+      bottomWindow: "weekly",
+      overviewLayout: "split",
+      futureSetting: 7,
+      showRemaining: false,
+    },
+  ]);
 });

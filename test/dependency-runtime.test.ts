@@ -292,6 +292,170 @@ test("runtime override connects only to literal loopback ws destinations on the 
   assert.equal(overrideFixture.connections, 1);
 });
 
+test("bundled plugin and actions contain rejected SDK connect, command, and alert failures", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-deck-failures-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const stub = join(directory, "sdk-stub.mjs");
+  await writeFile(
+    stub,
+    `
+    const events = (globalThis.__sdkEvents ??= []);
+    const logger = {
+      info: (message) => events.push(["info", message]),
+      warn: (message) => events.push(["warn", message]),
+      error: (...args) => events.push(["error", ...args]),
+    };
+    const streamDeck = {
+      logger,
+      settings: {
+        onDidReceiveGlobalSettings: () => events.push(["global-settings"]),
+        getGlobalSettings: async () => {
+          events.push(["get-global-settings"]);
+          return {};
+        },
+      },
+      actions: {
+        registerAction: () => events.push(["register-action"]),
+        onTitleParametersDidChange: () => {
+          events.push(["title-listener"]);
+          return { dispose() {} };
+        },
+      },
+      connect: async () => {
+        events.push(["connect"]);
+        throw new Error("STUB_CONNECT_SECRET");
+      },
+    };
+    export default streamDeck;
+    export const action = () => (target) => target;
+    export class SingletonAction {}
+    `,
+  );
+  const stubSdk = {
+    name: "stub-sdk",
+    setup(builder: { onResolve: (options: { filter: RegExp }, callback: () => { path: string }) => void }) {
+      builder.onResolve({ filter: /^@elgato\/streamdeck$/ }, () => ({ path: stub }));
+    },
+  };
+  for (const entry of ["plugin", "actions"] as const) {
+    await build({
+      ...buildOptions("plugin", true),
+      entryPoints: [
+        fileURLToPath(
+          new URL(`../src/${entry === "plugin" ? "plugin.ts" : "stream-deck/actions.ts"}`, import.meta.url),
+        ),
+      ],
+      outfile: join(directory, `${entry}.mjs`),
+      plugins: [stubSdk as never],
+    });
+  }
+  const run = async (script: string, marker: string) => {
+    const file = join(directory, `${marker}.mjs`);
+    await writeFile(file, script);
+    const result = await promisify(execFile)(process.execPath, [file], {
+      cwd: directory,
+      env: { ...process.env, HOME: directory, LOCALAPPDATA: directory },
+      timeout: 8_000,
+    });
+    assert.match(result.stdout, new RegExp(marker));
+    return result;
+  };
+  await run(
+    `
+    import assert from "node:assert/strict";
+    const failures = [];
+    process.on("unhandledRejection", (error) => failures.push(String(error)));
+    await import("./plugin.mjs");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const events = globalThis.__sdkEvents;
+    const kinds = events.map(([kind]) => kind);
+    const connect = kinds.indexOf("connect");
+    const lastRegistration = kinds.lastIndexOf("register-action");
+    const startup = kinds.findIndex((kind) => kind === "title-listener" || kind === "get-global-settings");
+    assert.ok(connect > lastRegistration && lastRegistration >= 0, "actions register before connect");
+    assert.ok(startup > connect, "controller startup continues after connect rejects");
+    assert.ok(events.some(([kind, message]) => kind === "error" && /Stream Deck connection failed/.test(message)));
+    assert.doesNotMatch(JSON.stringify(events), /STUB_CONNECT_SECRET/);
+    assert.deepEqual(failures, []);
+    process.stdout.write("PLUGIN_CONNECT_CONTAINED\\n");
+    process.exit(0);
+    `,
+    "PLUGIN_CONNECT_CONTAINED",
+  );
+  await run(
+    `
+    import assert from "node:assert/strict";
+    const failures = [];
+    process.on("unhandledRejection", (error) => failures.push(String(error)));
+    const { Agent1, NewTask, HostToggle, ReasoningUp } = await import("./actions.mjs");
+    const events = globalThis.__sdkEvents;
+    let alerts = 0;
+    let rejectAlert = true;
+    const action = {
+      id: "key",
+      showAlert: async () => {
+        alerts++;
+        if (rejectAlert) throw new Error("ALERT_FAILURE_SECRET");
+      },
+    };
+    const event = { action };
+    const controller = {
+      sendAgent: async () => { throw new Error("COMMAND_FAILURE"); },
+      createTask: async () => { throw new Error("COMMAND_FAILURE"); },
+      toggleTargetHost: async () => { throw new Error("COMMAND_FAILURE"); },
+      adjustReasoning: async () => { throw new Error("COMMAND_FAILURE"); },
+      registerFixedAction: () => {},
+      unregisterFixedAction: () => {},
+      onStop: () => () => {},
+    };
+    const direct = [new Agent1(controller), new NewTask(controller), new HostToggle(controller)];
+    for (const handler of direct) await handler.onKeyDown(event);
+    assert.equal(alerts, 3, "failed alerts are still requested once per direct failure");
+    await direct[0].onKeyDown(event);
+    const first = new ReasoningUp(controller);
+    await first.onKeyDown(event);
+    assert.equal(alerts, 5, "the direct hold failure alerts once and schedules no repeat");
+    rejectAlert = false;
+    const commandOnly = new ReasoningUp(controller);
+    await commandOnly.onKeyDown({ action: { ...action, id: "command-direct" } });
+    assert.equal(alerts, 6);
+
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (callback, delay, ...rest) =>
+      realSetTimeout(callback, typeof delay === "number" && delay >= 100 ? 20 : delay, ...rest);
+    for (const alertFailure of [false, true]) {
+      let calls = 0;
+      const timed = new ReasoningUp({
+        ...controller,
+        adjustReasoning: async () => {
+          calls++;
+          if (calls === 2) throw new Error("REPEAT_COMMAND_FAILURE");
+        },
+      });
+      const id = alertFailure ? "alert-hold" : "command-hold";
+      rejectAlert = alertFailure;
+      await timed.onKeyDown({ action: { ...action, id } });
+      for (let attempt = 0; attempt < 50 && calls < 2; attempt++) {
+        await new Promise((resolve) => realSetTimeout(resolve, 10));
+      }
+      assert.equal(calls, 2, "the first timed repeat runs and fails once");
+      await new Promise((resolve) => realSetTimeout(resolve, 100));
+      assert.equal(calls, 2, "no repeat is scheduled after the first timed failure");
+    }
+    assert.equal(alerts, 8);
+    assert.ok(events.some(([kind, message]) => kind === "error" && /Agent key 1 failed/.test(message)));
+    assert.ok(events.some(([kind, message]) => kind === "error" && /New task failed/.test(message)));
+    assert.ok(events.some(([kind, message]) => kind === "error" && /Host toggle failed/.test(message)));
+    assert.ok(events.some(([kind, message]) => kind === "error" && /Reasoning increase failed/.test(message)));
+    assert.ok(events.filter(([kind, message]) => kind === "error" && /alert delivery failed/.test(message)).length >= 6);
+    assert.deepEqual(failures, []);
+    process.stdout.write("ACTIONS_FAILURES_CONTAINED\\n");
+    process.exit(0);
+    `,
+    "ACTIONS_FAILURES_CONTAINED",
+  );
+});
+
 test("ESM launcher verifies the runtime over loopback HTTP and WebSocket CDP", async (context) => {
   let port = 0;
   const server = createServer((request, response) => {

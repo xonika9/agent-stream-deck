@@ -142,6 +142,16 @@
         websocket.send(JSON.stringify({ event: registerEvent, uuid }));
         if (changed) save();
       });
+      websocket.addEventListener("message", (message) => {
+        let event;
+        try { event = JSON.parse(message.data); } catch { return; }
+        if (event?.event !== "didReceiveSettings" || event.context !== action.context) return;
+        const received = event.payload?.settings;
+        if (typeof received !== "object" || received === null || Array.isArray(received)) return;
+        settings = received;
+        normalize();
+        render();
+      });
     };
 
     document.getElementById("source").addEventListener("change", (event) => {

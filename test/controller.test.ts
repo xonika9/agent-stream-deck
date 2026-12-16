@@ -155,6 +155,7 @@ function createDeck(
     foregroundOpenCode?: () => Promise<void>;
     foregroundT3Code?: () => Promise<void>;
     realOpenCode?: boolean;
+    platform?: NodeJS.Platform;
   } = {},
 ): Deck {
   const codex = createCodexStub();
@@ -163,12 +164,15 @@ function createDeck(
     : new OfflineOpenCodeSource(() => {}, options.foregroundOpenCode);
   const t3Code = createT3Stub(options.foregroundT3Code);
   const t3Usage = createT3UsageStub();
-  const controller = new DeckController({
-    codex: codex as unknown as CodexSource,
-    openCode,
-    t3Code: t3Code as unknown as T3CodeSource,
-    t3Usage,
-  });
+  const controller = new DeckController(
+    {
+      codex: codex as unknown as CodexSource,
+      openCode,
+      t3Code: t3Code as unknown as T3CodeSource,
+      t3Usage,
+    },
+    options.platform ?? "darwin",
+  );
   return { controller, codex, openCode, t3Code, t3Usage };
 }
 
@@ -540,6 +544,161 @@ test("a Codex-only set keeps the saved queue preference off", async (context) =>
   assert.deepEqual(labels(keys), ["Task 1", "Task 2"], "the queue stays off for a Codex-only set");
 });
 
+const ROUTED_SOURCE_CASES: ReadonlyArray<{
+  name: string;
+  settings: Record<string, unknown>;
+  macLabels: string[];
+  macSources: string[];
+  windowsLabels?: string[];
+}> = [
+  {
+    name: "legacy All",
+    settings: { taskSource: "All" },
+    macLabels: ["OpenCode task", "T3 task", "Task 1"],
+    macSources: ["Codex", "OpenCode", "T3 Code"],
+  },
+  {
+    name: "legacy Both",
+    settings: { taskSource: "Both" },
+    macLabels: ["OpenCode task", "T3 task", "Task 1"],
+    macSources: ["Codex", "OpenCode", "T3 Code"],
+  },
+  {
+    name: "OpenCode alone",
+    settings: { taskSource: "OpenCode" },
+    macLabels: ["OpenCode task", "black", "black"],
+    macSources: ["OpenCode"],
+  },
+  {
+    name: "T3 Code alone",
+    settings: { taskSource: "T3 Code" },
+    macLabels: ["T3 task", "black", "black"],
+    macSources: ["T3 Code"],
+  },
+  {
+    name: "mixed Codex and T3 array",
+    settings: { taskSources: ["Codex", "T3 Code"] },
+    macLabels: ["T3 task", "Task 1", "black"],
+    macSources: ["Codex", "T3 Code"],
+  },
+  {
+    name: "mixed OpenCode and T3 array",
+    settings: { taskSources: ["OpenCode", "T3 Code"] },
+    macLabels: ["OpenCode task", "T3 task", "black"],
+    macSources: ["OpenCode", "T3 Code"],
+  },
+  {
+    name: "malformed empty array",
+    settings: { taskSources: [] },
+    macLabels: ["Task 1", "Task 2", "Task 3"],
+    macSources: ["Codex"],
+  },
+  {
+    name: "malformed non-array taskSources",
+    settings: { taskSources: "All" },
+    macLabels: ["Task 1", "Task 2", "Task 3"],
+    macSources: ["Codex"],
+  },
+  {
+    name: "malformed garbage array",
+    settings: { taskSources: ["bogus", null, 7], taskSource: "OpenCode" },
+    macLabels: ["Task 1", "Task 2", "Task 3"],
+    macSources: ["Codex"],
+  },
+  {
+    name: "legacy All with saved queue on",
+    settings: { taskSource: "All", activeQueueEnabled: true },
+    macLabels: ["OpenCode task", "T3 task", "Task 1"],
+    macSources: ["Codex", "OpenCode", "T3 Code"],
+    windowsLabels: ["Task 1", "black", "black"],
+  },
+  {
+    name: "Codex only with saved queue on",
+    settings: { taskSource: "Codex", activeQueueEnabled: true },
+    macLabels: ["Task 1", "black", "black"],
+    macSources: ["Codex"],
+    windowsLabels: ["Task 1", "black", "black"],
+  },
+];
+
+for (const platform of ["darwin", "win32"] as const) {
+  for (const phase of ["startup", "settings change"] as const) {
+    for (const item of ROUTED_SOURCE_CASES) {
+      test(`controller ${platform} ${phase} routes ${item.name}`, async (context) => {
+        const platformHost = { ...host, platform: platform === "darwin" ? ("darwin" as const) : ("win32" as const) };
+        const input = createMicroSnapshot();
+        input.slots.forEach((slot) => {
+          slot.status = "idle";
+          slot.selected = false;
+        });
+        input.slots[0]!.status = "working";
+        const tasks: RoutedAgentSlot[] = [
+          {
+            id: 0,
+            sourceSlot: 0,
+            taskSource: "opencode",
+            host: platformHost,
+            threadKey: "connection\0session",
+            title: "OpenCode task",
+            status: "attention",
+            selected: false,
+            activityAt: 100,
+            observedAt: Date.now(),
+          },
+          {
+            id: 0,
+            sourceSlot: 0,
+            taskSource: "t3code",
+            host: platformHost,
+            threadKey: "thread",
+            title: "T3 task",
+            status: "attention",
+            selected: false,
+            activityAt: 200,
+            observedAt: Date.now(),
+          },
+        ];
+        const demands: { openCode: string[][]; t3: string[][] } = { openCode: [], t3: [] };
+        const deck = createDeck({ platform });
+        deck.codex.localHost = platformHost;
+        deck.codex.localSnapshot = { host: platformHost, snapshot: input, observedAt: Date.now() };
+        deck.codex.localHealth = { state: "ready", changedAt: 1 };
+        deck.openCode.openCodeHealth = { state: "ready", changedAt: 1 };
+        deck.openCode.openCodeSlots = [tasks[0]!];
+        deck.openCode.syncDemand = (async (source) => {
+          demands.openCode.push(taskSourceNames(toTaskSourceSet(source)));
+        }) as typeof deck.openCode.syncDemand;
+        deck.t3Code.health = { state: "ready", changedAt: 1 };
+        deck.t3Code.slots = [tasks[1]!];
+        deck.t3Code.syncDemand = (source) => {
+          demands.t3.push(taskSourceNames(toTaskSourceSet(source)));
+        };
+        const settings = item.settings as AgentDisplaySettings;
+
+        if (phase === "startup") await startDeck(context, deck, { settings });
+        else await startDeck(context, deck);
+        const keys = registerAgents(deck.controller, 3);
+        await drain();
+        if (phase === "settings change") {
+          deck.controller.setAgentDisplaySettings(settings);
+          await drain();
+        }
+
+        const expectedSources = platform === "win32" ? ["Codex"] : item.macSources;
+        const expectedLabels =
+          platform === "win32" ? (item.windowsLabels ?? ["Task 1", "Task 2", "Task 3"]) : item.macLabels;
+        assert.deepEqual(labels(keys), expectedLabels);
+        assert.deepEqual(demands.openCode.at(-1), expectedSources);
+        assert.deepEqual(demands.t3.at(-1), expectedSources);
+        if (platform === "win32") {
+          for (const seen of demands.openCode) assert.deepEqual(seen, ["Codex"]);
+          for (const seen of demands.t3) assert.deepEqual(seen, ["Codex"]);
+        }
+      });
+    }
+  }
+}
+
 test("controller keeps one working-rank epoch, advances on a higher revision, and resets it on disable", async (context) => {
   const input = createMicroSnapshot();
   input.slots.forEach((slot) => {
@@ -648,6 +807,46 @@ test("OpenCode task titles render locally and fall back to their content-free al
   await settle();
   assert.match(key.images.at(-1)!, /OpenCode 7/);
   assert.doesNotMatch(key.images.at(-1)!, /Live chat/);
+});
+
+test("a Micro key follows assignments, clears an emptied slot once, and survives a missing snapshot", async (context) => {
+  await isolateHome(context);
+  const deck = createDeck();
+  const key = fakeKey("micro-slot");
+  const render = async () => {
+    await deck.controller.toggleTargetHost();
+    await drain();
+  };
+  const setLayout = (keycapId: string) => {
+    const input = createMicroSnapshot();
+    input.layout.slots.ACT06 = { keycapId };
+    deck.codex.localSnapshot = { host, snapshot: input, observedAt: Date.now() };
+  };
+
+  setLayout("FAST");
+  deck.controller.registerMicroAction("ACT06", key.action);
+  await render();
+  await eventually(() => assert.equal(key.images.length, 1));
+  assert.match(key.images[0]!, />FAST</);
+
+  setLayout("");
+  await render();
+  await eventually(() => assert.equal(key.images.length, 2));
+  assert.notEqual(key.images[1], key.images[0]);
+  assert.doesNotMatch(key.images[1]!, />FAST</);
+  assert.equal(keyLabel(key.images[1]), "<no title>");
+
+  await render();
+  assert.equal(key.images.length, 2, "the neutral image is deduplicated");
+
+  setLayout("APPR");
+  await render();
+  await eventually(() => assert.equal(key.images.length, 3));
+  assert.match(key.images[2]!, />APPR</);
+
+  deck.codex.localSnapshot = undefined;
+  await render();
+  assert.equal(key.images.length, 3, "a missing snapshot leaves the last image in place");
 });
 
 test("usage keys use the light theme when Codex has no renderer snapshot", async () => {
@@ -1668,6 +1867,123 @@ test("reasoning holds isolate button contexts and discard late generations", asy
   assert.equal(calls.length, 5);
 });
 
+test("reasoning holds contain direct and first timed repeat failures when alerts are rejected", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [stage, rejectAlert] of [
+    ["direct", false],
+    ["direct-alert", true],
+    ["timed", false],
+    ["timed-alert", true],
+  ] as const) {
+    const deck = createDeck();
+    let calls = 0;
+    deck.codex.microBridge.adjustReasoning = async () => {
+      calls++;
+      if (stage.startsWith("direct") || calls === 2) throw new Error("Reasoning command failed");
+    };
+    const action = new ReasoningUp(deck.controller);
+    let alerts = 0;
+    const event = {
+      action: {
+        id: stage,
+        showAlert: async () => {
+          alerts++;
+          if (rejectAlert) throw new Error("Alert delivery failed");
+        },
+      },
+    };
+    await action.onKeyDown(event as never);
+    if (stage.startsWith("timed")) {
+      context.mock.timers.tick(500);
+      await settle();
+    }
+    assert.equal(calls, stage.startsWith("timed") ? 2 : 1, `${stage} fails at the expected step`);
+    assert.equal(alerts, 1, `${stage} requests one failure alert`);
+    context.mock.timers.tick(1_000);
+    await settle();
+    assert.equal(calls, stage.startsWith("timed") ? 2 : 1, `${stage} schedules no repeat after failure`);
+    assert.equal(alerts, 1, `${stage} does not alert again`);
+    action.onKeyUp(event as never);
+  }
+});
+
+test("stopping the controller cancels reasoning holds during the first adjustment and between repeats", async (context) => {
+  const deck = createDeck();
+  await startDeck(context, deck, { mockTimers: true });
+  const calls: string[] = [];
+  let alerts = 0;
+  let gated = true;
+  const gates: Array<(error?: Error) => void> = [];
+  deck.codex.microBridge.adjustReasoning = async (direction) => {
+    calls.push(direction);
+    if (gated) {
+      await new Promise<void>((resolve, reject) => {
+        gates.push((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  };
+  const action = new ReasoningUp(deck.controller);
+  const event = (id: string) => ({
+    action: {
+      id,
+      showAlert: async () => {
+        alerts++;
+      },
+    },
+  });
+
+  const first = action.onKeyDown(event("A") as never);
+  const failing = action.onKeyDown(event("B") as never);
+  await settle();
+  assert.equal(calls.length, 2, "each key holds an independent pending first adjustment");
+  deck.controller.stop();
+  gates[0]!();
+  gates[1]!(new Error("fixture adjustment failed after stop"));
+  await Promise.all([first, failing]);
+  context.mock.timers.tick(1_000);
+  await drain();
+  assert.equal(calls.length, 2, "a pending first adjustment schedules no repeat after stop");
+  assert.equal(alerts, 0, "a reply after stop does not alert");
+
+  gated = false;
+  await deck.controller.start();
+  await drain();
+  await action.onKeyDown(event("C") as never);
+  assert.equal(calls.length, 3);
+  context.mock.timers.tick(499);
+  await settle();
+  assert.equal(calls.length, 3);
+  context.mock.timers.tick(1);
+  await settle();
+  assert.equal(calls.length, 4, "the first repeat still waits 500 ms");
+  deck.controller.stop();
+  context.mock.timers.tick(1_000);
+  await drain();
+  assert.equal(calls.length, 4, "stop clears a timer scheduled between repeats");
+  assert.equal(alerts, 0);
+
+  await deck.controller.start();
+  await drain();
+  await action.onKeyDown(event("C") as never);
+  assert.equal(calls.length, 5, "a fresh hold works after restart");
+  context.mock.timers.tick(499);
+  await settle();
+  assert.equal(calls.length, 5);
+  context.mock.timers.tick(1);
+  await settle();
+  assert.equal(calls.length, 6, "the fresh hold repeats after 500 ms");
+  context.mock.timers.tick(299);
+  await settle();
+  assert.equal(calls.length, 6);
+  context.mock.timers.tick(1);
+  await settle();
+  assert.equal(calls.length, 7, "subsequent repeats wait 300 ms");
+  action.onKeyUp(event("C") as never);
+  context.mock.timers.tick(1_000);
+  await settle();
+  assert.equal(calls.length, 7);
+});
+
 test("legacy reset key never spends credits on short, long, or disappearing presses", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const deck = createDeck();
@@ -1740,6 +2056,497 @@ test("an empty Agent press queued behind a prior pair captures its no-op before 
   assert.deepEqual(phases, [
     [0, 1, original.slots[0]!.threadKey],
     [0, 0, original.slots[0]!.threadKey],
+  ]);
+});
+
+test("duplicate Agent downs keep the first assignment until release and capture the next task on a new down", async (context) => {
+  const original = createMicroSnapshot();
+  const replacement = structuredClone(original);
+  const firstKey = original.slots[0]!.threadKey!;
+  const nextKey = "thread-replacement";
+  replacement.slots[0]!.threadKey = nextKey;
+  replacement.slots[0]!.title = "Replacement";
+  const deck = createDeck();
+  deck.codex.localSnapshot = { host, snapshot: original, observedAt: 1_000 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck, { mockTimers: true });
+
+  await deck.controller.sendAgent(0, 1, { id: "held-key" });
+  deck.codex.localSnapshot = { host, snapshot: replacement, observedAt: 2_000 };
+  await poll(context, deck);
+
+  await deck.controller.sendAgent(0, 1, { id: "held-key" });
+  await deck.controller.sendAgent(0, 0, { id: "held-key" });
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, firstKey],
+    [0, 0, firstKey],
+  ]);
+
+  await deck.controller.sendAgent(0, 1, { id: "held-key" });
+  await deck.controller.sendAgent(0, 0, { id: "held-key" });
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, firstKey],
+    [0, 0, firstKey],
+    [0, 1, nextKey],
+    [0, 0, nextKey],
+  ]);
+});
+
+test("a delayed Agent down coalesces its duplicate and queues the next pair after its release", async (context) => {
+  const original = createMicroSnapshot();
+  const replacement = structuredClone(original);
+  const firstKey = original.slots[0]!.threadKey!;
+  const nextKey = "thread-replacement";
+  replacement.slots[0]!.threadKey = nextKey;
+  const deck = createDeck();
+  deck.codex.localSnapshot = { host, snapshot: original, observedAt: 1_000 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  const gate = defer();
+  const phases: unknown[][] = [];
+  let gated = false;
+  deck.codex.microBridge.sendAgent = async (...args) => {
+    if (!gated && args[1] === 1) {
+      gated = true;
+      await gate.promise;
+    }
+    phases.push(args.slice(0, 3));
+  };
+  await startDeck(context, deck, { mockTimers: true });
+
+  const firstDown = deck.controller.sendAgent(0, 1, { id: "slow-held" });
+  await settle();
+  deck.codex.localSnapshot = { host, snapshot: replacement, observedAt: 2_000 };
+  await poll(context, deck);
+  const duplicateDown = deck.controller.sendAgent(0, 1, { id: "slow-held" });
+  const firstUp = deck.controller.sendAgent(0, 0, { id: "slow-held" });
+  const nextDown = deck.controller.sendAgent(0, 1, { id: "slow-held" });
+  const nextUp = deck.controller.sendAgent(0, 0, { id: "slow-held" });
+  await drain();
+  assert.deepEqual(phases, [], "the queued pair waits for the delayed press-down");
+
+  gate.resolve();
+  await Promise.all([firstDown, duplicateDown, firstUp, nextDown, nextUp]);
+  assert.deepEqual(phases, [
+    [0, 1, firstKey],
+    [0, 0, firstKey],
+    [0, 1, nextKey],
+    [0, 0, nextKey],
+  ]);
+});
+
+test("Agent press contexts coalesce independently while another context is delayed", async (context) => {
+  const original = createMicroSnapshot();
+  const replacement = structuredClone(original);
+  const firstKey = original.slots[0]!.threadKey!;
+  const nextKey = "thread-replacement";
+  replacement.slots[0]!.threadKey = nextKey;
+  const deck = createDeck();
+  deck.codex.localSnapshot = { host, snapshot: original, observedAt: 1_000 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  const gate = defer();
+  const phases: unknown[][] = [];
+  let gated = false;
+  deck.codex.microBridge.sendAgent = async (...args) => {
+    if (!gated && args[1] === 1) {
+      gated = true;
+      await gate.promise;
+    }
+    phases.push(args.slice(0, 3));
+  };
+  await startDeck(context, deck, { mockTimers: true });
+
+  const firstDown = deck.controller.sendAgent(0, 1, { id: "slow-context" });
+  await settle();
+  deck.codex.localSnapshot = { host, snapshot: replacement, observedAt: 2_000 };
+  await poll(context, deck);
+  const duplicateDown = deck.controller.sendAgent(0, 1, { id: "slow-context" });
+  await deck.controller.sendAgent(0, 1, { id: "other-context" });
+  await deck.controller.sendAgent(0, 1, { id: "other-context" });
+  await deck.controller.sendAgent(0, 0, { id: "other-context" });
+  const firstUp = deck.controller.sendAgent(0, 0, { id: "slow-context" });
+  await drain();
+  assert.deepEqual(phases, [
+    [0, 1, nextKey],
+    [0, 0, nextKey],
+  ]);
+
+  gate.resolve();
+  await Promise.all([firstDown, duplicateDown, firstUp]);
+  assert.deepEqual(phases, [
+    [0, 1, nextKey],
+    [0, 0, nextKey],
+    [0, 1, firstKey],
+    [0, 0, firstKey],
+  ]);
+});
+
+test("duplicate downs on an empty active queue position stay a no-op until release", async (context) => {
+  const empty = createMicroSnapshot();
+  for (const slot of empty.slots) {
+    slot.status = "idle";
+    slot.selected = false;
+  }
+  const filled = structuredClone(empty);
+  filled.slots[0]!.status = "working";
+  filled.slots[0]!.title = "Filled";
+  const filledKey = filled.slots[0]!.threadKey!;
+  const deck = createDeck();
+  deck.codex.localSnapshot = { host, snapshot: empty, observedAt: 1_000 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck, { settings: { activeQueueEnabled: true }, mockTimers: true });
+
+  await deck.controller.sendAgent(0, 1, { id: "empty-held" });
+  deck.codex.localSnapshot = { host, snapshot: filled, observedAt: 2_000 };
+  await poll(context, deck);
+  await deck.controller.sendAgent(0, 1, { id: "empty-held" });
+  await deck.controller.sendAgent(0, 0, { id: "empty-held" });
+  assert.deepEqual(deck.codex.sends, []);
+
+  await deck.controller.sendAgent(0, 1, { id: "empty-held" });
+  await deck.controller.sendAgent(0, 0, { id: "empty-held" });
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, filledKey],
+    [0, 0, filledKey],
+  ]);
+});
+
+function idleMicroSnapshot() {
+  const input = createMicroSnapshot();
+  for (const slot of input.slots) {
+    slot.status = "idle";
+    slot.selected = false;
+  }
+  return input;
+}
+
+test("Agent input routes to the last successfully displayed assignment while the next write is held", async (context) => {
+  const deck = createDeck();
+  const task = (title: string, threadKey: string) => {
+    const input = createMicroSnapshot();
+    for (const slot of input.slots) {
+      slot.status = "idle";
+      slot.selected = false;
+    }
+    input.slots[0]!.title = title;
+    input.slots[0]!.threadKey = threadKey;
+    return input;
+  };
+  deck.codex.localSnapshot = { host, snapshot: task("Task A", "thread-a"), observedAt: 1 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck, { settings: { taskSource: "Codex" }, mockTimers: true });
+  const key = fakeKey("displayed-route");
+  const gate = defer();
+  const nextWrite = defer();
+  let writes = 0;
+  context.mock.method(key.action, "setImage", async (image: string) => {
+    if (++writes === 2) {
+      nextWrite.resolve();
+      await gate.promise;
+    }
+    key.images.push(decodeURIComponent(image));
+  });
+  context.after(() => gate.resolve());
+  deck.controller.registerAgent(0, key.action);
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Task A");
+
+  deck.codex.localSnapshot = { host, snapshot: task("Task B", "thread-b"), observedAt: 2 };
+  await poll(context, deck);
+  await nextWrite.promise;
+  await deck.controller.sendAgent(0, 1, key.action);
+  gate.resolve();
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Task B");
+  await deck.controller.sendAgent(0, 0, key.action);
+  await deck.controller.sendAgent(0, 1, key.action);
+  await deck.controller.sendAgent(0, 0, key.action);
+
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, "thread-a"],
+    [0, 0, "thread-a"],
+    [0, 1, "thread-b"],
+    [0, 0, "thread-b"],
+  ]);
+});
+
+test("a rejected display write keeps input on the last successfully displayed assignment", async (context) => {
+  const deck = createDeck();
+  const task = (title: string, threadKey: string) => {
+    const input = createMicroSnapshot();
+    for (const slot of input.slots) {
+      slot.status = "idle";
+      slot.selected = false;
+    }
+    input.slots[0]!.title = title;
+    input.slots[0]!.threadKey = threadKey;
+    return input;
+  };
+  deck.codex.localSnapshot = { host, snapshot: task("Task A", "thread-a"), observedAt: 1 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck, { settings: { taskSource: "Codex" }, mockTimers: true });
+  const key = fakeKey("rejected-route");
+  const nextWrite = defer();
+  let rejectWrite!: (error: Error) => void;
+  const gate = new Promise<void>((_, reject) => {
+    rejectWrite = reject;
+  });
+  let writes = 0;
+  context.mock.method(key.action, "setImage", async (image: string) => {
+    if (++writes === 2) {
+      nextWrite.resolve();
+      await gate;
+    }
+    key.images.push(decodeURIComponent(image));
+  });
+  deck.controller.registerAgent(0, key.action);
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Task A");
+
+  deck.codex.localSnapshot = { host, snapshot: task("Task B", "thread-b"), observedAt: 2 };
+  await poll(context, deck);
+  await nextWrite.promise;
+  await deck.controller.sendAgent(0, 1, key.action);
+  rejectWrite(new Error("image write rejected"));
+  await drain();
+  await deck.controller.sendAgent(0, 0, key.action);
+  await deck.controller.sendAgent(0, 1, key.action);
+  await deck.controller.sendAgent(0, 0, key.action);
+
+  assert.equal(key.images.length, 1, "the rejected image is never displayed");
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, "thread-a"],
+    [0, 0, "thread-a"],
+    [0, 1, "thread-a"],
+    [0, 0, "thread-a"],
+  ]);
+});
+
+test("an identical rendered image commits the displayed route without another SDK write", async (context) => {
+  const deck = createDeck();
+  const task = (title: string, threadKey: string) => {
+    const input = createMicroSnapshot();
+    for (const slot of input.slots) {
+      slot.status = "idle";
+      slot.selected = false;
+    }
+    input.slots[0]!.title = title;
+    input.slots[0]!.threadKey = threadKey;
+    return input;
+  };
+  deck.codex.localSnapshot = { host, snapshot: task("Task A", "thread-a"), observedAt: 1 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck, { settings: { taskSource: "Codex" }, mockTimers: true });
+  const key = fakeKey("identical-route");
+  deck.controller.registerAgent(0, key.action);
+  await drain();
+  assert.equal(key.images.length, 1);
+  assert.equal(keyLabel(key.images[0]), "Task A");
+
+  deck.codex.localSnapshot = { host, snapshot: task("Task A", "thread-b"), observedAt: 2 };
+  await poll(context, deck);
+  assert.equal(key.images.length, 1, "the unchanged picture is not sent again");
+  await deck.controller.sendAgent(0, 1, key.action);
+  await deck.controller.sendAgent(0, 0, key.action);
+
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, "thread-b"],
+    [0, 0, "thread-b"],
+  ]);
+});
+
+test("a blank active-queue slot keeps the prior displayed assignment until delivered, then clears input", async (context) => {
+  const deck = createDeck();
+  const first = idleMicroSnapshot();
+  first.slots[0]!.status = "unread";
+  first.slots[0]!.title = "Task A";
+  first.slots[0]!.threadKey = "thread-a";
+  deck.codex.localSnapshot = { host, snapshot: first, observedAt: 1 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck, {
+    settings: { taskSource: "Codex", activeQueueEnabled: true },
+    mockTimers: true,
+  });
+  const key = fakeKey("blank-route");
+  const gate = defer();
+  const nextWrite = defer();
+  let writes = 0;
+  context.mock.method(key.action, "setImage", async (image: string) => {
+    if (++writes === 2) {
+      nextWrite.resolve();
+      await gate.promise;
+    }
+    key.images.push(decodeURIComponent(image));
+  });
+  context.after(() => gate.resolve());
+  deck.controller.registerAgent(0, key.action);
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Task A");
+
+  deck.codex.localSnapshot = { host, snapshot: idleMicroSnapshot(), observedAt: 2 };
+  await poll(context, deck);
+  await nextWrite.promise;
+  await deck.controller.sendAgent(0, 1, key.action);
+  gate.resolve();
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "black");
+  await deck.controller.sendAgent(0, 0, key.action);
+  await deck.controller.sendAgent(0, 1, key.action);
+  await deck.controller.sendAgent(0, 0, key.action);
+
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, "thread-a"],
+    [0, 0, "thread-a"],
+  ]);
+});
+
+test("a blank unassigned slot keeps the prior displayed assignment until delivered, then clears input", async (context) => {
+  const deck = createDeck();
+  const first = idleMicroSnapshot();
+  first.slots = [first.slots[0]!];
+  first.slots[0]!.title = "Task A";
+  first.slots[0]!.threadKey = "thread-a";
+  deck.codex.localSnapshot = { host, snapshot: first, observedAt: 1 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck, { settings: { taskSource: "Codex" }, mockTimers: true });
+  const key = fakeKey("unassigned-route");
+  const gate = defer();
+  const nextWrite = defer();
+  let writes = 0;
+  context.mock.method(key.action, "setImage", async (image: string) => {
+    if (++writes === 2) {
+      nextWrite.resolve();
+      await gate.promise;
+    }
+    key.images.push(decodeURIComponent(image));
+  });
+  context.after(() => gate.resolve());
+  deck.controller.registerAgent(0, key.action);
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Task A");
+
+  const empty = idleMicroSnapshot();
+  empty.slots = [];
+  deck.codex.localSnapshot = { host, snapshot: empty, observedAt: 2 };
+  await poll(context, deck);
+  await nextWrite.promise;
+  await deck.controller.sendAgent(0, 1, key.action);
+  gate.resolve();
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Not assigned");
+  await deck.controller.sendAgent(0, 0, key.action);
+  await assert.rejects(deck.controller.sendAgent(0, 1, key.action), /No Codex task is assigned/);
+  await deck.controller.sendAgent(0, 0, key.action);
+
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, "thread-a"],
+    [0, 0, "thread-a"],
+  ]);
+});
+
+test("input never dispatches a displayed assignment whose source is no longer selected", async (context) => {
+  const deck = createDeck();
+  const codexInput = idleMicroSnapshot();
+  codexInput.slots[0]!.status = "unread";
+  codexInput.slots[0]!.title = "Codex task";
+  codexInput.slots[0]!.threadKey = "thread-codex";
+  deck.codex.localSnapshot = { host, snapshot: codexInput, observedAt: 1 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  deck.t3Code.health = { state: "ready", changedAt: 1 };
+  deck.t3Code.slots = [
+    {
+      id: 0,
+      sourceSlot: 0,
+      taskSource: "t3code",
+      host,
+      threadKey: "thread-t3",
+      title: "T3 task",
+      status: "unread",
+      selected: false,
+      activityAt: 1,
+      observedAt: 1,
+    },
+  ];
+  await startDeck(context, deck, {
+    settings: { taskSource: "T3 Code", activeQueueEnabled: true },
+    mockTimers: true,
+  });
+  const key = fakeKey("source-removed");
+  const gate = defer();
+  const nextWrite = defer();
+  let writes = 0;
+  context.mock.method(key.action, "setImage", async (image: string) => {
+    if (++writes === 2) {
+      nextWrite.resolve();
+      await gate.promise;
+    }
+    key.images.push(decodeURIComponent(image));
+  });
+  context.after(() => gate.resolve());
+  deck.controller.registerAgent(0, key.action);
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "T3 task");
+
+  deck.controller.setAgentDisplaySettings({ taskSource: "Codex", activeQueueEnabled: true });
+  await nextWrite.promise;
+  await deck.controller.sendAgent(0, 1, key.action);
+  await deck.controller.sendAgent(0, 0, key.action);
+  assert.deepEqual(deck.t3Code.opens, [], "the disabled source receives no input");
+  assert.deepEqual(deck.codex.sends, [], "the undelivered Codex task receives no input");
+
+  gate.resolve();
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Codex task");
+  await deck.controller.sendAgent(0, 1, key.action);
+  await deck.controller.sendAgent(0, 0, key.action);
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, "thread-codex"],
+    [0, 0, "thread-codex"],
+  ]);
+});
+
+test("re-registration does not inherit the prior displayed route before its first delivery", async (context) => {
+  const deck = createDeck();
+  const task = (title: string, threadKey: string) => {
+    const input = idleMicroSnapshot();
+    input.slots[0]!.title = title;
+    input.slots[0]!.threadKey = threadKey;
+    return input;
+  };
+  deck.codex.localSnapshot = { host, snapshot: task("Task A", "thread-a"), observedAt: 1 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck, { settings: { taskSource: "Codex" }, mockTimers: true });
+  const old = fakeKey("reused-route");
+  deck.controller.registerAgent(0, old.action);
+  await drain();
+  assert.equal(keyLabel(old.images.at(-1)), "Task A");
+  deck.controller.unregisterAgent(old.action);
+
+  deck.codex.localSnapshot = { host, snapshot: task("Task B", "thread-b"), observedAt: 2 };
+  await poll(context, deck);
+  const next = fakeKey("reused-route");
+  const gate = defer();
+  const firstWrite = defer();
+  context.mock.method(next.action, "setImage", async (image: string) => {
+    firstWrite.resolve();
+    await gate.promise;
+    next.images.push(decodeURIComponent(image));
+  });
+  context.after(() => gate.resolve());
+  deck.controller.registerAgent(0, next.action);
+  await firstWrite.promise;
+  await deck.controller.sendAgent(0, 1, next.action);
+  gate.resolve();
+  await drain();
+  assert.equal(keyLabel(next.images.at(-1)), "Task B");
+  await deck.controller.sendAgent(0, 0, next.action);
+  await deck.controller.sendAgent(0, 1, next.action);
+  await deck.controller.sendAgent(0, 0, next.action);
+
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, "thread-b"],
+    [0, 0, "thread-b"],
+    [0, 1, "thread-b"],
+    [0, 0, "thread-b"],
   ]);
 });
 
@@ -2804,3 +3611,149 @@ test("source notifications publish three T3 commits while Codex is held", async 
   }
   assert.equal(deck.codex.refreshes, 1);
 });
+
+test("failed Codex start retries after 30 seconds on the controller clock while T3 keeps polling", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  context.mock.method(streamDeck.settings, "getGlobalSettings", (async () => ({})) as never);
+  await isolateHome(context);
+  const deck = createDeck();
+  context.after(() => deck.controller.stop());
+  deck.codex.localHost = undefined;
+  let starts = 0;
+  let active = 0;
+  let maximum = 0;
+  const retryGate = defer();
+  context.after(() => retryGate.resolve());
+  deck.codex.start = async () => {
+    const attempt = ++starts;
+    active++;
+    maximum = Math.max(maximum, active);
+    try {
+      if (attempt === 1) throw new Error("temporary host identity failure");
+      await retryGate.promise;
+      deck.codex.localHost = host;
+    } finally {
+      active--;
+    }
+  };
+  deck.codex.refresh = async () => {
+    deck.codex.refreshes++;
+    const next = createMicroSnapshot();
+    next.slots[0]!.title = "Recovered local task";
+    deck.codex.localSnapshot = { host, snapshot: next, observedAt: Date.now() };
+    deck.codex.localHealth = { state: "ready", changedAt: Date.now() };
+  };
+  let t3Refreshes = 0;
+  deck.t3Code.refresh = async () => {
+    t3Refreshes++;
+  };
+  const syncedHosts: (typeof host | undefined)[] = [];
+  deck.t3Code.syncDemand = (_source, hostIdentity) => {
+    syncedHosts.push(hostIdentity);
+  };
+
+  await assert.rejects(deck.controller.start(), /temporary host identity failure/);
+  await drain();
+  const key = fakeKey("recovered-codex-start");
+  deck.controller.registerAgent(0, key.action);
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Connecting");
+  assert.equal(starts, 1);
+  assert.equal(t3Refreshes, 1, "T3 polls immediately on startup");
+
+  for (let tick = 0; tick < 24; tick++) {
+    context.mock.timers.tick(1_200);
+    await drain();
+  }
+  assert.equal(starts, 1, "no retry before 30 seconds");
+  assert.equal(t3Refreshes, 25, "T3 keeps polling every tick during backoff");
+  assert.equal(keyLabel(key.images.at(-1)), "Connecting", "no local card before initialization succeeds");
+
+  context.mock.timers.tick(1_200);
+  await drain();
+  assert.equal(starts, 2, "retry starts on the 30 second clock boundary");
+  assert.equal(active, 1, "the retry waits on the source");
+  for (let tick = 0; tick < 3; tick++) {
+    context.mock.timers.tick(1_200);
+    await drain();
+  }
+  assert.equal(starts, 2, "clock ticks do not overlap the pending retry");
+  assert.equal(maximum, 1, "at most one Codex start is in flight");
+  assert.equal(t3Refreshes, 29, "T3 polling continues while the retry is held");
+  assert.equal(keyLabel(key.images.at(-1)), "Connecting");
+
+  retryGate.resolve();
+  await drain();
+  assert.equal(deck.codex.refreshes, 1, "a successful retry resumes Codex refresh");
+  assert.equal(keyLabel(key.images.at(-1)), "Recovered local task");
+  assert.equal(syncedHosts.at(-1)?.hostId, host.hostId, "host-dependent demand is resynchronized");
+
+  context.mock.timers.tick(1_200);
+  await drain();
+  assert.equal(deck.codex.refreshes, 2, "the existing clock keeps refreshing after recovery");
+  assert.equal(starts, 2, "recovery does not start Codex again");
+});
+
+for (const stopAt of ["backoff", "retry"] as const) {
+  test(`stopping during Codex start ${stopAt} cancels retries and late refresh`, async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    context.mock.method(streamDeck.settings, "getGlobalSettings", (async () => ({})) as never);
+    await isolateHome(context);
+    const deck = createDeck();
+    context.after(() => deck.controller.stop());
+    let starts = 0;
+    let active = 0;
+    let maximum = 0;
+    const retryGate = defer();
+    context.after(() => retryGate.resolve());
+    deck.codex.start = async () => {
+      const attempt = ++starts;
+      active++;
+      maximum = Math.max(maximum, active);
+      try {
+        if (attempt === 1) throw new Error("temporary host identity failure");
+        await retryGate.promise;
+      } finally {
+        active--;
+      }
+    };
+    let t3Refreshes = 0;
+    deck.t3Code.refresh = async () => {
+      t3Refreshes++;
+    };
+
+    await assert.rejects(deck.controller.start(), /temporary host identity failure/);
+    await drain();
+    const key = fakeKey(`stop-codex-start-${stopAt}`);
+    deck.controller.registerAgent(0, key.action);
+    await drain();
+    assert.equal(keyLabel(key.images.at(-1)), "Connecting");
+    if (stopAt === "retry") {
+      for (let tick = 0; tick < 25; tick++) {
+        context.mock.timers.tick(1_200);
+        await drain();
+      }
+      assert.equal(starts, 2);
+      assert.equal(active, 1);
+      assert.equal(maximum, 1);
+    } else {
+      context.mock.timers.tick(1_200);
+      await drain();
+      assert.equal(starts, 1, "the retry is still in backoff");
+    }
+    const t3BeforeStop = t3Refreshes;
+    const imagesBeforeStop = key.images.length;
+    deck.controller.stop();
+    retryGate.resolve();
+    await drain();
+    for (let tick = 0; tick < 30; tick++) {
+      context.mock.timers.tick(1_200);
+      await drain();
+    }
+    assert.equal(starts, stopAt === "retry" ? 2 : 1, "stop prevents further Codex starts");
+    assert.equal(maximum, 1, "Codex starts never overlap");
+    assert.equal(deck.codex.refreshes, 0, "a stopped controller performs no late Codex refresh");
+    assert.equal(t3Refreshes, t3BeforeStop, "a stopped controller performs no later T3 polls");
+    assert.equal(key.images.length, imagesBeforeStop, "a stopped controller renders no recovered card");
+  });
+}

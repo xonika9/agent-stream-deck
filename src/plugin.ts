@@ -130,7 +130,7 @@ for (const pluginAction of [
 ])
   streamDeck.actions.registerAction(pluginAction);
 
-streamDeck.connect();
+void streamDeck.connect().catch(() => streamDeck.logger.error("Stream Deck connection failed."));
 void controller.start().catch((error) => streamDeck.logger.error(`Codex-Verbindung fehlgeschlagen: ${String(error)}`));
 
 process.once("SIGTERM", () => controller.stop());
