@@ -2,10 +2,10 @@ type RecordValue = Record<string, unknown>;
 
 export type ThreadRef = { environmentId: string; threadId: string };
 
-// T3's left menu lists only threads that are not nested inside another thread.
+// T3's left menu omits subagents, side chats, and workflow steps (`isListedThreadLineage`).
 function isNested(thread: RecordValue): boolean {
   const lineage = record(thread.lineage);
-  return lineage?.relationshipToParent === "subagent" || lineage?.sideChat === true;
+  return lineage?.relationshipToParent === "subagent" || lineage?.sideChat === true || lineage?.workflowStep === true;
 }
 
 // T3 marks a thread unread only once the user has opened it. Work another agent drives may never be opened,

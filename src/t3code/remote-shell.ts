@@ -84,7 +84,7 @@ def timestamp(value):
  except (ValueError, OverflowError, OSError): return 0
 def stays_until_read(thread):
  lineage, source = thread.get("lineage"), thread.get("delegatedFrom")
- nested = isinstance(lineage, dict) and (lineage.get("relationshipToParent") == "subagent" or lineage.get("sideChat") is True)
+ nested = isinstance(lineage, dict) and (lineage.get("relationshipToParent") == "subagent" or lineage.get("sideChat") is True or lineage.get("workflowStep") is True)
  delegated = isinstance(source, dict) and isinstance(source.get("environmentId"), str) and isinstance(source.get("threadId"), str)
  return timestamp(thread.get("lastVisitedAt")) > 0 and not nested and not delegated
 def compact_thread(thread, now):
@@ -101,7 +101,7 @@ def compact_thread(thread, now):
  result = {key: thread[key] for key in fields if key in thread}
  request, lineage, source = thread.get("pendingRuntimeRequest"), thread.get("lineage"), thread.get("delegatedFrom")
  result["pendingRuntimeRequest"] = {key: request[key] for key in ("kind", "userOnly") if key in request} if isinstance(request, dict) and "kind" in request else truthy(request)
- if isinstance(lineage, dict): result["lineage"] = {key: lineage[key] for key in ("parentThreadId", "relationshipToParent", "sideChat") if key in lineage}
+ if isinstance(lineage, dict): result["lineage"] = {key: lineage[key] for key in ("parentThreadId", "relationshipToParent", "sideChat", "workflowStep") if key in lineage}
  if isinstance(source, dict): result["delegatedFrom"] = {key: source[key] for key in ("environmentId", "threadId") if key in source}
  result["hasActionableProposedPlan"] = truthy(thread.get("hasActionableProposedPlan"))
  result["pendingBackgroundTasks"] = [True] if background else []

@@ -703,6 +703,7 @@ test("T3 keeps an opened thread's result until it is read, settled or pressed", 
     ...extra,
   });
   const subagent = { lineage: { parentThreadId: "gone", relationshipToParent: "subagent" } };
+  const workflowStep = { lineage: { parentThreadId: null, relationshipToParent: null, workflowStep: true } };
   const delegated = { delegatedFrom: { environmentId: "unknown", threadId: "origin" } };
   const statuses = async (threads: unknown[]) => {
     fixture.local.payload = {
@@ -724,6 +725,7 @@ test("T3 keeps an opened thread's result until it is read, settled or pressed", 
       thread("never", { lastVisitedAt: null }),
       thread("delegated", delegated),
       thread("subagent", subagent),
+      thread("workflow-step", workflowStep),
     ];
     assert.deepEqual(await statuses(threads), [
       ["opened", "unread"],
@@ -1418,11 +1420,20 @@ test("T3 hides threads nested in the left menu and shows their user requests on 
     const root = thread("root");
     const forked = { lineage: { parentThreadId: "root", relationshipToParent: "fork" } };
     const side = { lineage: { parentThreadId: "root", relationshipToParent: "fork", sideChat: true } };
+    const workflowStep = { lineage: { parentThreadId: null, relationshipToParent: null, workflowStep: true } };
     assert.deepEqual(
       await statuses([
         child("subagent", "root"),
         thread("fork", forked),
         thread("side", side),
+        thread("workflow-running", workflowStep),
+        thread("workflow-done", {
+          ...workflowStep,
+          status: "completed",
+          activityRunStatus: null,
+          latestRunCompletedAt: new Date().toISOString(),
+          lastVisitedAt: new Date(Date.now() - 1000).toISOString(),
+        }),
         root,
         child("done", "root", {
           status: "completed",
@@ -1449,6 +1460,21 @@ test("T3 hides threads nested in the left menu and shows their user requests on 
     const plan = { status: "completed", activityRunStatus: null, hasActionableProposedPlan: true };
     assert.deepEqual(await statuses([root, thread("side", { ...side, ...plan })]), [["root", "approval"]]);
     assert.deepEqual(await statuses([root, child("subagent", "root", plan)]), [["root", "working"]]);
+    assert.deepEqual(await statuses([root, thread("workflow-plan", { ...workflowStep, ...plan })]), [
+      ["root", "working"],
+    ]);
+    // Workflow steps surface only active user-blocking requests; a child request does not promote onto a hidden step.
+    assert.deepEqual(await statuses([root, thread("workflow-ask", { ...workflowStep, ...asks("command_approval") })]), [
+      ["root", "working"],
+      ["workflow-ask", "approval"],
+    ]);
+    assert.deepEqual(
+      await statuses([
+        thread("workflow-parent", workflowStep),
+        child("workflow-child", "workflow-parent", asks("command_approval")),
+      ]),
+      [["workflow-child", "approval"]],
+    );
     // These requests do not wait for the user in T3.
     for (const request of [
       asks("user_input"),
@@ -1457,6 +1483,14 @@ test("T3 hides threads nested in the left menu and shows their user requests on 
       { ...asks("command_approval"), creationSource: "provider" },
     ])
       assert.deepEqual(await statuses([root, child("subagent", "root", request)]), [["root", "working"]]);
+    for (const request of [
+      asks("user_input"),
+      asks("auth_refresh"),
+      { ...asks("command_approval"), activityRunStatus: null },
+    ])
+      assert.deepEqual(await statuses([root, thread("workflow-step", { ...workflowStep, ...request })]), [
+        ["root", "working"],
+      ]);
     // Without a visible ancestor the request stays on its own key.
     const orphan = child("orphan", "gone", asks("command_approval"));
     assert.deepEqual(await statuses([orphan]), [["orphan", "approval"]]);

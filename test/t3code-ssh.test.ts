@@ -35,6 +35,16 @@ test("remote Python reader filters growing history before SSH and fails closed o
       lineage: { parentThreadId: "working", relationshipToParent: "subagent", rootThreadId: "must-not-cross-ssh" },
       pendingRuntimeRequest: { id: "must-not-cross-ssh", kind: "user_input", userOnly: true },
     }),
+    thread("workflow-step", "running", {
+      creationSource: "server",
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: "must-not-cross-ssh",
+        workflowStep: true,
+      },
+      workflowRun: { runId: "must-not-cross-ssh" },
+    }),
   ];
   const ignored = [
     thread("archived", "running", { archivedAt: iso() }),
@@ -70,6 +80,7 @@ test("remote Python reader filters growing history before SSH and fails closed o
     ...[
       { lineage: { parentThreadId: "working", relationshipToParent: "subagent" } },
       { lineage: { parentThreadId: "working", relationshipToParent: "fork", sideChat: true } },
+      { lineage: { parentThreadId: null, relationshipToParent: null, workflowStep: true } },
       { delegatedFrom: { environmentId: "origin-environment", threadId: "origin" } },
     ].map((origin) =>
       thread("unread-by-agent", "completed", {
@@ -128,7 +139,7 @@ test("remote Python reader filters growing history before SSH and fails closed o
     assert.equal(result.schemaVersion, 2);
     assert.deepEqual(
       result.threads.map((item) => item.id),
-      ["working", "approval", "background", "done", "failed", "unread", "failed-unread", "subagent"],
+      ["working", "approval", "background", "done", "failed", "unread", "failed-unread", "subagent", "workflow-step"],
     );
     assert.equal(result.threads[0]?.title, 'Задача 😀 ["{}"]');
     assert.equal(result.threads[1]?.pendingRuntimeRequest, true);
@@ -141,6 +152,16 @@ test("remote Python reader filters growing history before SSH and fails closed o
       delegatedFrom: { environmentId: "origin-environment", threadId: "origin" },
       lineage: { parentThreadId: "working", relationshipToParent: "subagent" },
       pendingRuntimeRequest: { kind: "user_input", userOnly: true },
+      hasActionableProposedPlan: false,
+      pendingBackgroundTasks: [],
+    });
+    assert.deepEqual(result.threads[8], {
+      id: "workflow-step",
+      title: 'Задача 😀 ["{}"]',
+      status: "running",
+      creationSource: "server",
+      lineage: { parentThreadId: null, relationshipToParent: null, workflowStep: true },
+      pendingRuntimeRequest: false,
       hasActionableProposedPlan: false,
       pendingBackgroundTasks: [],
     });

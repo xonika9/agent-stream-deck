@@ -91,21 +91,23 @@ opaque IDs, normalized states and timestamps reach the renderer.
 Pending input/approval/plans appear orange; preparing/queued/starting/running
 work appears blue; fresh completion appears green; failed results appear red.
 Archived, deleted, settled, snoozed, idle and interrupted chats are omitted.
-Threads that T3's left menu nests inside another thread are omitted too: subagents
-(including delegated tasks) and side chats. Forks and independently launched threads
-remain. When a hidden thread asks the user, its nearest visible ancestor in the same
-environment turns orange; if that ancestor is not in the queue, the asking thread
-keeps its own key. A side chat's proposed plan counts as such a request. As in T3, an
-agent's ordinary question to its caller, a subagent's proposed plan, a credential
-refresh, a request without an active run and a provider-native subagent's request are
-not forwarded. A task delegated from another environment is omitted only while the
-thread that delegated it is in the queue, and keeps its own orange key when it asks
-the user; T3 itself nests it whenever that thread is known and not archived. Local display
-filters kept by the T3 application, such as hidden tags, are not visible to the plugin.
+Threads omitted from T3's left menu are omitted too: subagents (including
+delegated tasks), side chats, and workflow steps (`lineage.workflowStep: true`).
+Forks and independently launched threads remain. When a hidden thread asks the
+user, its nearest visible ancestor in the same environment turns orange; if that
+ancestor is not in the queue, the asking thread keeps its own key. A side chat's
+proposed plan counts as such a request. As in T3, an agent's ordinary question
+to its caller, a subagent's or workflow step's proposed plan, a credential
+refresh, a request without an active run and a provider-native subagent's
+request are not forwarded. A task delegated from another environment is omitted
+only while the thread that delegated it is in the queue, and keeps its own
+orange key when it asks the user; T3 itself nests it whenever that thread is
+known and not archived. Local display filters kept by the T3 application, such
+as hidden tags, are not visible to the plugin.
 A completed or failed result stays until T3 reports it visited, the thread is settled
 or otherwise omitted, or its key is pressed. A thread the user has never opened, which
 T3 does not mark unread, instead expires five minutes after its terminal timestamp, as
-does work another agent drives (subagents, side chats and delegated tasks). Opening the
+does work another agent drives (subagents, side chats, workflow steps and delegated tasks). Opening the
 conversation in T3 Code records the visit on its server, so the key clears on the next
 successful read without a press. Presses are remembered only until the plugin restarts, for the
 latest 1,000 conversations. A press opens
@@ -260,3 +262,10 @@ running Fedora thread in the macOS application, confirmed by its window title. B
 had plain UUID identifiers; identifiers that need percent-encoding, such as launched
 `mcp:launch:` threads, are covered by fixtures only. This is application validation,
 not a physical button press.
+
+On 2026-12-19 T3 Code Nightly `0.1.17-nightly.20261217.6373` was checked for
+`isListedThreadLineage`, which also omits `lineage.workflowStep === true` threads
+(for example `x9-research-deep` steps whose `lastVisitedAt` is stamped at creation).
+Completed workflow steps were observed in both live local and SSH shells; local and
+remote reader filtering for `workflowStep` and its user-request forwarding are
+covered by fixtures.
