@@ -2,6 +2,19 @@
 
 Versions through `0.7.0.2` below are the historical upstream releases by Dazer. Starting with `1.0.0`, releases belong to the xonika9 fork and use its own plugin identity. Releases after `2.2.2` use calendar versions `YY.M.D.N` (Moscow date, daily release number).
 
+## 26.12.19.1 - 2026-12-19
+
+### Fixes
+
+- **Omit T3 Code workflow steps from Stream Deck keys:** threads with `lineage.workflowStep === true` (such as `x9-research-deep` step threads) are now hidden from the active queue like subagents and side chats, matching T3 Code's `isListedThreadLineage` left-menu rule. Previously, completed workflow steps stayed in the queue indefinitely as unread because T3 Code stamps `lastVisitedAt` when creating them.
+- **Drop old workflow steps on SSH hosts:** the remote Python T3 shell reader now excludes `workflowStep` threads from `stays_until_read` and forwards `lineage.workflowStep` for live steps, so old completed workflow steps never cross SSH and live remote steps stay hidden unless they actively wait on a user-blocking request.
+
+### Compatibility
+
+- Active user-blocking requests (such as command approval or `userOnly` input) on a workflow step still surface as an orange key on that step, while ordinary `user_input`, `auth_refresh`, proposed plans, and completed or running workflow steps stay hidden.
+- Profiles, saved settings, existing Codex / OpenCode / T3 Code connections, launcher files, and plugin/action UUIDs are unchanged. No launcher reinstall is required.
+- Automated checks (clean install, lint, boundaries, typecheck, version check, unit/integration suite with two Windows-only skips, plugin validation, packaging, checksum verification, and release audit) passed on macOS in an isolated copy. Live macOS Stream Deck plugin restart verified that local and SSH T3 Code `workflow:*` steps were omitted against T3 Code Nightly `0.1.17-nightly.20261217.6373`. Physical Stream Deck hardware and native Windows execution were not tested for this release.
+
 ## 26.12.16.1 - 2026-12-16
 
 ### Highlights
