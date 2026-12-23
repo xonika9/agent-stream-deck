@@ -368,7 +368,9 @@ function classifyTailLine(event: SessionTailEvent | null, line: SessionTailLine,
   }
   if (eventType === "turn_aborted") return { lifecycle: "idle" };
   if (
-    ["reasoning", "custom_tool_call", "custom_tool_call_output"].includes(responseType ?? "") ||
+    ["reasoning", "custom_tool_call", "custom_tool_call_output", "function_call", "function_call_output"].includes(
+      responseType ?? "",
+    ) ||
     (responseType === "message" && event.payload?.role === "assistant")
   ) {
     // Current Codex builds record active reasoning and tool work as

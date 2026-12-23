@@ -37,11 +37,11 @@ export class OpenCodeSource {
     private readonly foreground = foregroundOpenCode,
   ) {}
 
-  stop(): void {
+  stop(): Promise<void> {
     this.demanded = false;
     this.openCodeDemandGeneration++;
     const collector = this.detachCollector();
-    void collector?.stop();
+    return collector?.stop() ?? Promise.resolve();
   }
 
   async open(assignment: RoutedAgentSlot, signal: AbortSignal): Promise<boolean> {

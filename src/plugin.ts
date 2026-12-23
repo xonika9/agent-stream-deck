@@ -138,11 +138,14 @@ let shuttingDown = false;
 function shutdown(): void {
   if (shuttingDown) return;
   shuttingDown = true;
-  try {
-    controller.stop();
-  } finally {
-    process.exit(0);
-  }
+  const timeout = setTimeout(() => process.exit(0), 2_000);
+  timeout.unref();
+  void Promise.resolve(controller.stop())
+    .catch(() => undefined)
+    .finally(() => {
+      clearTimeout(timeout);
+      process.exit(0);
+    });
 }
 process.once("SIGTERM", shutdown);
 process.once("SIGINT", shutdown);

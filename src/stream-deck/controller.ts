@@ -117,6 +117,7 @@ export class DeckController {
   private readonly activeQueueRankIndex = new ActiveQueueRankIndex();
   private readonly agentButtons = new Map<string, AgentButton>();
   private readonly inputTails = new Map<string, Promise<void>>();
+  private readonly droppedInputPresses = new Set<string>();
   private codexBarUsage?: UsageSnapshot;
   private routedSlots: RoutedAgentSlot[] = [];
   private poll?: NodeJS.Timeout;
@@ -233,18 +234,20 @@ export class DeckController {
     return () => this.stopListeners.delete(listener);
   }
 
-  stop(): void {
-    if (this.stopped) return;
+  stop(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
     this.stopped = true;
     this.displayGeneration++;
     for (const listener of this.stopListeners) listener();
     this.resetLifecycle();
+    this.droppedInputPresses.clear();
     for (const button of this.agentButtons.values()) for (const press of button.active) press.abort.abort();
     this.agentButtons.clear();
     this.codex.stop();
-    this.openCode.stop();
+    const openCodeStopped = Promise.resolve(this.openCode.stop()).catch(() => undefined);
     this.t3Code.stop();
     this.t3Usage?.stop();
+    return openCodeStopped;
   }
 
   registerAgent(slot: number, action: KeyAction<{}>): void {
@@ -453,29 +456,45 @@ export class DeckController {
   }
 
   sendMicroAction(slot: MicroActionSlot, act: 0 | 1): Promise<void> {
-    return this.enqueueInput(`micro:${slot}`, () => this.codex.microBridge.sendAction(slot, act));
+    return this.enqueueInput(`micro:${slot}`, act, () => this.codex.microBridge.sendAction(slot, act));
   }
 
   sendJoystick(direction: MicroDirection, distance: 0 | 1): Promise<void> {
-    return this.enqueueInput(`joystick:${direction}`, () => this.codex.microBridge.sendJoystick(direction, distance));
+    return this.enqueueInput(`joystick:${direction}`, distance, () =>
+      this.codex.microBridge.sendJoystick(direction, distance),
+    );
   }
 
   sendEncoder(act: 0 | 1): Promise<void> {
-    return this.enqueueInput("encoder", () => this.codex.microBridge.sendEncoder(act));
+    return this.enqueueInput("encoder", act, () => this.codex.microBridge.sendEncoder(act));
   }
 
   /** Keeps a release behind its press, even a failed one: the renderer may already have received that press. */
-  private enqueueInput(key: string, send: () => Promise<void>): Promise<void> {
+  private enqueueInput(key: string, act: 0 | 1, send: () => Promise<void>): Promise<void> {
     const generation = this.displayGeneration;
+    const queuedAt = Date.now();
     const operation = async () => {
-      if (generation === this.displayGeneration) await send();
+      if (generation !== this.displayGeneration) return;
+      if (act === 1) {
+        if (Date.now() - queuedAt > 2_000) {
+          this.droppedInputPresses.add(key);
+          return;
+        }
+        this.droppedInputPresses.delete(key);
+      } else if (this.droppedInputPresses.delete(key)) {
+        return;
+      }
+      await send();
     };
     const previous = this.inputTails.get(key);
     const pending = previous ? previous.catch(() => undefined).then(operation) : operation();
     this.inputTails.set(key, pending);
     void pending
       .finally(() => {
-        if (this.inputTails.get(key) === pending) this.inputTails.delete(key);
+        if (this.inputTails.get(key) === pending) {
+          this.inputTails.delete(key);
+          this.droppedInputPresses.delete(key);
+        }
       })
       .catch(() => undefined);
     return pending;
@@ -605,7 +624,7 @@ export class DeckController {
       .refresh()
       .then(() => {
         if (!this.isCurrentGeneration(generation)) return;
-        this.t3UsageRefreshedAt = Date.now();
+        if (this.t3Usage?.health.state === "ready") this.t3UsageRefreshedAt = Date.now();
         this.requestProjection();
       })
       .catch((error) => {

@@ -21,14 +21,19 @@ async function connect() {
   const config = await readT3Config(path);
   const saved = config.sshConnections ?? [];
   if (!Array.isArray(saved) || saved.length > 8) throw new Error("Invalid saved connections");
+  let targetEntryInvalid = false;
   const connections = saved.flatMap((entry) => {
     try {
       return [validateSshConnection(entry)];
     } catch {
+      if (entry && typeof entry === "object" && (entry as { host?: unknown }).host === host) targetEntryInvalid = true;
       return [];
     }
   });
   const dropped = saved.length - connections.length;
+  if (targetEntryInvalid && !replace) {
+    throw new Error("Saved SSH connection for this host is invalid; re-run with --replace.");
+  }
   const existingIndex = connections.findIndex((connection) => connection.host === host);
   if (existingIndex >= 0 && !replace) {
     await t3SshRequest(host, connections[existingIndex]!, new AbortController().signal);
