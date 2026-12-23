@@ -17,5 +17,5 @@ export function positiveInteger(value: unknown): value is number {
 }
 
 export function timestamp(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  return positiveInteger(value);
 }

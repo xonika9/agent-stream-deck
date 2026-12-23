@@ -37,11 +37,9 @@ type CodexStub = {
   refreshGate?: Promise<void>;
   sends: unknown[][];
   reasoning: string[];
-  consumed: number;
   microBridge: {
     sendAgent: CodexMicroRendererBridge["sendAgent"];
     adjustReasoning: CodexMicroRendererBridge["adjustReasoning"];
-    consumeRateLimitReset?: () => Promise<void>;
   };
   start(): Promise<void>;
   refresh(): Promise<void>;
@@ -56,16 +54,12 @@ function createCodexStub(): CodexStub {
     refreshes: 0,
     sends: [],
     reasoning: [],
-    consumed: 0,
     microBridge: {
       sendAgent: async (...args) => {
         stub.sends.push(args.slice(0, 3));
       },
       adjustReasoning: async (direction) => {
         stub.reasoning.push(direction);
-      },
-      consumeRateLimitReset: async () => {
-        stub.consumed++;
       },
     },
     async start() {},
@@ -482,72 +476,6 @@ test("a Codex plus T3 selection shows T3 candidates without OpenCode", async () 
   assert.deepEqual(labels(keys), ["T3 task", "black"]);
 });
 
-test("a Codex plus T3 selection keeps OpenCode demand off while T3 demand stays on", async () => {
-  const deck = createDeck();
-  const openCodeSeen: string[][] = [];
-  const t3Seen: string[][] = [];
-  const openSync = deck.openCode.syncDemand.bind(deck.openCode);
-  deck.openCode.syncDemand = ((source, hostIdentity, stopped) => {
-    openCodeSeen.push(taskSourceNames(toTaskSourceSet(source)));
-    return openSync(source, hostIdentity, stopped);
-  }) as typeof deck.openCode.syncDemand;
-  const t3Sync = deck.t3Code.syncDemand.bind(deck.t3Code);
-  deck.t3Code.syncDemand = ((source, hostIdentity, stopped) => {
-    t3Seen.push(taskSourceNames(toTaskSourceSet(source)));
-    return t3Sync(source, hostIdentity, stopped);
-  }) as typeof deck.t3Code.syncDemand;
-  deck.controller.setAgentDisplaySettings({ taskSources: ["Codex", "T3 Code"] });
-  await settle();
-  assert.deepEqual(openCodeSeen.at(-1), ["Codex", "T3 Code"]);
-  assert.deepEqual(t3Seen.at(-1), ["Codex", "T3 Code"]);
-  assert.equal(deck.openCode.openCodeCollector, undefined, "a set without OpenCode starts no collector");
-});
-
-test("selecting all three sources as a set renders like the legacy All value", async () => {
-  const deck = createDeck();
-  deck.codex.localSnapshot = { host, snapshot: createMicroSnapshot(), observedAt: Date.now() };
-  deck.codex.localHealth = { state: "ready", changedAt: 1 };
-  deck.openCode.openCodeHealth = { state: "ready", changedAt: Date.now() };
-  deck.openCode.openCodeSlots = [
-    {
-      id: 0,
-      sourceSlot: 0,
-      taskSource: "opencode",
-      host,
-      threadKey: "connection\0session",
-      title: "OpenCode task",
-      status: "working",
-      selected: false,
-      activityAt: 200,
-      observedAt: Date.now(),
-    },
-  ];
-  deck.t3Code.health = { state: "ready", changedAt: Date.now() };
-  deck.t3Code.slots = [
-    {
-      id: 0,
-      sourceSlot: 0,
-      taskSource: "t3code",
-      host,
-      threadKey: "thread",
-      title: "T3 task",
-      status: "working",
-      selected: false,
-      activityAt: 100,
-      observedAt: Date.now(),
-    },
-  ];
-  const keys = registerAgents(deck.controller, 3);
-  deck.controller.setAgentDisplaySettings({ taskSource: "All" });
-  await settle();
-  const legacy = labels(keys);
-  deck.controller.setAgentDisplaySettings({ taskSource: "Codex" });
-  await settle();
-  deck.controller.setAgentDisplaySettings({ taskSources: ["Codex", "OpenCode", "T3 Code"] });
-  await settle();
-  assert.deepEqual(labels(keys), legacy);
-});
-
 test("all task sources render malformed and XML-sensitive titles safely", async () => {
   const deck = createDeck();
   deck.controller.setAgentDisplaySettings({ taskSource: "All" });
@@ -624,6 +552,12 @@ const ROUTED_SOURCE_CASES: ReadonlyArray<{
   {
     name: "legacy All",
     settings: { taskSource: "All" },
+    macLabels: ["OpenCode task", "T3 task", "Task 1"],
+    macSources: ["Codex", "OpenCode", "T3 Code"],
+  },
+  {
+    name: "all three sources array",
+    settings: { taskSources: ["Codex", "OpenCode", "T3 Code"] },
     macLabels: ["OpenCode task", "T3 task", "Task 1"],
     macSources: ["Codex", "OpenCode", "T3 Code"],
   },
@@ -994,21 +928,6 @@ test("pressing a terminal OpenCode task acknowledges that result after foregroun
   assert.deepEqual(published, ["opaque-connection:opaque-session"]);
   assert.equal(keyLabel(key.images.at(-1)), "black", "the acknowledged result leaves the queue");
 });
-
-for (const [persisted, queueExpected] of [
-  [{}, false],
-  [{ activeQueueEnabled: true }, true],
-] as const) {
-  test(`controller startup settings load ${queueExpected ? "restore persisted active queue true" : "default active queue off"}`, async (context) => {
-    const deck = createDeck();
-    deck.codex.localHealth = { state: "ready", changedAt: 1 };
-    const [key] = registerAgents(deck.controller, 1);
-
-    await startDeck(context, deck, { settings: persisted });
-
-    assert.equal(keyLabel(key!.images.at(-1)), queueExpected ? "black" : "Not assigned");
-  });
-}
 
 test("healthy queue gaps render black, unavailable diagnostics remain distinct, and duplicate images are suppressed", async () => {
   const deck = createDeck();
@@ -1971,8 +1890,17 @@ test("T3 usage warns only for stale providers and clears the warning on recovery
   assert.doesNotMatch(claudeKey.images.at(-1)!, /#FF7A1A/);
 });
 
+function forbidBridgeCalls(): CodexStub["microBridge"] {
+  return new Proxy({} as CodexStub["microBridge"], {
+    get(_target, property) {
+      assert.fail(`unexpected microBridge.${String(property)} access during read-only usage press`);
+    },
+  });
+}
+
 test("usage key presses send no commands and spend no reset credits", async () => {
   const deck = createDeck();
+  deck.codex.microBridge = forbidBridgeCalls();
   const limit = new UsageLimit(deck.controller);
   const overview = new UsageOverview(deck.controller);
   const reset = new RateLimitReset(deck.controller);
@@ -1985,8 +1913,6 @@ test("usage key presses send no commands and spend no reset credits", async () =
   await reset.onKeyDown?.(key.event);
   await reset.onKeyUp?.(key.event);
 
-  assert.deepEqual(deck.codex.sends, []);
-  assert.equal(deck.codex.consumed, 0);
   assert.equal(key.alerts(), 0);
 });
 
@@ -2198,6 +2124,7 @@ test("stopping the controller cancels reasoning holds during the first adjustmen
 test("legacy reset key never spends credits on short, long, or disappearing presses", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const deck = createDeck();
+  deck.codex.microBridge = forbidBridgeCalls();
   const usage = { windows: [], observedAt: Date.now(), resetCreditsAvailable: 1, resetCreditsApplicable: 1 };
   deck.codex.localSnapshot = { host, snapshot: { ...snapshot, usage }, observedAt: Date.now() };
   const key = fakeKey("reset-key", { onAlert: () => assert.fail("a reset press must not alert") });
@@ -2206,12 +2133,10 @@ test("legacy reset key never spends credits on short, long, or disappearing pres
   action.onKeyDown?.(key.event);
   context.mock.timers.tick(1_199);
   await action.onKeyUp?.(key.event);
-  assert.equal(deck.codex.consumed, 0);
   action.onKeyDown?.(key.event);
   context.mock.timers.tick(1_200);
   action.onWillDisappear(key.event);
   await action.onKeyUp?.(key.event);
-  assert.equal(deck.codex.consumed, 0);
   action.onWillAppear(key.event);
   for (const [available, applicable] of [
     [0, 1],
@@ -2224,7 +2149,6 @@ test("legacy reset key never spends credits on short, long, or disappearing pres
     context.mock.timers.tick(1_200);
     await action.onKeyUp?.(key.event);
   }
-  assert.equal(deck.codex.consumed, 0, "presses must never spend reset credits");
   assert.equal(key.alerts(), 0);
 });
 

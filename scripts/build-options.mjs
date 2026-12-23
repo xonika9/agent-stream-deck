@@ -1,4 +1,3 @@
-/** Shared by the distributable builders and their executable contract tests. */
 export function buildOptions(target, release = false) {
   return {
     bundle: true,

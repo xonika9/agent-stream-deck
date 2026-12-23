@@ -83,30 +83,18 @@ export async function runStageAcceptance(options = {}) {
     return { outputPath, report };
   }
 
-  if (startStatus.trim() !== "") {
-    return writeReport({
-      revision,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      checks: skippedRows(checks),
-      result: "rejected",
-      reason: "working tree is dirty",
-    });
+  function rejectReport(reportChecks, reason, finishedAt = new Date().toISOString()) {
+    return writeReport({ revision, startedAt, finishedAt, checks: reportChecks, result: "rejected", reason });
   }
+
+  if (startStatus.trim() !== "") return rejectReport(skippedRows(checks), "working tree is dirty");
 
   const workDir = await mkdtemp(join(tmpdir(), "stage-acceptance-tree-"));
   try {
     try {
       await exportTree({ repoRoot, destDir: workDir, revision });
     } catch (error) {
-      return writeReport({
-        revision,
-        startedAt,
-        finishedAt: new Date().toISOString(),
-        checks: skippedRows(checks),
-        result: "rejected",
-        reason: `could not export HEAD tree: ${String(error)}`,
-      });
+      return rejectReport(skippedRows(checks), `could not export HEAD tree: ${String(error)}`);
     }
     const rows = [];
     for (const check of checks) {
@@ -119,10 +107,7 @@ export async function runStageAcceptance(options = {}) {
         exitCode = outcome?.exitCode ?? 1;
         status = exitCode === 0 ? "pass" : "fail";
         outputTail = outcome?.outputTail;
-      } catch {
-        exitCode = null;
-        status = "fail";
-      }
+      } catch {}
       rows.push({
         name: check.name,
         command: [...check.command],
@@ -135,14 +120,7 @@ export async function runStageAcceptance(options = {}) {
     }
     const finishedAt = new Date().toISOString();
     if ((await gitHead(repoRoot)) !== revision || (await gitStatus(repoRoot)).trim() !== "") {
-      return writeReport({
-        revision,
-        startedAt,
-        finishedAt,
-        checks: rows,
-        result: "rejected",
-        reason: "repository changed during the run",
-      });
+      return rejectReport(rows, "repository changed during the run", finishedAt);
     }
     const failed = rows.some((row) => row.status !== "pass");
     return writeReport({ revision, startedAt, finishedAt, checks: rows, result: failed ? "fail" : "pass" });

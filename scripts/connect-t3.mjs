@@ -1,7 +1,8 @@
 import { constants } from "node:fs";
-import { mkdir, open, rename, rm } from "node:fs/promises";
+import { mkdir, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readT3Config, writeT3Config } from "./t3-config-file.mjs";
 import { t3StateRoot, withT3ConfigLock } from "./t3-config-lock.mjs";
 
 const TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]{1,8192}={0,2}$/u;
@@ -64,7 +65,6 @@ function parseStdin(raw) {
 
 async function resolveToken(origin, input) {
   if (input.kind === "session") {
-    // Verify with the live server that the pre-issued token is strictly read-only.
     const check = await fetch(`${origin}/api/auth/session`, {
       headers: { authorization: `Bearer ${input.token}` },
       redirect: "error",
@@ -110,7 +110,6 @@ async function resolveToken(origin, input) {
 }
 
 async function connect() {
-  // A session or pairing credential arrives through stdin, never argv, logs, or Stream Deck global settings.
   if (process.platform !== "darwin") throw new Error("T3 Code task collection is currently supported on macOS.");
   const chunks = [];
   let inputBytes = 0;
@@ -148,39 +147,8 @@ async function connect() {
   const root = t3StateRoot();
   await mkdir(root, { recursive: true, mode: 0o700 });
   const path = join(root, "t3code.json");
-  let config = {};
-  try {
-    const existing = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      const info = await existing.stat();
-      if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0 || info.size > 16384)
-        throw new Error("Unprotected configuration");
-      const parsed = JSON.parse(await existing.readFile("utf8"));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid configuration");
-      config = parsed;
-    } finally {
-      await existing.close();
-    }
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  const contents = `${JSON.stringify({ ...config, origin: url.origin, token })}\n`;
-  if (Buffer.byteLength(contents) > 16384) throw new Error("Configuration too large");
-  const temporary = `${path}.${process.pid}.tmp`;
-  const file = await open(
-    temporary,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-    0o600,
-  );
-  try {
-    await file.writeFile(contents);
-    await file.close();
-    await rename(temporary, path);
-  } catch (error) {
-    await file.close();
-    await rm(temporary, { force: true });
-    throw error;
-  }
+  const config = await readT3Config(path);
+  await writeT3Config(path, { ...config, origin: url.origin, token });
   console.log("T3 Code connected. Select T3 Code or All in any Agent key's settings.");
 }
 

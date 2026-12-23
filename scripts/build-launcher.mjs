@@ -16,8 +16,6 @@ await build({
   outfile: resolve(output, "runtime-override.mjs"),
 });
 
-// Copy the runtime package from an explicit allowlist. Cloud-sync conflict
-// copies (for example `index 3.js`) must never leak into release archives.
 const wsSource = resolve("node_modules/ws");
 const wsOutput = resolve(output, "node_modules/ws");
 await mkdir(resolve(wsOutput, "lib"), { recursive: true });

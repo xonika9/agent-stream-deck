@@ -7,13 +7,14 @@ import type { CodexHost } from "#agents";
 
 export async function getOrCreateHostIdentity(path = hostFile()): Promise<CodexHost> {
   const existing = await readHostIdentity(path);
-  const codexVersion = await readCodexVersion(join(dirname(path), "codex-micro-bridge.json"));
+  const codexVersion =
+    (await readCodexVersion(join(dirname(path), "codex-micro-bridge.json"))) ?? existing?.codexVersion;
   const platform = process.platform === "darwin" ? "darwin" : "win32";
   const value: CodexHost = {
     hostId: existing?.hostId ?? randomUUID(),
     hostName: existing?.hostName || hostname(),
     platform,
-    ...(codexVersion ? { codexVersion } : existing?.codexVersion ? { codexVersion: existing.codexVersion } : {}),
+    ...(codexVersion ? { codexVersion } : {}),
   };
   if (
     !existing ||
@@ -47,10 +48,7 @@ export async function readHostIdentity(path = hostFile()): Promise<CodexHost | n
     const value = JSON.parse(await readFile(path, "utf8")) as Partial<CodexHost>;
     if (!isUuid(value.hostId) || typeof value.hostName !== "string" || !value.hostName.trim()) return null;
     const platform = value.platform === "darwin" ? "darwin" : "win32";
-    const codexVersion =
-      typeof value.codexVersion === "string" && value.codexVersion.trim()
-        ? value.codexVersion.trim().slice(0, 64)
-        : undefined;
+    const codexVersion = normalizeCodexVersion(value.codexVersion);
     return {
       hostId: value.hostId,
       hostName: value.hostName.trim(),
@@ -65,12 +63,14 @@ export async function readHostIdentity(path = hostFile()): Promise<CodexHost | n
 async function readCodexVersion(path: string): Promise<string | undefined> {
   try {
     const value = JSON.parse(await readFile(path, "utf8")) as { codexVersion?: unknown };
-    return typeof value.codexVersion === "string" && value.codexVersion.trim()
-      ? value.codexVersion.trim().slice(0, 64)
-      : undefined;
+    return normalizeCodexVersion(value.codexVersion);
   } catch {
     return undefined;
   }
+}
+
+function normalizeCodexVersion(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim().slice(0, 64) : undefined;
 }
 
 function hostFile(): string {

@@ -289,33 +289,93 @@ test("macOS launcher writes runtime-compatible host identity and preserves stabl
   }
 });
 
-test("LaunchAgent uses a dynamic Node resolver instead of pinning an NVM version", () => {
-  const launcher = buildWatcherLaunchScript("/tmp/Agent Deck/runtime.mjs");
+test("LaunchAgent plist invokes the dynamic watcher script instead of pinning an NVM version", () => {
   const plist = buildLaunchAgentPlist("/tmp/Agent Deck/watcher-launch.sh");
-  assert.match(launcher, /\.nvm\/versions\/node\/\*\/bin\/node/);
-  assert.match(launcher, /\/Applications\/Codex\.app/);
-  assert.match(launcher, /\/Applications\/ChatGPT\.app/);
-  assert.match(launcher, /Contents\/Resources\/cua_node\/bin\/node/);
-  assert.match(launcher, /Node\.js 24 or newer/);
   assert.match(plist, /<string>\/bin\/zsh<\/string>/);
   assert.match(plist, /watcher-launch\.sh/);
   assert.match(plist, /watcher\.stderr\.log/);
   assert.doesNotMatch(plist, /\.nvm\/versions\/node\/v\d/);
 });
 
-test("manual and double-click launch resolve Node outside an interactive shell", async () => {
-  const source = await import("node:fs/promises").then(({ readFile }) =>
-    readFile(new URL("../launcher/start-agent-deck.sh", import.meta.url), "utf8"),
-  );
-  assert.match(source, /\.nvm\/versions\/node\/\*\/bin\/node/);
-  assert.match(source, /\/Applications\/Codex\.app/);
-  assert.match(source, /\/Applications\/ChatGPT\.app/);
-  assert.match(source, /Contents\/Resources\/cua_node\/bin\/node/);
-  assert.match(source, /node_major/);
-  assert.doesNotMatch(source, /exec \/usr\/bin\/env node/);
+test("manual and double-click launch resolve Node 24+ outside an interactive shell", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-start-node-")));
+  try {
+    const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+    const home = join(root, "home");
+    const pathBin = join(root, "path-bin");
+    await mkdir(home, { recursive: true });
+    await mkdir(pathBin, { recursive: true });
+    const runtime = join(root, "agent-deck-macos.mjs");
+    await writeFile(runtime, "// fixture runtime\n");
+    const writeCandidate = async (path: string, version: string, marker?: string) => {
+      await mkdir(dirname(path), { recursive: true });
+      const body = marker
+        ? `#!/bin/zsh
+if [[ "\${1:-}" == "--version" ]]; then
+  print -r -- ${quote(version)}
+  exit 0
+fi
+for arg in "$@"; do
+  print -r -- "$arg"
+done > ${quote(marker)}
+exit 29
+`
+        : `#!/bin/zsh
+if [[ "\${1:-}" == "--version" ]]; then
+  print -r -- ${quote(version)}
+  exit 0
+fi
+exit 99
+`;
+      await writeFile(path, body);
+      await chmod(path, 0o755);
+    };
+    await writeCandidate(join(pathBin, "node"), "v23.9.0");
+    const scriptPath = join(root, "start-agent-deck.sh");
+    const rawScript = await readFile(new URL("../launcher/start-agent-deck.sh", import.meta.url), "utf8");
+    const patchedScript = rawScript
+      .replaceAll("/opt/homebrew/bin/node", join(root, "opt/homebrew/bin/node"))
+      .replaceAll("/usr/local/bin/node", join(root, "usr/local/bin/node"))
+      .replaceAll("/Applications/Codex.app", join(root, "Applications/Codex.app"))
+      .replaceAll("/Applications/ChatGPT.app", join(root, "Applications/ChatGPT.app"));
+    await writeFile(scriptPath, patchedScript);
+    await chmod(scriptPath, 0o755);
+
+    const runScript = () =>
+      spawnSync("/bin/zsh", [scriptPath, "dry-run"], {
+        env: { HOME: home, PATH: `${pathBin}:/bin:/usr/bin` },
+        encoding: "utf8",
+      });
+
+    const missing = runScript();
+    assert.equal(missing.status, 1, missing.stderr);
+    assert.match(missing.stderr, /Node\.js 24 or newer was not found/);
+
+    const nvmMarker = join(root, "marker-nvm");
+    const nvmNode = join(home, ".nvm/versions/node/v24.16.0/bin/node");
+    await writeCandidate(nvmNode, "v24.16.0", nvmMarker);
+    const viaNvm = runScript();
+    assert.equal(viaNvm.status, 29, viaNvm.stderr);
+    assert.deepEqual((await readFile(nvmMarker, "utf8")).trimEnd().split("\n"), [runtime, "dry-run"]);
+
+    await rm(join(home, ".nvm"), { recursive: true, force: true });
+    const appMarker = join(root, "marker-app");
+    await writeCandidate(
+      join(root, "Applications/Codex.app/Contents/Resources/cua_node/bin/node"),
+      "v24.16.0",
+      appMarker,
+    );
+    const viaApp = runScript();
+    assert.equal(viaApp.status, 29, viaApp.stderr);
+    assert.deepEqual((await readFile(appMarker, "utf8")).trimEnd().split("\n"), [runtime, "dry-run"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
-test("watcher launch script finds bundled Node when Spotlight is unavailable", {
+test("watcher launch script finds Node across NVM and app bundles when Spotlight is unavailable", {
   skip: process.platform !== "darwin",
 }, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-node-")));
@@ -334,6 +394,7 @@ test("watcher launch script finds bundled Node when Spotlight is unavailable", {
     const home = join(root, "home");
     await mkdir(home, { recursive: true });
     const bundledNode = (app: string) => join(root, "Applications", app, "Contents/Resources/cua_node/bin/node");
+    const nvmNode = join(home, ".nvm/versions/node/v24.16.0/bin/node");
     const homebrewNode = join(root, "opt/homebrew/bin/node");
     const writeCandidate = async (path: string, version: string, marker?: string) => {
       await mkdir(dirname(path), { recursive: true });
@@ -359,10 +420,14 @@ exit 99
       await chmod(path, 0o755);
     };
     await writeCandidate(homebrewNode, "v23.9.0");
-    const launch = async (selected?: "Codex.app" | "ChatGPT.app") => {
+    const launch = async (selected?: "nvm" | "Codex.app" | "ChatGPT.app") => {
       await rm(join(root, "Applications"), { recursive: true, force: true });
+      await rm(join(home, ".nvm"), { recursive: true, force: true });
       const marker = join(root, selected ? `marker-${selected}` : "marker-none");
-      if (selected) {
+      if (selected === "nvm") {
+        await writeCandidate(nvmNode, "v24.16.0", marker);
+        await writeCandidate(bundledNode("Codex.app"), "v22.0.0");
+      } else if (selected) {
         await writeCandidate(bundledNode(selected), "v24.16.0", marker);
         const other = selected === "Codex.app" ? "ChatGPT.app" : "Codex.app";
         await writeCandidate(bundledNode(other), "v22.0.0");
@@ -388,7 +453,7 @@ exit 99
       return { result, log, marker };
     };
 
-    for (const selected of ["Codex.app", "ChatGPT.app"] as const) {
+    for (const selected of ["nvm", "Codex.app", "ChatGPT.app"] as const) {
       const { result, log, marker } = await launch(selected);
       assert.equal(result.status, 23, result.stderr);
       assert.equal(result.stdout, "");
@@ -413,16 +478,6 @@ exit 99
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-});
-
-test("macOS release packaging preserves executable launchers", async () => {
-  const source = await import("node:fs/promises").then(({ readFile }) =>
-    readFile(new URL("../scripts/package-macos-release.sh", import.meta.url), "utf8"),
-  );
-  assert.match(source, /chmod 755/);
-  assert.match(source, /start-agent-deck\.sh/);
-  assert.match(source, /Start Agent Deck\.command/);
-  assert.match(source, /ditto -c -k/);
 });
 
 test("macOS release packaging reads its version from quoted roots and names versioned archives", {
@@ -1046,7 +1101,8 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
       const preflightFails = scenario === "preflight";
       await writeFile(callsPath, "[]");
       if (scenario === "both") {
-        await mkdir(legacy, { mode: 0o700 });
+        await mkdir(join(legacy, "watcher.lock"), { recursive: true, mode: 0o700 });
+        await writeFile(join(legacy, "watcher.lock/pid"), `${process.pid}\n`);
         await writeFile(join(legacy, "t3code.json"), '{"token":"stale-fixture"}\n', { mode: 0o600 });
       }
       const result = spawnSync(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {

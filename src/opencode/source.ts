@@ -17,7 +17,6 @@ export class OpenCodeSource {
   private identitySecretPreparation?: Promise<Buffer>;
   private localHost?: CodexHost;
   private demanded = false;
-  // The T3 Code source shows these tasks itself; a second key would open the wrong application.
   private hideT3Tasks = false;
   private readonly listeners = new Set<() => void>();
   private unsubscribeCollector?: () => void;
@@ -41,15 +40,7 @@ export class OpenCodeSource {
   stop(): void {
     this.demanded = false;
     this.openCodeDemandGeneration++;
-    this.preparation = undefined;
-    this.preparationFailedAt = undefined;
-    this.unsubscribeCollector?.();
-    this.unsubscribeCollector = undefined;
-    const collector = this.openCodeCollector;
-    this.openCodeCollector = undefined;
-    this.openCodeSlots = [];
-    this.openCodeHealth = { state: "connecting", reason: "awaiting-snapshot", changedAt: Date.now() };
-    this.notify();
+    const collector = this.detachCollector();
     void collector?.stop();
   }
 
@@ -62,7 +53,6 @@ export class OpenCodeSource {
       return false;
     const separator = assignment.threadKey?.indexOf("\0") ?? -1;
     if (!collector || separator <= 0 || !assignment.threadKey || assignment.activityAt === undefined) return false;
-    // A working slot's activityAt is its start time and can equal a same-time completion's terminalAt.
     if (assignment.status !== "complete" && assignment.status !== "error") return false;
     const connectionId = assignment.threadKey.slice(0, separator);
     const sessionId = assignment.threadKey.slice(separator + 1);
@@ -101,15 +91,7 @@ export class OpenCodeSource {
     }
     const generation = ++this.openCodeDemandGeneration;
     if (!demanded) {
-      this.preparation = undefined;
-      this.preparationFailedAt = undefined;
-      this.unsubscribeCollector?.();
-      this.unsubscribeCollector = undefined;
-      const collector = this.openCodeCollector;
-      this.openCodeCollector = undefined;
-      this.openCodeSlots = [];
-      this.openCodeHealth = { state: "connecting", reason: "awaiting-snapshot", changedAt: Date.now() };
-      this.notify();
+      const collector = this.detachCollector();
       await collector?.stop();
       return;
     }
@@ -123,9 +105,21 @@ export class OpenCodeSource {
     }
   }
 
+  private detachCollector(): OpenCodeCollector | undefined {
+    this.preparation = undefined;
+    this.preparationFailedAt = undefined;
+    this.unsubscribeCollector?.();
+    this.unsubscribeCollector = undefined;
+    const collector = this.openCodeCollector;
+    this.openCodeCollector = undefined;
+    this.openCodeSlots = [];
+    this.openCodeHealth = { state: "connecting", reason: "awaiting-snapshot", changedAt: Date.now() };
+    this.notify();
+    return collector;
+  }
+
   private async prepareOpenCode(generation: number): Promise<void> {
     try {
-      // A cancelled generation may still be writing its new secret; renewed demand joins that write.
       this.identitySecretPreparation ??= getOrCreateOpenCodeIdentitySecret();
       const secretPreparation = this.identitySecretPreparation;
       let secret: Buffer;

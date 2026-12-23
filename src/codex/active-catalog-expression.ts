@@ -2,14 +2,8 @@ export const ACTIVE_CATALOG_MAX_CANDIDATES = 256;
 export const ACTIVE_CATALOG_RETRY_DELAY_MS = 15_000;
 export const SNAPSHOT_MAX_PAYLOAD_BYTES = 64 * 1024;
 
-/**
- * Build renderer-side discovery code. The loader override exists so tests can
- * execute the exact expression without importing Codex's hashed app bundle.
- */
 export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "(url) => import(url)"): string {
   return `
-  // The full sidebar catalog is optional. Resolver incompatibility is cached,
-  // while per-thread races only suppress the catalog for the current poll.
   let activeCatalog;
   let pinnedSidebarThreadKeys;
   const activeCatalogResolverCacheKey = Symbol.for('codex-deck-active-catalog-resolvers');
@@ -110,13 +104,7 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
           throw new Error('Sidebar catalog arrays are inconsistent.');
         }
         pinnedSidebarThreadKeys = [...new Set(pinnedKeys)];
-        // Fail closed before resolving even one per-key task descriptor. A
-        // truncated array must never be advertised as a complete catalog.
-        if (dedupedAll.length > ${ACTIVE_CATALOG_MAX_CANDIDATES}) {
-          // Size is live data, not resolver incompatibility. Preserve the
-          // successful cache and reconsider the complete list next poll.
-          resolverContext = { skipCurrentPoll: true };
-        } else {
+        if (dedupedAll.length <= ${ACTIVE_CATALOG_MAX_CANDIDATES}) {
           const resolveTaskDescriptor = (family, key) => {
             const descriptor = resolveFamily(family, key);
             // A lightweight navigation descriptor also has kind/key, but no
@@ -143,10 +131,9 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
             if (!taskFamily) throw new Error('Task descriptor family was not found.');
           }
           resolverContext = {
-            allSidebar, readable, orderedKeys, dedupedAll, taskFamily, resolveTaskDescriptor
+            readable, orderedKeys, dedupedAll, taskFamily, resolveTaskDescriptor
           };
         }
-        // A successful semantic resolution replaces any prior failure entry.
         globalThis[activeCatalogResolverCacheKey] = resolverCache;
       } catch {
         globalThis[activeCatalogResolverCacheKey] = {
@@ -157,9 +144,9 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
         };
       }
 
-      if (resolverContext && !resolverContext.skipCurrentPoll) {
+      if (resolverContext) {
         try {
-          const { allSidebar, readable, orderedKeys, dedupedAll, taskFamily, resolveTaskDescriptor } = resolverContext;
+          const { readable, orderedKeys, dedupedAll, taskFamily, resolveTaskDescriptor } = resolverContext;
           const bareUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
           const nativeIndex = new Map(dedupedAll.map((key, index) => [key, index]));
           const getKeyed = (container, key) => container instanceof Map ? container.get(key) : container?.[key];
@@ -247,8 +234,6 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
             left.catalogIndex - right.catalogIndex);
           activeCatalog = { complete: true, candidates };
         } catch {
-          // A create/delete race is not evidence that semantic resolvers are
-          // incompatible. Keep the success cache and retry on the next poll.
           activeCatalog = undefined;
         }
       }
@@ -256,7 +241,6 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
   }`;
 }
 
-/** Build the renderer return expression with an exact UTF-8 payload budget. */
 export function buildSnapshotPayloadExpression(baseSnapshotExpression: string): string {
   return `(() => {
     const baseSnapshot = ${baseSnapshotExpression};

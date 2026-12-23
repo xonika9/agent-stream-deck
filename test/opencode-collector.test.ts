@@ -2955,3 +2955,36 @@ test("stop waits for owned tunnel termination after child registry cleanup", asy
     await collector.stop();
   }
 });
+
+test("failed settings read preserves existing SSH connection and tunnel", async () => {
+  const routes = basicRoutes();
+  const setup = remoteFixture(
+    { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes,
+  );
+  let failSettings = false;
+  const originalReadSecure = setup.dependencies.files.readSecure;
+  setup.dependencies.files.readSecure = async (path, ...rest) => {
+    if (failSettings && path === SETTINGS) throw new Error("transient settings read failure");
+    return originalReadSecure(path, ...rest);
+  };
+  let terminated = 0;
+  const originalTerminate = setup.dependencies.terminateProcessGroup;
+  setup.dependencies.terminateProcessGroup = async (child) => {
+    terminated++;
+    return originalTerminate(child);
+  };
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const first = await startAndRefresh(collector);
+    assert.equal(first.connections.length, 1);
+    assert.equal(first.connections[0]?.health, "ready");
+    failSettings = true;
+    const second = await collector.refresh();
+    assert.equal(second.connections.length, 1);
+    assert.equal(second.connections[0]?.health, "ready");
+    assert.equal(terminated, 0);
+  } finally {
+    await collector.stop();
+  }
+});

@@ -821,3 +821,19 @@ test("trusted owner change preserves rank and baselines its revision; temporary 
   const remoteTemp = routed(3, "working", undefined, mac, `remote:client-new-thread:${suffix}`);
   assert.equal(projectActiveQueue([localTemp, remoteTemp], [], new ActiveQueueRankIndex(), 4_000).length, 2);
 });
+
+test("simultaneous higher trusted revisions with equal timestamps keep ascending identity order regardless of input order", () => {
+  const first = trusted(routed(0, "working", 1, mac, thread(160)), 100, 1);
+  const second = trusted(routed(1, "working", 1, mac, thread(161)), 200, 1);
+  const firstPromoted = { ...first, workStartedAt: 500, workStartRevision: 2 };
+  const secondPromoted = { ...second, workStartedAt: 500, workStartRevision: 2 };
+
+  for (const promotedOrder of [
+    [firstPromoted, secondPromoted],
+    [secondPromoted, firstPromoted],
+  ]) {
+    const index = new ActiveQueueRankIndex();
+    projectActiveQueue([first, second], [], index, 1_000);
+    assert.deepEqual(keys(projectActiveQueue(promotedOrder, [], index, 2_000)), [first.threadKey, second.threadKey]);
+  }
+});

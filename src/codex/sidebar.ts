@@ -1,6 +1,6 @@
 import type { MicroAgentSlot } from "#agents";
 
-/** Runs inside the renderer; keep this function self-contained for CDP injection. */
+// Runs inside the Codex renderer via .toString(); keep self-contained with no module imports or closed-over variables.
 export function readPinnedSidebarSlots(
   document: Document,
   nativeSlots: MicroAgentSlot[],

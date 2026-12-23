@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { ENVIRONMENT_ID_PATTERN, TOKEN_PATTERN } from "./local-connection.js";
 import { REMOTE_SHELL_READER } from "./remote-shell.js";
 import { REMOTE_USAGE_READER } from "./remote-usage.js";
 
@@ -12,15 +13,11 @@ export class T3SshUnavailableError extends Error {
   override name = "T3SshUnavailableError";
 }
 
-// Distinct remote exit status for an HTTP 401/403 from the remote T3 server.
 const CREDENTIAL_REJECTED_EXIT = 3;
-// Distinct remote exit status for the remote reader's own wall-clock deadline.
 const REMOTE_DEADLINE_EXIT = 4;
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-// Read only through the authenticated SSH host, never a network HTTP origin.
-// Pairing uses the already-running server's official CLI; it never starts a service.
 const T3_REMOTE_SCRIPT = `import json, os, stat, sys, subprocess, urllib.error, urllib.request, urllib.parse
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self, *args): raise ValueError("redirect")
@@ -96,9 +93,9 @@ export function validateSshConnection(value: unknown): T3SshConnection {
   if (
     !connection ||
     typeof connection.environmentId !== "string" ||
-    !/^[A-Za-z0-9-]{1,128}$/u.test(connection.environmentId) ||
+    !ENVIRONMENT_ID_PATTERN.test(connection.environmentId) ||
     typeof connection.token !== "string" ||
-    !/^[A-Za-z0-9._~+/-]{1,8192}={0,2}$/u.test(connection.token)
+    !TOKEN_PATTERN.test(connection.token)
   )
     throw new Error("Invalid T3 SSH connection");
   validateSshHost(connection.host);
@@ -107,8 +104,6 @@ export function validateSshConnection(value: unknown): T3SshConnection {
 
 export type SavedSshEntry = { index: number; connection: T3SshConnection };
 
-// The saved list is all-or-nothing past eight entries. Otherwise each entry is validated
-// independently, and the first valid entry for an environment is the one admitted.
 export function readSavedSshConnections(value: unknown): { entries: SavedSshEntry[]; invalid: boolean } {
   if (value === undefined) return { entries: [], invalid: false };
   if (!Array.isArray(value) || value.length > 8) return { entries: [], invalid: true };
@@ -132,7 +127,6 @@ export function readSavedSshConnections(value: unknown): { entries: SavedSshEntr
 }
 
 export async function t3SshRequest(host: string, input: object, signal: AbortSignal): Promise<unknown> {
-  // Validate a single saved SSH alias; no user command or SSH options are accepted.
   validateSshHost(host);
   const command = `python3 -c '${T3_REMOTE_SCRIPT.replaceAll("'", "'\\''")}'`;
   // A loaded remote server can need several seconds to serialize a large shell. This deadline kills

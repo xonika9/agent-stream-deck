@@ -10,17 +10,10 @@ export type UsageLimitMode =
   | "five-hour-shared"
   | "weekly-shared";
 export type UsageWindowKind = Exclude<UsageLimitMode, "auto"> | "other";
-export type UsageSource =
-  | "codex-auto"
-  | "codex-bar"
-  | "codex-app"
-  | "t3-codex"
-  | "t3-claude"
-  | "t3-opencode"
-  | "t3-antigravity";
+export type T3UsageSource = "t3-codex" | "t3-claude" | "t3-opencode" | "t3-antigravity";
+export type UsageSource = "codex-auto" | "codex-bar" | "codex-app" | T3UsageSource;
 export type TaskSourceName = "Codex" | "OpenCode" | "T3 Code";
 export type TaskSource = "Codex" | "OpenCode" | "T3 Code" | "All";
-/** Selected agent task sources. The legacy `TaskSource` wire value stays for rollback. */
 export type TaskSourceSet = ReadonlySet<TaskSourceName>;
 
 export type HostHealth = {
@@ -43,7 +36,6 @@ export type MicroAgentSlot = {
   activityAt?: number;
   /** True when this host has the backing Codex rollout file for the task. */
   ownedByHost?: boolean;
-  /** Percentage of the current model context window consumed by this task. */
   contextUsedPercent?: number;
   /** Timestamp of the latest structural user_message; no message content is exposed. */
   workStartedAt?: number;
@@ -115,15 +107,12 @@ export type MicroSnapshot = {
   activeCatalog?: { complete: true; candidates: MicroAgentCandidate[] };
   /** Task currently open in the Codex renderer, even when it is outside the six native Micro slots. */
   activeThreadKey?: string;
-  /** User-visible title for the active task, including tasks outside the six Micro slots. */
   activeThreadTitle?: string;
   layout: MicroLayout;
   agentSource: "pinned" | "recent" | "priority" | "custom";
   lightingAutoOff: string;
   theme: ThemeMode;
-  /** Account usage read from Codex's authenticated renderer client. */
   usage?: UsageSnapshot;
-  /** Recent local rollout identities used to disambiguate cross-host mirrors. */
   hostSessions?: HostSessionPresence[];
 };
 

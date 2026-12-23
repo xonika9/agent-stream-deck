@@ -470,7 +470,7 @@
       }
     },
     {
-      "includes": ["src/stream-deck/controller.ts"],
+      "includes": ["src/stream-deck/local-keycap.ts"],
       "linter": {
         "rules": {
           "style": {
@@ -584,7 +584,7 @@
       }
     },
     {
-      "includes": ["src/t3code/source.ts"],
+      "includes": ["src/t3code/local-connection.ts"],
       "linter": {
         "rules": {
           "style": {

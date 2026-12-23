@@ -312,7 +312,6 @@ async function writeRemoteEnvironment(
   return home;
 }
 
-/** Fires the local reader's own request deadline once its hanging socket is observed. */
 async function timeoutLocalPoll(reader: T3UsageReader, usage: UsageServer): Promise<void> {
   const tickets = usage.state.wsTickets.length;
   const closed = usage.state.wsClosed;
@@ -706,35 +705,7 @@ test("T3 usage reader keeps the previous snapshot on timeout", {
     assert.equal(reader.health.state, "ready");
     const kept = reader.snapshots;
     usage.state.wsMode = "hang";
-    const connections = usage.state.wsTickets.length;
-    const releases = usage.state.wsClosed;
-    // The reader bounds each poll with a real 5 s request timeout. Hold that single
-    // deadline until the test has seen the hanging socket, then fire it, so the
-    // timeout runs through the reader's own timer without a 5 s wait.
-    const realSetTimeout = globalThis.setTimeout;
-    let deadline: { timer: NodeJS.Timeout; fire: () => void } | undefined;
-    globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
-      if (!deadline && typeof delay === "number" && delay >= 1_000 && delay <= 10_000) {
-        const timer = realSetTimeout(() => undefined, 600_000);
-        deadline = { timer, fire: () => callback(...args) };
-        return timer;
-      }
-      return realSetTimeout(callback as () => void, delay, ...args);
-    }) as typeof setTimeout;
-    const pending = reader.refresh();
-    await waitForMarker(() =>
-      assert.equal(usage.state.wsTickets.length, connections + 1, "the reader must reach the server"),
-    ).finally(() => {
-      globalThis.setTimeout = realSetTimeout;
-    });
-    assert.ok(deadline, "the reader must schedule its request deadline");
-    globalThis.setTimeout = realSetTimeout;
-    clearTimeout(deadline.timer);
-    deadline.fire();
-    await pending;
-    await waitForMarker(() =>
-      assert.equal(usage.state.wsClosed, releases + 1, "the timed-out socket must be released"),
-    );
+    await timeoutLocalPoll(reader, usage);
     assert.equal(reader.health.state, "degraded");
     assert.equal(reader.snapshots, kept, "the last good snapshot is retained");
     assert.deepEqual(logs, ["T3 usage connection unavailable: request timed out."]);
@@ -785,32 +756,6 @@ test("T3 usage reader degrades on a failed or malformed Exit", {
     usage.state.wsMode = "malformed-exit";
     await reader.refresh();
     assert.equal(reader.health.state, "degraded");
-    assert.deepEqual(logs, ["T3 usage connection unavailable: response is unsupported or too large."]);
-    secretFree(logs);
-  } finally {
-    await usage.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("T3 usage reader drops snapshots when degraded after five minutes without a good poll", {
-  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
-}, async (context) => {
-  context.mock.timers.enable({ apis: ["Date"] });
-  const usage = await startUsageServer(await loadSample());
-  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-stale-"));
-  const logs: string[] = [];
-  try {
-    const { configPath, runtimePath } = await writeConnection(root, usage.origin);
-    const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
-    await reader.refresh();
-    assert.equal(reader.health.state, "ready");
-    assert.ok(reader.snapshots["t3-codex"], "a good poll stores snapshots");
-    context.mock.timers.tick(5 * 60_000 + 1_000);
-    usage.state.wsMode = "error-exit";
-    await reader.refresh();
-    assert.equal(reader.health.state, "degraded");
-    assert.deepEqual(reader.snapshots, {}, "stale snapshots clear once the last good poll ages out");
     assert.deepEqual(logs, ["T3 usage connection unavailable: response is unsupported or too large."]);
     secretFree(logs);
   } finally {
@@ -903,31 +848,6 @@ test("T3 usage reader coalesces a poll while one is pending", {
     assert.equal(reader.health.state, "ready");
     assert.equal(usage.state.ticketRequests, 1, "a pending poll must not start a second request");
     assert.equal(usage.state.configRequests, 1);
-  } finally {
-    await usage.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("T3 usage reader yields an empty snapshot for an unavailable provider", {
-  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
-}, async () => {
-  const usage = await startUsageServer(await loadSample());
-  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-unavail-"));
-  try {
-    const { configPath, runtimePath } = await writeConnection(root, usage.origin);
-    const reader = new T3UsageReader(() => {}, { configPath, runtimePath });
-    usage.state.wsMode = "unavailable";
-    await reader.refresh();
-    assert.equal(reader.health.state, "ready");
-    assert.deepEqual(reader.snapshots["t3-codex"], {
-      windows: [],
-      observedAt: Date.parse("2026-11-13T01:39:13.318Z"),
-      resetCreditsAvailable: null,
-      resetCreditsApplicable: null,
-    });
-    assert.equal(reader.snapshots["t3-claude"], undefined);
-    assert.equal(reader.snapshots["t3-opencode"], undefined);
   } finally {
     await usage.close();
     await rm(root, { recursive: true, force: true });

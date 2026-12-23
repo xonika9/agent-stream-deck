@@ -1,6 +1,6 @@
 import { lstat, open, readFile, readdir } from "node:fs/promises";
 import { basename, extname, isAbsolute, posix, resolve } from "node:path";
-import { inflateRawSync } from "node:zlib";
+import { crc32, inflateRawSync } from "node:zlib";
 
 const roots = process.argv.slice(2).length
   ? process.argv.slice(2).map((path) => resolve(path))
@@ -67,11 +67,6 @@ const maxEntryBytes = 64 * 1024 * 1024;
 const maxTotalUncompressedBytes = 512 * 1024 * 1024;
 const maxEntries = 20_000;
 const failures = [];
-const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
-  let crc = value;
-  for (let bit = 0; bit < 8; bit += 1) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
-  return crc >>> 0;
-});
 
 function auditContents(path, contents) {
   const name = basename(path);
@@ -103,12 +98,6 @@ function findEndOfCentralDirectory(archive) {
     return offset;
   }
   throw new Error("ZIP end-of-central-directory record not found");
-}
-
-function crc32(contents) {
-  let crc = 0xffffffff;
-  for (const byte of contents) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
-  return (crc ^ 0xffffffff) >>> 0;
 }
 
 function safeArchivePath(name) {
@@ -234,8 +223,6 @@ function auditArchive(path, archive) {
 async function readBoundedArchive(path) {
   const handle = await open(path, "r");
   try {
-    // Check the opened file, then cap every read on that same descriptor. A file
-    // growing after stat cannot cause an unbounded allocation or read.
     const { size } = await handle.stat();
     if (size > maxArchiveBytes) throw new Error(`archive exceeds ${maxArchiveBytes} bytes`);
     let archive = Buffer.allocUnsafe(size);

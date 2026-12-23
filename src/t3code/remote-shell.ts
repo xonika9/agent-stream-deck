@@ -1,3 +1,7 @@
+// T3 builds only the threads that survive these trims. Keys never show what they drop: settled
+// threads, and idle subagents, which reach a key only while they ask the user and so stay live.
+export const T3_SHELL_PATH = "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1";
+
 export const REMOTE_SHELL_READER = String.raw`
 import codecs, datetime, signal
 RECORD_LIMIT = 262144
@@ -32,18 +36,20 @@ class ShellRecords:
    except ValueError:
     complete = False
    if complete:
-    if exceeds_record_limit(self.buffer[:end]): raise ValueError("record size")
-    depth, quoted, escaped = 0, False, False
-    for char in self.buffer[:end]:
-     if quoted:
-      if escaped: escaped = False
-      elif char == "\\": escaped = True
-      elif char == '"': quoted = False
-     elif char == '"': quoted = True
-     elif char in "[{":
-      depth += 1
-      if depth > 64: raise ValueError("record depth")
-     elif char in "]}": depth -= 1
+    text = self.buffer[:end]
+    if exceeds_record_limit(text): raise ValueError("record size")
+    if text.count("[") + text.count("{") > 64:
+     depth, quoted, escaped = 0, False, False
+     for char in text:
+      if quoted:
+       if escaped: escaped = False
+       elif char == "\\": escaped = True
+       elif char == '"': quoted = False
+      elif char == '"': quoted = True
+      elif char in "[{":
+       depth += 1
+       if depth > 64: raise ValueError("record depth")
+      elif char in "]}": depth -= 1
     self.buffer = self.buffer[end:]
     return value
    if self.eof or exceeds_record_limit(self.buffer): raise ValueError("invalid record")
@@ -107,11 +113,9 @@ def compact_thread(thread, now):
  result["pendingBackgroundTasks"] = [True] if background else []
  return result
 
-# The trims match the local reader's SHELL_PATH: T3 never builds the settled threads and idle
-# subagents that keys do not show, which keeps each poll cheap on hosts with large histories.
 def read_shell_records(token, now):
  headers = {"x-t3-orchestration-protocol":"2", "Authorization":"Bearer " + token}
- with opener.open(urllib.request.Request(origin + "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1", headers=headers), timeout=7) as response:
+ with opener.open(urllib.request.Request(origin + "${T3_SHELL_PATH}", headers=headers), timeout=7) as response:
   result, found_threads, size = {"threads": []}, False, 0
   for key, value, array_start in ShellRecords(response).records():
    if array_start:

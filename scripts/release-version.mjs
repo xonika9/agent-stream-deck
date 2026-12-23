@@ -40,7 +40,7 @@ export function nextReleaseVersion(tags, day = moscowDate()) {
   const today = day.year * 10_000 + day.month * 100 + day.day;
   let highest = 0;
   for (const tag of tags) {
-    if (!tag.startsWith("v") || !isCalendarVersion(tag.slice(1))) continue; // Historical SemVer tags stay as they are.
+    if (!tag.startsWith("v") || !isCalendarVersion(tag.slice(1))) continue;
     const released = parseCalendarVersion(tag.slice(1));
     const releasedDay = (2000 + released.year) * 10_000 + released.month * 100 + released.day;
     if (releasedDay > today) throw new Error(`Tag ${tag} is dated after the proposed release day.`);
@@ -49,8 +49,6 @@ export function nextReleaseVersion(tags, day = moscowDate()) {
   return `${day.year - 2000}.${day.month}.${day.day}.${highest + 1}`;
 }
 
-// Releases before the calendar scheme used SemVer X.Y.Z (manifest X.Y.Z.0)
-// and hotfixes X.Y.Z-hotfix.W (manifest X.Y.Z.W); keep reading them.
 export function releaseVersionForPackage(packageVersion) {
   if (isCalendarVersion(packageVersion)) return packageVersion;
   const hotfix = /^(\d+\.\d+\.\d+)-hotfix\.(\d+)$/u.exec(packageVersion);

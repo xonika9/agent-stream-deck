@@ -1,10 +1,21 @@
-import { buildMicroSnapshotExpression } from "./bridge.js";
 import { cancelResponseBody, readBoundedJson, validateDebuggerSocketUrl } from "./discovery-response.js";
+import {
+  buildMicroSnapshotExpression,
+  CODEX_DEVICE_STATE,
+  selectPreferredDebugTarget,
+} from "./renderer-expressions.js";
 import WebSocket from "ws";
 
 const MICRO_GATE = "3207467860";
 const DETECTION_KEY = "codex-micro-has-ever-been-detected";
 const delay = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+const RENDERER_ASSET_URLS_EXPR = `[...new Set([
+      ...[...document.querySelectorAll('link[href], script[src]')].map((element) => element.href || element.src),
+      ...performance.getEntriesByType('resource').map((entry) => entry.name)
+    ])].filter((url) => url.includes('/assets/') && url.endsWith('.js'))`;
+
+const LIKELY_MODULE_PATTERN = "/(?:vscode-api|codex-micro|app-initial|app-shared|artifact-tab-content)/";
 
 export function buildRuntimeOverrideExpression(gateName = MICRO_GATE): string {
   if (!/^\d+$/.test(gateName)) throw new Error("The feature gate must contain digits only.");
@@ -38,11 +49,7 @@ export function buildRuntimeOverrideExpression(gateName = MICRO_GATE): string {
       client._memoCache = {};
     }
 
-    const urls = [
-      ...[...document.querySelectorAll('link[href], script[src]')].map((element) => element.href || element.src),
-      ...performance.getEntriesByType('resource').map((entry) => entry.name)
-    ];
-    const uniqueUrls = [...new Set(urls)].filter((url) => url.includes('/assets/') && url.endsWith('.js'));
+    const uniqueUrls = ${RENDERER_ASSET_URLS_EXPR};
     const persistedUrl = uniqueUrls.find((url) => url.includes('/assets/persisted-signal-'));
     let detected = null;
     let detectionMethod = 'native-device-event';
@@ -60,9 +67,7 @@ export function buildRuntimeOverrideExpression(gateName = MICRO_GATE): string {
     // Newer Codex builds moved the persisted signal into a shared renderer
     // chunk. Announcing the native device through the already-loaded event bus
     // preserves the same Codex-owned detection path without naming that chunk.
-    const likelyModules = uniqueUrls.filter((url) =>
-      /(?:vscode-api|codex-micro|app-initial|app-shared|artifact-tab-content)/.test(url)
-    ).slice(0, 120);
+    const likelyModules = uniqueUrls.filter((url) => ${LIKELY_MODULE_PATTERN}.test(url)).slice(0, 120);
     let nativeEventBus = false;
     let deviceHandlers = 0;
     let deviceEventDispatched = false;
@@ -80,13 +85,10 @@ export function buildRuntimeOverrideExpression(gateName = MICRO_GATE): string {
             : 1;
           if (deviceHandlers === 0) continue;
           const dispatch = bus.dispatchHostMessage ?? bus.dispatchMessage;
-          dispatch.call(bus, ${JSON.stringify({
-            type: "codex-micro-device-state-changed",
-            state: { status: "connected", error: null, battery: { percentage: 100, isCharging: true } },
-          })});
+          dispatch.call(bus, ${JSON.stringify(CODEX_DEVICE_STATE)});
           deviceEventDispatched = true;
           break;
-        } catch { /* Ignore unrelated already-loaded renderer chunks. */ }
+        } catch {}
       }
       if (!deviceEventDispatched) await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -107,13 +109,8 @@ export function buildRuntimeOverrideExpression(gateName = MICRO_GATE): string {
 
 export function buildRuntimeVerificationExpression(): string {
   return `(async () => {
-    const urls = [...new Set([
-      ...[...document.querySelectorAll('link[href], script[src]')].map((element) => element.href || element.src),
-      ...performance.getEntriesByType('resource').map((entry) => entry.name)
-    ])].filter((url) => url.includes('/assets/') && url.endsWith('.js'));
-    const likelyModules = urls.filter((url) =>
-      /(?:vscode-api|codex-micro|app-initial|app-shared|artifact-tab-content)/.test(url)
-    ).slice(0, 120);
+    const urls = ${RENDERER_ASSET_URLS_EXPR};
+    const likelyModules = urls.filter((url) => ${LIKELY_MODULE_PATTERN}.test(url)).slice(0, 120);
     let bus = null;
     for (const url of likelyModules) {
       try {
@@ -121,7 +118,7 @@ export function buildRuntimeVerificationExpression(): string {
         bus = Object.values(module).find((candidate) => candidate && typeof candidate === 'object' &&
           (typeof candidate.dispatchHostMessage === 'function' || typeof candidate.dispatchMessage === 'function')) ?? null;
         if (bus?.handlers instanceof Map) break;
-      } catch { /* Ignore unrelated already-loaded renderer chunks. */ }
+      } catch {}
     }
     const hidHandlers = bus?.handlers instanceof Map ? (bus.handlers.get('codex-micro-hid-event')?.size ?? 0) : 0;
     const joystickHandlers = bus?.handlers instanceof Map ? (bus.handlers.get('codex-micro-joystick-event')?.size ?? 0) : 0;
@@ -153,22 +150,7 @@ export function selectRuntimeTarget(targets: DebugTarget[]): DebugTarget | undef
   const pages = targets.filter(
     (target) => target.type === "page" && target.webSocketDebuggerUrl && target.url?.startsWith("app://"),
   );
-  const isIndexDocument = (target: DebugTarget): boolean => {
-    try {
-      return new URL(target.url!).pathname === "/index.html";
-    } catch {
-      return false;
-    }
-  };
-  const isAuxiliarySurface = (target: DebugTarget): boolean =>
-    /avatar-overlay|composition-surface/i.test(target.url ?? "");
-
-  return (
-    pages.find((target) => isIndexDocument(target) && !new URL(target.url!).search) ??
-    pages.find(isIndexDocument) ??
-    pages.find((target) => !isAuxiliarySurface(target) && !target.url?.includes("initialRoute=")) ??
-    pages.find((target) => !isAuxiliarySurface(target))
-  );
+  return selectPreferredDebugTarget(pages);
 }
 
 class CdpClient {
@@ -308,9 +290,7 @@ async function findTarget(port: number, deadline: number): Promise<DebugTarget> 
         const target = selectRuntimeTarget(targets);
         if (target) return target;
       }
-    } catch {
-      /* Codex is still starting. */
-    }
+    } catch {}
     if (Date.now() < deadline) await delay(Math.min(250, remaining(deadline)));
   }
   throw new Error("Timed out waiting for the Codex renderer.");

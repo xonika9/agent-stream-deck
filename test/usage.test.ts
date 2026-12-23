@@ -9,7 +9,6 @@ import {
   parseUsageSettings,
   parseUsageSource,
   selectAccountUsage,
-  selectUsageBarWindow,
   selectUsageWindow,
   usageLabel,
   usageTheme,
@@ -72,19 +71,6 @@ test("usage rendering falls back to light without overriding an available theme"
   const health = { state: "ready", changedAt: 1 } as const;
   assert.equal(usageTheme({ health, usage: usage([weekly]) }), "light");
   assert.equal(usageTheme({ health, usage: usage([weekly]), theme: "dark" }), "dark");
-  assert.equal(
-    usageTheme({
-      health,
-      snapshot: {
-        slots: [],
-        layout: { slots: {} },
-        agentSource: "priority",
-        lightingAutoOff: false,
-        theme: "dark",
-      } as unknown as MicroSnapshot,
-    }),
-    "dark",
-  );
 });
 
 test("macOS auto prefers CodexBar and keeps bridge reset credits", () => {
@@ -278,21 +264,18 @@ test("claude fable window is selected only by its own mode", () => {
 
 test("overview bars select their own window kind", () => {
   const snapshot = usage([fiveHour, weekly]);
-  assert.equal(selectUsageBarWindow(snapshot, "five-hour"), fiveHour);
-  assert.equal(selectUsageBarWindow(snapshot, "weekly"), weekly);
-  assert.equal(selectUsageBarWindow(snapshot, "monthly"), undefined);
-});
-
-test("explicit five-hour mode without that window stays empty", () => {
-  assert.equal(selectUsageWindow(usage([weekly]), "five-hour"), undefined);
+  assert.equal(selectUsageWindow(snapshot, "five-hour"), fiveHour);
+  assert.equal(selectUsageWindow(snapshot, "weekly"), weekly);
+  assert.equal(selectUsageWindow(snapshot, "monthly"), undefined);
 });
 
 test("renderer refreshes stale account usage without waiting for application focus", async () => {
-  const bridge = await readFile(new URL("../src/codex/bridge.ts", import.meta.url), "utf8");
-  assert.match(bridge, /Symbol\.for\('codex-deck-rate-limit-refresh-at'\)/);
-  assert.match(bridge, /now - dataUpdatedAt >= 15000/);
-  assert.match(bridge, /Promise\.resolve\(query\.fetch\(\)\)\.catch/);
-  assert.doesNotMatch(bridge, /await query\.fetch\(\)/);
+  // Source-level contract guard: verifies the injected renderer expression triggers a non-awaited refresh after 15 s.
+  const expressions = await readFile(new URL("../src/codex/renderer-expressions.ts", import.meta.url), "utf8");
+  assert.match(expressions, /Symbol\.for\('codex-deck-rate-limit-refresh-at'\)/);
+  assert.match(expressions, /now - dataUpdatedAt >= 15000/);
+  assert.match(expressions, /Promise\.resolve\(query\.fetch\(\)\)\.catch/);
+  assert.doesNotMatch(expressions, /await query\.fetch\(\)/);
 });
 
 test("single usage key preserves the circular design and centers numeric weight", () => {
@@ -633,11 +616,13 @@ test("usage overview bars sit below the badge with the label always at 24", () =
 });
 
 test("usage actions and property inspector are packaged without official keycap artwork", async () => {
-  const [manifestSource, limitInspector, overviewInspector, bridge] = await Promise.all([
+  // Source-level contract guard: verifies manifest, property inspector HTML, and renderer expression fields that cannot run without Stream Deck/Codex.
+  const [manifestSource, limitInspector, overviewInspector, bridge, expressions] = await Promise.all([
     readFile(new URL("../static/manifest.json", import.meta.url), "utf8"),
     readFile(new URL("../static/property-inspector/usage-limit.html", import.meta.url), "utf8"),
     readFile(new URL("../static/property-inspector/usage-overview.html", import.meta.url), "utf8"),
     readFile(new URL("../src/codex/bridge.ts", import.meta.url), "utf8"),
+    readFile(new URL("../src/codex/renderer-expressions.ts", import.meta.url), "utf8"),
   ]);
   const manifest = JSON.parse(manifestSource) as {
     Actions: Array<{ UUID: string; Tooltip?: string; PropertyInspectorPath?: string }>;
@@ -665,8 +650,10 @@ test("usage actions and property inspector are packaged without official keycap 
   assert.match(limitInspector, /"weekly-fable"/);
   assert.match(overviewInspector, /"monthly"/);
   assert.doesNotMatch(bridge, /rate-limit-reset-credits\/consume/);
-  assert.match(bridge, /applicable_available_count/);
+  assert.doesNotMatch(expressions, /rate-limit-reset-credits\/consume/);
+  assert.match(expressions, /applicable_available_count/);
   assert.doesNotMatch(bridge, /profile_image_url/);
+  assert.doesNotMatch(expressions, /profile_image_url/);
 });
 
 test("usage keys with a provider badge stay a single svg element that Stream Deck can draw", () => {

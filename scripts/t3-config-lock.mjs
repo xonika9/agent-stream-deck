@@ -9,13 +9,20 @@ const LOCK_RETRY_MS = 100;
 const LOCK_FILE_LIMIT = 1024;
 const TOKEN_PATTERN = /^[0-9a-f]{32}$/u;
 
-// Mirrors agentDeckStateRoot in src/runtime/paths.ts: the pre-rename directory stays in use until
-// the launcher installer moves it.
+// Mirrors agentDeckStateRoot("darwin") in src/runtime/paths.ts (plain Node script cannot import TS).
 export function t3StateRoot() {
   const parent = join(homedir(), "Library", "Application Support");
   const target = join(parent, "AgentDeck");
   const legacy = join(parent, "CodexDeck");
   return !existsSync(target) && existsSync(legacy) ? legacy : target;
+}
+
+function isPrivateLockFile(info) {
+  return info.isFile() && info.uid === process.getuid() && (info.mode & 0o077) === 0 && info.size <= LOCK_FILE_LIMIT;
+}
+
+function isSameFile(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
 }
 
 function newOwner() {
@@ -47,8 +54,7 @@ async function readLockFile(path) {
   }
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0 || info.size > LOCK_FILE_LIMIT)
-      return { kind: "unsafe" };
+    if (!isPrivateLockFile(info)) return { kind: "unsafe" };
     if (info.size === 0) return { kind: "empty", info };
     return { ...parseOwner(await file.readFile("utf8")), info };
   } catch {
@@ -77,15 +83,7 @@ async function removeIfUnchanged(path, info, token) {
   }
   try {
     const current = await file.stat();
-    if (
-      current.dev !== info.dev ||
-      current.ino !== info.ino ||
-      !current.isFile() ||
-      current.uid !== process.getuid() ||
-      (current.mode & 0o077) !== 0 ||
-      current.size > LOCK_FILE_LIMIT
-    )
-      return;
+    if (!isSameFile(current, info) || !isPrivateLockFile(current)) return;
     if (token !== undefined) {
       const owner = parseOwner(await file.readFile("utf8"));
       if (owner.kind !== "owned" || owner.token !== token) return;
@@ -97,11 +95,9 @@ async function removeIfUnchanged(path, info, token) {
   }
   try {
     const current = await lstat(path);
-    if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) return;
+    if (!current.isFile() || !isSameFile(current, info)) return;
     await rm(path, { force: true });
-  } catch {
-    // The path was replaced or removed; never remove a file that is not ours.
-  }
+  } catch {}
 }
 
 async function reclaimDeadLock(path) {
@@ -133,20 +129,12 @@ async function reclaimDeadLock(path) {
     }
     try {
       const info = await file.stat();
-      if (
-        info.dev !== state.info.dev ||
-        info.ino !== state.info.ino ||
-        !info.isFile() ||
-        info.uid !== process.getuid() ||
-        (info.mode & 0o077) !== 0 ||
-        info.size > LOCK_FILE_LIMIT
-      )
-        return false;
+      if (!isSameFile(info, state.info) || !isPrivateLockFile(info)) return false;
       const owner = parseOwner(await file.readFile("utf8"));
       if (owner.kind !== "owned" || owner.token !== state.token || owner.pid !== state.pid) return false;
       if (!ownerIsDead(owner.pid)) return false;
       const current = await lstat(path);
-      if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) return false;
+      if (!current.isFile() || !isSameFile(current, info)) return false;
       await rm(path, { force: true });
       return true;
     } catch {
@@ -158,8 +146,7 @@ async function reclaimDeadLock(path) {
     return false;
   } finally {
     await guard.close().catch(() => {});
-    if (guardInfo && guardWritten) await removeIfUnchanged(guardPath, guardInfo, guardOwner.token);
-    else if (guardInfo) await removeIfUnchanged(guardPath, guardInfo);
+    if (guardInfo) await removeIfUnchanged(guardPath, guardInfo, guardWritten ? guardOwner.token : undefined);
   }
 }
 

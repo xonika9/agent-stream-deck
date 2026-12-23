@@ -158,12 +158,6 @@ export function sshTunnelArgs(common: string[], forward: string, host: string): 
   ];
 }
 
-/**
- * Returns PIDs of tunnels left by an earlier plugin process that was killed before it could stop them.
- * A process qualifies only when it was reparented to init, belongs to the current user, and its command
- * line equals one of the templates (built by `sshTunnelArgs` with `TUNNEL_FORWARD_PLACEHOLDER`) with a
- * loopback forward in place of the placeholder.
- */
 export function findOrphanedTunnels(psOutput: string, templates: string[], uid: number): number[] {
   const parts = templates.flatMap((template) => {
     const index = template.indexOf(TUNNEL_FORWARD_PLACEHOLDER);
@@ -216,9 +210,7 @@ export async function reapOrphanedTunnels(templates: string[]): Promise<void> {
     } catch {
       try {
         process.kill(pid, "SIGTERM");
-      } catch {
-        // The orphan already exited.
-      }
+      } catch {}
     }
   }
 }
@@ -253,9 +245,7 @@ export async function drainProcessOutput(source: OpenCodeProcess["stdout"]): Pro
   if (typeof source === "string") return;
   try {
     for await (const chunk of source) void chunk;
-  } catch {
-    // Tunnel diagnostics are discarded; a closed stream does not affect its owner.
-  }
+  } catch {}
 }
 
 export async function spawnProcess(
@@ -290,17 +280,13 @@ export async function spawnProcess(
     if (child.stdin.destroyed || !child.stdin.writable) return;
     try {
       child.stdin.write(data, () => {});
-    } catch {
-      // A failed write only fails its own connection's discovery.
-    }
+    } catch {}
   };
   const end = () => {
     if (child.stdin.destroyed || !child.stdin.writable) return;
     try {
       child.stdin.end(() => {});
-    } catch {
-      // The pipe already closed.
-    }
+    } catch {}
   };
   return {
     pid: child.pid!,
@@ -376,7 +362,5 @@ export async function terminateProcessGroup(child: OpenCodeProcess): Promise<voi
   try {
     if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
     else child.kill("SIGKILL");
-  } catch {
-    // The process group already exited.
-  }
+  } catch {}
 }

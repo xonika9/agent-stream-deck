@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { T3CodeSource } from "#t3code";
-import { validateLocalRuntime } from "../src/t3code/source.js";
 import type { CodexHost } from "#agents";
 
 const host: CodexHost = { hostId: "local", hostName: "Mac", platform: "darwin" };
@@ -1676,66 +1675,6 @@ test("T3 starts on demand using caller cadence without registering another repea
   }
 });
 
-test("T3 runtime validation rejects unsafe files and invalid PIDs before probing", {
-  skip: process.platform === "win32",
-  timeout: 10_000,
-}, async (context) => {
-  const root = await mkdtemp(join(tmpdir(), "deck-t3-runtime-"));
-  const origin = "http://127.0.0.1:3773";
-  const runtimePath = join(root, "server-runtime.json");
-  const config = { origin, token: "fixture-token" };
-  const realUid = process.getuid!();
-  let uid = realUid;
-  const probes: number[] = [];
-  context.mock.method(process as { getuid: () => number }, "getuid", () => uid);
-  context.mock.method(process, "kill", (pid: number) => {
-    probes.push(pid);
-  });
-  const writeRuntime = async (value: unknown) => {
-    await rm(runtimePath, { recursive: true, force: true });
-    await writeFile(runtimePath, JSON.stringify(value));
-  };
-  try {
-    await writeRuntime({ version: 1, origin, pid: process.pid });
-    assert.deepEqual(await validateLocalRuntime(config, runtimePath), {
-      origin,
-      token: "fixture-token",
-      pid: process.pid,
-    });
-    assert.deepEqual(probes, [process.pid]);
-
-    const symlinkTarget = join(root, "target-runtime.json");
-    await writeFile(symlinkTarget, JSON.stringify({ version: 1, origin, pid: process.pid }));
-    await rm(runtimePath, { recursive: true, force: true });
-    await symlink(symlinkTarget, runtimePath);
-    await assert.rejects(validateLocalRuntime(config, runtimePath));
-
-    await writeRuntime({ version: 1, origin, pid: process.pid, pad: "x".repeat(20_000) });
-    await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
-
-    await rm(runtimePath, { recursive: true, force: true });
-    await mkdir(runtimePath);
-    await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
-
-    await rm(runtimePath, { recursive: true, force: true });
-    childProcess.execFileSync("/usr/bin/mkfifo", [runtimePath]);
-    await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
-
-    await writeRuntime({ version: 1, origin, pid: process.pid });
-    uid = realUid === 0 ? 1 : realUid + 1;
-    await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
-    uid = realUid;
-
-    for (const pid of [0, -1, true, "123", 1.5, 2_147_483_648]) {
-      await writeRuntime({ version: 1, origin, pid });
-      await assert.rejects(validateLocalRuntime(config, runtimePath), /Invalid runtime/u);
-    }
-    assert.deepEqual(probes, [process.pid], "invalid runtime inputs must not reach a process probe");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 test("T3 local source rejects invalid runtime inputs before HTTP or probing and reads a valid fixture", {
   skip: process.platform === "win32",
   timeout: 10_000,
@@ -1746,10 +1685,10 @@ test("T3 local source rejects invalid runtime inputs before HTTP or probing and 
   const runtimePath = join(root, "runtime.json");
   await writeFile(configPath, JSON.stringify({ origin, token: "fixture-token" }), { mode: 0o600 });
   const realUid = process.getuid!();
-  let uid = realUid;
+  let getuidImpl: () => number = () => realUid;
   let requests = 0;
   const probes: number[] = [];
-  context.mock.method(process as { getuid: () => number }, "getuid", () => uid);
+  context.mock.method(process as { getuid: () => number }, "getuid", () => getuidImpl());
   context.mock.method(process, "kill", (pid: number) => {
     probes.push(pid);
   });
@@ -1814,9 +1753,11 @@ test("T3 local source rejects invalid runtime inputs before HTTP or probing and 
     await rejectsBeforeIO();
 
     await writeRuntime({ version: 1, origin, pid: process.pid });
-    uid = realUid === 0 ? 1 : realUid + 1;
+    let uidReads = 0;
+    getuidImpl = () => (++uidReads === 1 ? realUid : realUid === 0 ? 1 : realUid + 1);
     await rejectsBeforeIO();
-    uid = realUid;
+    assert.equal(uidReads, 2, "runtime UID check must run after config passes");
+    getuidImpl = () => realUid;
 
     for (const pid of [0, -1, true, "123", 1.5, 2_147_483_648]) {
       await writeRuntime({ version: 1, origin, pid });

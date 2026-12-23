@@ -25,6 +25,35 @@ async function reportActionFailure(
   }
 }
 
+async function runReported(
+  action: { showAlert(): Promise<void> },
+  message: string,
+  operation: () => Promise<void>,
+): Promise<void> {
+  try {
+    await operation();
+  } catch (error) {
+    await reportActionFailure(action, message, error);
+  }
+}
+
+abstract class FixedKeyAction extends SingletonAction {
+  constructor(
+    protected readonly controller: DeckController,
+    private readonly icon: FixedIconSource,
+  ) {
+    super();
+  }
+
+  override onWillAppear(ev: WillAppearEvent): void {
+    if (ev.action.isKey()) this.controller.registerFixedAction(ev.action, this.icon);
+  }
+
+  override onWillDisappear(ev: WillDisappearEvent): void {
+    this.controller.unregisterFixedAction(ev.action);
+  }
+}
+
 abstract class AgentAction extends SingletonAction {
   constructor(
     private readonly controller: DeckController,
@@ -41,20 +70,16 @@ abstract class AgentAction extends SingletonAction {
     this.controller.unregisterAgent(ev.action);
   }
 
-  override async onKeyDown(ev: KeyDownEvent): Promise<void> {
-    try {
-      await this.controller.sendAgent(this.slot, 1, ev.action);
-    } catch (error) {
-      await reportActionFailure(ev.action, `Agent key ${this.slot + 1} failed`, error);
-    }
+  override onKeyDown(ev: KeyDownEvent): Promise<void> {
+    return runReported(ev.action, `Agent key ${this.slot + 1} failed`, () =>
+      this.controller.sendAgent(this.slot, 1, ev.action),
+    );
   }
 
-  override async onKeyUp(ev: KeyUpEvent): Promise<void> {
-    try {
-      await this.controller.sendAgent(this.slot, 0, ev.action);
-    } catch (error) {
-      await reportActionFailure(ev.action, `Agent key ${this.slot + 1} failed`, error);
-    }
+  override onKeyUp(ev: KeyUpEvent): Promise<void> {
+    return runReported(ev.action, `Agent key ${this.slot + 1} failed`, () =>
+      this.controller.sendAgent(this.slot, 0, ev.action),
+    );
   }
 }
 
@@ -111,105 +136,64 @@ abstract class MicroKeyAction extends SingletonAction {
     this.controller.unregisterMicroAction(ev.action);
   }
 
-  override async onKeyDown(ev: KeyDownEvent): Promise<void> {
-    try {
-      await this.controller.sendMicroAction(this.slot, 1);
-    } catch (error) {
-      await reportActionFailure(ev.action, `Micro action ${this.slot} failed`, error);
-    }
+  override onKeyDown(ev: KeyDownEvent): Promise<void> {
+    return runReported(ev.action, `Micro action ${this.slot} failed`, () =>
+      this.controller.sendMicroAction(this.slot, 1),
+    );
   }
 
-  override async onKeyUp(ev: KeyUpEvent): Promise<void> {
-    try {
-      await this.controller.sendMicroAction(this.slot, 0);
-    } catch (error) {
-      await reportActionFailure(ev.action, `Micro action ${this.slot} failed`, error);
-    }
+  override onKeyUp(ev: KeyUpEvent): Promise<void> {
+    return runReported(ev.action, `Micro action ${this.slot} failed`, () =>
+      this.controller.sendMicroAction(this.slot, 0),
+    );
   }
 }
 
-abstract class JoystickAction extends SingletonAction {
+abstract class JoystickAction extends FixedKeyAction {
   constructor(
-    private readonly controller: DeckController,
+    controller: DeckController,
     private readonly direction: MicroDirection,
-    private readonly icon: FixedIconSource,
+    icon: FixedIconSource,
   ) {
-    super();
+    super(controller, icon);
   }
 
-  override onWillAppear(ev: WillAppearEvent): void {
-    if (ev.action.isKey()) this.controller.registerFixedAction(ev.action, this.icon);
+  override onKeyDown(ev: KeyDownEvent): Promise<void> {
+    return runReported(ev.action, `Joystick ${this.direction} failed`, () =>
+      this.controller.sendJoystick(this.direction, 1),
+    );
   }
 
-  override onWillDisappear(ev: WillDisappearEvent): void {
-    this.controller.unregisterFixedAction(ev.action);
-  }
-
-  override async onKeyDown(ev: KeyDownEvent): Promise<void> {
-    try {
-      await this.controller.sendJoystick(this.direction, 1);
-    } catch (error) {
-      await reportActionFailure(ev.action, `Joystick ${this.direction} failed`, error);
-    }
-  }
-
-  override async onKeyUp(ev: KeyUpEvent): Promise<void> {
-    try {
-      await this.controller.sendJoystick(this.direction, 0);
-    } catch (error) {
-      await reportActionFailure(ev.action, `Joystick ${this.direction} failed`, error);
-    }
+  override onKeyUp(ev: KeyUpEvent): Promise<void> {
+    return runReported(ev.action, `Joystick ${this.direction} failed`, () =>
+      this.controller.sendJoystick(this.direction, 0),
+    );
   }
 }
 
-class EncoderAction extends SingletonAction {
-  constructor(private readonly controller: DeckController) {
-    super();
+class EncoderAction extends FixedKeyAction {
+  constructor(controller: DeckController) {
+    super(controller, { kind: "local", keycapId: "MIND-" });
   }
 
-  override onWillAppear(ev: WillAppearEvent): void {
-    if (ev.action.isKey()) this.controller.registerFixedAction(ev.action, { kind: "local", keycapId: "MIND-" });
+  override onKeyDown(ev: KeyDownEvent): Promise<void> {
+    return runReported(ev.action, "Reasoning encoder failed", () => this.controller.sendEncoder(1));
   }
 
-  override onWillDisappear(ev: WillDisappearEvent): void {
-    this.controller.unregisterFixedAction(ev.action);
-  }
-
-  override async onKeyDown(ev: KeyDownEvent): Promise<void> {
-    try {
-      await this.controller.sendEncoder(1);
-    } catch (error) {
-      await reportActionFailure(ev.action, "Reasoning encoder failed", error);
-    }
-  }
-
-  override async onKeyUp(ev: KeyUpEvent): Promise<void> {
-    try {
-      await this.controller.sendEncoder(0);
-    } catch (error) {
-      await reportActionFailure(ev.action, "Reasoning encoder failed", error);
-    }
+  override onKeyUp(ev: KeyUpEvent): Promise<void> {
+    return runReported(ev.action, "Reasoning encoder failed", () => this.controller.sendEncoder(0));
   }
 }
 
-abstract class ReasoningAdjustmentAction extends SingletonAction {
+abstract class ReasoningAdjustmentAction extends FixedKeyAction {
   private readonly holds = new Map<string, { timer?: NodeJS.Timeout }>();
 
   constructor(
-    private readonly controller: DeckController,
+    controller: DeckController,
     private readonly direction: ReasoningAdjustment,
   ) {
-    super();
+    super(controller, { kind: "local", keycapId: direction === "increase" ? "MIND+" : "MIND-" });
     controller.onStop(() => this.stopAll());
-  }
-
-  override onWillAppear(ev: WillAppearEvent): void {
-    if (ev.action.isKey()) {
-      this.controller.registerFixedAction(ev.action, {
-        kind: "local",
-        keycapId: this.direction === "increase" ? "MIND+" : "MIND-",
-      });
-    }
   }
 
   override async onKeyDown(ev: KeyDownEvent): Promise<void> {
@@ -224,7 +208,7 @@ abstract class ReasoningAdjustmentAction extends SingletonAction {
   }
   override onWillDisappear(ev: WillDisappearEvent): void {
     this.stop(ev.action.id);
-    this.controller.unregisterFixedAction(ev.action);
+    super.onWillDisappear(ev);
   }
 
   private async repeat(ev: KeyDownEvent, hold: { timer?: NodeJS.Timeout }, delay: number): Promise<void> {
@@ -254,28 +238,16 @@ abstract class ReasoningAdjustmentAction extends SingletonAction {
   }
 }
 
-abstract class DirectKeycapAction extends SingletonAction {
+abstract class DirectKeycapAction extends FixedKeyAction {
   constructor(
-    private readonly controller: DeckController,
+    controller: DeckController,
     private readonly keycapId: OfficialKeycapId,
   ) {
-    super();
+    super(controller, { kind: "local", keycapId });
   }
 
-  override onWillAppear(ev: WillAppearEvent): void {
-    if (ev.action.isKey()) this.controller.registerFixedAction(ev.action, { kind: "local", keycapId: this.keycapId });
-  }
-
-  override onWillDisappear(ev: WillDisappearEvent): void {
-    this.controller.unregisterFixedAction(ev.action);
-  }
-
-  override async onKeyDown(ev: KeyDownEvent): Promise<void> {
-    try {
-      await this.controller.runKeycap(this.keycapId);
-    } catch (error) {
-      await reportActionFailure(ev.action, `Keycap ${this.keycapId} failed`, error);
-    }
+  override onKeyDown(ev: KeyDownEvent): Promise<void> {
+    return runReported(ev.action, `Keycap ${this.keycapId} failed`, () => this.controller.runKeycap(this.keycapId));
   }
 }
 
@@ -530,25 +502,13 @@ export class KeycapSkills extends DirectKeycapAction {
 }
 
 @action({ UUID: "com.xonika9.codex-deck.new-task" })
-export class NewTask extends SingletonAction {
-  constructor(private readonly controller: DeckController) {
-    super();
+export class NewTask extends FixedKeyAction {
+  constructor(controller: DeckController) {
+    super(controller, { kind: "local", keycapId: "NEW" });
   }
 
-  override onWillAppear(ev: WillAppearEvent): void {
-    if (ev.action.isKey()) this.controller.registerFixedAction(ev.action, { kind: "local", keycapId: "NEW" });
-  }
-
-  override onWillDisappear(ev: WillDisappearEvent): void {
-    this.controller.unregisterFixedAction(ev.action);
-  }
-
-  override async onKeyDown(ev: KeyDownEvent): Promise<void> {
-    try {
-      await this.controller.createTask();
-    } catch (error) {
-      await reportActionFailure(ev.action, "New task failed", error);
-    }
+  override onKeyDown(ev: KeyDownEvent): Promise<void> {
+    return runReported(ev.action, "New task failed", () => this.controller.createTask());
   }
 }
 
@@ -566,12 +526,8 @@ export class HostToggle extends SingletonAction {
     this.controller.unregisterHostToggle(ev.action);
   }
 
-  override async onKeyDown(ev: KeyDownEvent): Promise<void> {
-    try {
-      await this.controller.toggleTargetHost();
-    } catch (error) {
-      await reportActionFailure(ev.action, "Host toggle failed", error);
-    }
+  override onKeyDown(ev: KeyDownEvent): Promise<void> {
+    return runReported(ev.action, "Host toggle failed", () => this.controller.toggleTargetHost());
   }
 }
 

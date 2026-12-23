@@ -38,11 +38,11 @@ before(async () => {
     outfile,
     metafile: true,
   });
-  // Windows distributes ws beside the ESM launcher rather than embedding it.
   assert.ok(
     Object.values(result.metafile!.outputs).some((output) =>
       output.imports.some((dependency) => dependency.path === "ws" && dependency.external),
     ),
+    "ws must stay external",
   );
   ({ applyRuntimeOverride: bundledApplyRuntimeOverride, verifyMicroRuntime: bundledVerifyMicroRuntime } = await import(
     pathToFileURL(outfile).href

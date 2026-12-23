@@ -7,14 +7,11 @@ export type OpenCodeTask = {
   connectionId: string;
   sessionId: string;
   label: string;
-  /** Bounded title for this process's local Stream Deck renderer only. */
   displayTitle?: string;
   status: OpenCodeTaskStatus;
   workStartedAt?: number;
   workStartRevision?: number;
   terminalAt?: number;
-  viewedAt?: number;
-  /** T3 Code started this session, so its own source already represents the work. */
   startedByT3?: true;
 };
 

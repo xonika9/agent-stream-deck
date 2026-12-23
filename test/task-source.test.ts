@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  legacyTaskSource,
   parseTaskSource,
   parseTaskSources,
   selectTaskCandidates,
@@ -88,11 +87,6 @@ test("the legacy single value is preserved for rollback", () => {
   assert.equal(parseTaskSource("Both"), "All");
   assert.equal(parseTaskSource("All"), "All");
   assert.equal(parseTaskSource("OpenCode"), "OpenCode");
-  assert.equal(legacyTaskSource(parseTaskSources({ taskSource: "All" })), "All");
-  assert.equal(legacyTaskSource(parseTaskSources({ taskSource: "Both" })), "All");
-  assert.equal(legacyTaskSource(parseTaskSources({ taskSources: ["Codex", "T3 Code"] })), "All");
-  assert.equal(legacyTaskSource(parseTaskSources({ taskSources: ["OpenCode"] })), "OpenCode");
-  assert.equal(legacyTaskSource(parseTaskSources({ taskSources: [] })), "Codex");
 });
 
 test("source sets keep a canonical order and compare by members", () => {

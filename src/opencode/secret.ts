@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { agentDeckStateRoot } from "../runtime/paths.js";
+import { isRecord } from "./validation.js";
 
 const SECRET_BYTES = 32;
 
@@ -22,12 +23,11 @@ export async function getOrCreateOpenCodeIdentitySecret(root = agentDeckStateRoo
   try {
     await lstat(path);
   } catch (error) {
-    if (!record(error) || error.code !== "ENOENT") throw error;
+    if (!isRecord(error) || error.code !== "ENOENT") throw error;
     exists = false;
   }
   if (!exists) {
     const created = randomBytes(SECRET_BYTES);
-    // Stage beside the key so publication is an atomic link that cannot replace an existing file.
     const staged = join(root, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}-opencode-identity.key`);
     let ownsStaged = false;
     try {
@@ -46,7 +46,7 @@ export async function getOrCreateOpenCodeIdentitySecret(root = agentDeckStateRoo
       try {
         await link(staged, path);
       } catch (error) {
-        if (!record(error) || error.code !== "EEXIST") throw error;
+        if (!isRecord(error) || error.code !== "EEXIST") throw error;
       }
     } finally {
       if (ownsStaged) await unlink(staged).catch(() => undefined);
@@ -69,8 +69,4 @@ export async function getOrCreateOpenCodeIdentitySecret(root = agentDeckStateRoo
   } finally {
     await handle.close();
   }
-}
-
-function record(value: unknown): value is { code?: unknown } {
-  return typeof value === "object" && value !== null;
 }

@@ -4,7 +4,7 @@ import { access, chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, utim
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { withT3ConfigLock } from "../scripts/t3-config-lock.mjs";
+import { t3StateRoot, withT3ConfigLock } from "../scripts/t3-config-lock.mjs";
 
 const macOnly = { skip: process.platform !== "darwin" };
 const TOKEN_A = "a".repeat(32);
@@ -374,6 +374,18 @@ test("late T3 lock cleanup cannot remove a replacement lock", macOnly, async () 
         await writePrivateFile(path, replacement);
       });
       assert.equal(await readFile(path, "utf8"), replacement);
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("t3StateRoot prefers AgentDeck when both AgentDeck and CodexDeck exist", macOnly, async () => {
+  const { home, root } = await lockFixture();
+  try {
+    await mkdir(join(home, "Library", "Application Support", "CodexDeck"), { recursive: true });
+    await withHome(home, async () => {
+      assert.equal(t3StateRoot(), root);
     });
   } finally {
     await rm(home, { recursive: true, force: true });

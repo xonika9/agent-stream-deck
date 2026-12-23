@@ -4,7 +4,6 @@ export type ProviderMarkId = "chatgpt" | "claude" | "opencode" | "antigravity";
 
 export type ProviderMark = {
   id: ProviderMarkId;
-  title: string;
   body: string;
 };
 
@@ -26,26 +25,10 @@ const ANTIGRAVITY_BODY =
   '<rect width="24" height="24" rx="6" fill="#3186FF"/><g transform="translate(4 4) scale(.6667)"><path fill="#FFFFFF" d="M21.75 22.61c1.34 1 3.35.335 1.51-1.51C17.73 15.74 18.9 1 12.04 1 5.17 1 6.34 15.74.815 21.1c-2.01 2.01.167 2.51 1.51 1.51 5.19-3.52 4.86-9.71 9.71-9.71 4.86 0 4.52 6.2 9.71 9.71z"></path></g>';
 
 export const PROVIDER_MARKS: Record<ProviderMarkId, ProviderMark> = {
-  chatgpt: {
-    id: "chatgpt",
-    title: "ChatGPT",
-    body: CHATGPT_BODY,
-  },
-  claude: {
-    id: "claude",
-    title: "Claude",
-    body: CLAUDE_BODY,
-  },
-  opencode: {
-    id: "opencode",
-    title: "OpenCode",
-    body: OPENCODE_BODY,
-  },
-  antigravity: {
-    id: "antigravity",
-    title: "Antigravity",
-    body: ANTIGRAVITY_BODY,
-  },
+  chatgpt: { id: "chatgpt", body: CHATGPT_BODY },
+  claude: { id: "claude", body: CLAUDE_BODY },
+  opencode: { id: "opencode", body: OPENCODE_BODY },
+  antigravity: { id: "antigravity", body: ANTIGRAVITY_BODY },
 };
 
 export function providerMarkForSource(source: UsageSource | undefined): ProviderMark | undefined {
@@ -56,7 +39,6 @@ export function providerMarkForSource(source: UsageSource | undefined): Provider
   return undefined;
 }
 
-// Codex sources without a T3 connection (codex-auto, codex-bar, codex-app) stay unmarked.
 export function renderProviderMark(mark: ProviderMark, x: number, y: number, size: number): string {
   // Stream Deck's key renderer drops nested <svg> elements, so the badge is a scaled group.
   return `<g data-provider-mark="${mark.id}" transform="translate(${x} ${y}) scale(${(size / 24).toFixed(4)})">${mark.body}</g>`;

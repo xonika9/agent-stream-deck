@@ -217,15 +217,7 @@ test("Windows startup shortcut, watcher, and Codex package keep their cross-scri
   }
 });
 
-test("launcher build ships an explicit ws allowlist and LF macOS start scripts", async () => {
-  const build = await readFile(new URL("../scripts/build-launcher.mjs", import.meta.url), "utf8");
-  assert.match(build, /"Start-AgentDeck\.ps1", "Watch-AgentDeck\.ps1"/);
-  assert.match(build, /"package\.json", "browser\.js", "index\.js", "wrapper\.mjs"/);
-  assert.doesNotMatch(build, /cp\(resolve\("node_modules\/ws"\).*recursive: true/s);
-  assert.match(build, /replace\(\/\\r\\n\/g, "\\n"\)/);
-});
-
-test("both launcher packages resolve the README cover links to the public JPEG", async () => {
+test("launcher build packages ws from an allowlist, normalizes macOS scripts to LF, and links the public JPEG", async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-launcher-docs-"));
   try {
     for (const name of ["docs", "launcher", "README.md", "README.ru.md", "LICENSE", "SECURITY.md", "CONTRIBUTING.md"]) {
@@ -233,12 +225,34 @@ test("both launcher packages resolve the README cover links to the public JPEG",
     }
     await mkdir(join(root, "node_modules"));
     await cp(new URL("../node_modules/ws", import.meta.url), join(root, "node_modules/ws"), { recursive: true });
-    // Public docs packaging is the boundary here; unrelated runtime bundles use empty entries.
+    await writeFile(join(root, "node_modules/ws/index 3.js"), "// cloud conflict copy\n");
+    for (const filename of ["start-agent-deck.sh", "Start Agent Deck.command"]) {
+      const script = await readFile(join(root, "launcher", filename), "utf8");
+      await writeFile(join(root, "launcher", filename), script.replace(/\r?\n/g, "\r\n"));
+    }
     await writeFile(join(root, "launcher/runtime-override.ts"), "export {};\n");
     await writeFile(join(root, "launcher/macos/agent-deck-macos.ts"), "export {};\n");
     await execFileAsync(process.execPath, [fileURLToPath(new URL("../scripts/build-launcher.mjs", import.meta.url))], {
       cwd: root,
     });
+
+    const windowsOutput = join(root, "release/agent-deck-launcher");
+    for (const filename of [
+      "Start-AgentDeck.ps1",
+      "Watch-AgentDeck.ps1",
+      "node_modules/ws/package.json",
+      "node_modules/ws/browser.js",
+      "node_modules/ws/index.js",
+      "node_modules/ws/wrapper.mjs",
+    ]) {
+      await access(join(windowsOutput, filename));
+    }
+    await assert.rejects(access(join(windowsOutput, "node_modules/ws/index 3.js")), { code: "ENOENT" });
+
+    const macOutput = join(root, "release/agent-deck-launcher-macos");
+    for (const filename of ["start-agent-deck.sh", "Start Agent Deck.command"]) {
+      assert.doesNotMatch(await readFile(join(macOutput, filename), "utf8"), /\r\n/);
+    }
 
     for (const name of ["agent-deck-launcher", "agent-deck-launcher-macos"]) {
       const output = join(root, "release", name);

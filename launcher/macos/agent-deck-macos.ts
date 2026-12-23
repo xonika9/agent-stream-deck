@@ -19,7 +19,7 @@ import { createServer } from "node:net";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { applyRuntimeOverride, cancelResponseBody, readBoundedJson, verifyMicroRuntime } from "#codex";
+import { applyRuntimeOverride, fetchDiscoveryJson, verifyMicroRuntime } from "#codex";
 import { agentDeckStateRoot, stateRoots } from "../../src/runtime/paths.js";
 import {
   createWatcherPolicyState,
@@ -30,14 +30,11 @@ import {
 
 const CODEX_BUNDLE_ID = "com.openai.codex";
 const AGENT_LABEL = "com.xonika9.agent-deck.watcher";
-// Pre-rename service and runtime names. The installer stops and removes that LaunchAgent before it
-// moves the legacy state directory, so the old watcher cannot keep writing into the old location.
 const LEGACY_AGENT_LABEL = "com.simeo.codex-deck.watcher";
 const LEGACY_RUNTIME_NAME = "codex-deck-macos.mjs";
 const LAUNCH_AGENTS_ROOT = join(homedir(), "Library", "LaunchAgents");
 const LAUNCH_AGENT_PATH = join(LAUNCH_AGENTS_ROOT, `${AGENT_LABEL}.plist`);
 const LEGACY_LAUNCH_AGENT_PATH = join(LAUNCH_AGENTS_ROOT, `${LEGACY_AGENT_LABEL}.plist`);
-// `root` follows the legacy directory until install moves it, then switches to the new one.
 const statePaths = {
   root: agentDeckStateRoot("darwin"),
   get bridge() {
@@ -76,7 +73,6 @@ type CodexInstallation = {
   bundleId: string;
   version: string;
   buildVersion: string;
-  executableName: string;
   executablePath: string;
 };
 
@@ -92,7 +88,6 @@ type MainProcess = {
   startedAt: string;
   command: string;
   generation: string;
-  installation: CodexInstallation;
 };
 
 const HOST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -182,7 +177,6 @@ async function installationFromApp(appPath: string): Promise<CodexInstallation |
           bundleId,
           version: plistValue(infoPath, "CFBundleShortVersionString"),
           buildVersion: plistValue(infoPath, "CFBundleVersion"),
-          executableName,
           executablePath: join(appPath, "Contents", "MacOS", executableName),
         };
       }
@@ -190,7 +184,6 @@ async function installationFromApp(appPath: string): Promise<CodexInstallation |
     if (installation && !(await stat(installation.executablePath)).isFile()) {
       throw new Error(`Codex executable is not a file: ${installation.executablePath}`);
     }
-    // Separate plutil reads must describe one unchanged file, including atomic replacements.
     if (fingerprint !== plistFingerprint(await stat(infoPath))) {
       installationMetadata.delete(appPath);
       return null;
@@ -214,14 +207,17 @@ async function standardAppCandidates(): Promise<string[]> {
       for (const entry of await readdir(root, { withFileTypes: true })) {
         if (entry.isDirectory() && entry.name.endsWith(".app")) found.push(join(root, entry.name));
       }
-    } catch {
-      /* The optional app directory may not exist. */
-    }
+    } catch {}
   }
   return found;
 }
 
-export async function discoverCodexInstallation(): Promise<CodexInstallation> {
+type ProcessRow = ReturnType<typeof parseProcessRows>[number];
+
+async function discoverCodexInstallationWithProcesses(): Promise<{
+  installation: CodexInstallation;
+  rows: ProcessRow[];
+}> {
   if (platform() !== "darwin") throw new Error("The macOS launcher only runs on macOS.");
   const candidates: string[] = [];
   if (process.env.CODEX_DECK_APP_PATH) candidates.push(resolve(process.env.CODEX_DECK_APP_PATH));
@@ -256,20 +252,21 @@ export async function discoverCodexInstallation(): Promise<CodexInstallation> {
     throw new Error(`No installed Codex app with bundle identifier ${CODEX_BUNDLE_ID} was found.`);
   }
 
-  const runningPaths = new Set(
-    processRows()
-      .filter((row) => row.ppid === 1)
-      .map((row) => appPathFromExecutable(row.command)),
-  );
+  const rows = processRows();
+  const runningPaths = new Set(rows.filter((row) => row.ppid === 1).map((row) => appPathFromExecutable(row.command)));
   installations.sort((left, right) => {
     const running = Number(runningPaths.has(right.appPath)) - Number(runningPaths.has(left.appPath));
     return running || right.version.localeCompare(left.version, undefined, { numeric: true });
   });
-  return installations[0]!;
+  return { installation: installations[0]!, rows };
 }
 
-function findMainProcess(installation: CodexInstallation): MainProcess | null {
-  const row = processRows().find(
+export async function discoverCodexInstallation(): Promise<CodexInstallation> {
+  return (await discoverCodexInstallationWithProcesses()).installation;
+}
+
+function findMainProcess(installation: CodexInstallation, rows = processRows()): MainProcess | null {
+  const row = rows.find(
     (candidate) =>
       candidate.ppid === 1 &&
       (candidate.command === installation.executablePath ||
@@ -279,26 +276,20 @@ function findMainProcess(installation: CodexInstallation): MainProcess | null {
   return {
     ...row,
     generation: `${row.pid}:${row.startedAt}:${installation.executablePath}`,
-    installation,
   };
+}
+
+function isValidPort(port: number): boolean {
+  return Number.isInteger(port) && port >= 1 && port <= 65_535;
 }
 
 export function parseDebugPort(command: string): number | null {
   const port = Number(command.match(/(?:^|\s)--remote-debugging-port(?:=|\s+)(\d+)(?:\s|$)/)?.[1]);
-  return Number.isInteger(port) && port > 0 && port <= 65_535 ? port : null;
+  return isValidPort(port) ? port : null;
 }
 
 function hasLoopbackDebugAddress(command: string): boolean {
   return /(?:^|\s)--remote-debugging-address(?:=|\s+)127\.0\.0\.1(?:\s|$)/.test(command);
-}
-
-async function fetchJson<T>(url: string, timeout = 1_000): Promise<T> {
-  const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(timeout) });
-  if (!response.ok) {
-    await cancelResponseBody(response);
-    throw new Error(`${url} returned HTTP ${response.status}.`);
-  }
-  return await readBoundedJson<T>(response);
 }
 
 async function healthyDebugPort(main: MainProcess | null): Promise<number | null> {
@@ -306,8 +297,11 @@ async function healthyDebugPort(main: MainProcess | null): Promise<number | null
   const port = parseDebugPort(main.command);
   if (!port) return null;
   try {
-    await fetchJson(`http://127.0.0.1:${port}/json/version`, 750);
-    const targets = await fetchJson<Array<{ type?: string; url?: string }>>(`http://127.0.0.1:${port}/json/list`, 750);
+    await fetchDiscoveryJson(`http://127.0.0.1:${port}/json/version`, AbortSignal.timeout(750));
+    const targets = await fetchDiscoveryJson<Array<{ type?: string; url?: string }>>(
+      `http://127.0.0.1:${port}/json/list`,
+      AbortSignal.timeout(750),
+    );
     return targets.some((target) => target.type === "page" && target.url?.startsWith("app://")) ? port : null;
   } catch {
     return null;
@@ -388,31 +382,20 @@ async function hostState(): Promise<HostState> {
   return value;
 }
 
-async function writeBridgeState(port: number, installation: CodexInstallation): Promise<BridgeState> {
+async function writeBridgeState(port: number, installation: CodexInstallation): Promise<void> {
   const host = await hostState();
   const state: BridgeState = {
+    ...host,
     port,
     updatedAt: new Date().toISOString(),
-    ...host,
-    platform: "darwin",
     codexVersion: installation.version,
   };
   await atomicWriteJson(statePaths.bridge, state);
-  return state;
 }
 
 export function isBridgeStateStale(statePort: unknown, activePort: number | null): boolean {
   const port = Number(statePort);
-  return !Number.isInteger(port) || port < 1 || port > 65_535 || activePort == null || port !== activePort;
-}
-
-async function removeStaleBridgeState(
-  activePort: number | null,
-  log?: (message: string) => Promise<void>,
-): Promise<boolean> {
-  const removed = await removeStaleBridgeStateFile(statePaths.bridge, activePort);
-  if (removed && log) await log("Removed stale bridge state.");
-  return removed;
+  return !isValidPort(port) || activePort == null || port !== activePort;
 }
 
 export async function removeStaleBridgeStateFile(path: string, activePort: number | null): Promise<boolean> {
@@ -427,7 +410,7 @@ export function buildCodexLaunchSpec(
   installation: Pick<CodexInstallation, "appPath">,
   port: number,
 ): { command: string; args: string[] } {
-  if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error(`Invalid debugging port: ${port}`);
+  if (!isValidPort(port)) throw new Error(`Invalid debugging port: ${port}`);
   return {
     command: "/usr/bin/open",
     args: [
@@ -500,9 +483,7 @@ async function rotateLog(): Promise<void> {
   ] as const) {
     try {
       await rename(from, to);
-    } catch {
-      /* A rotation source may not exist. */
-    }
+    } catch {}
   }
 }
 
@@ -540,12 +521,12 @@ async function readLockPid(lockPath: string): Promise<number | null> {
   return parseLockPid(raw);
 }
 
-async function probeLockOwner(pid: number): Promise<"live" | "gone"> {
+function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return "live";
+    return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "live";
+    return !isNoSuchProcess(error);
   }
 }
 
@@ -554,10 +535,7 @@ async function removeLockIfOwned(lockPath: string, identity: LockIdentity, allow
   if (!current || current.dev !== identity.dev || current.ino !== identity.ino) return;
   const token = await readFile(join(lockPath, "owner"), "utf8").catch(() => null);
   if (token === null ? !allowIncomplete : token.trim() !== identity.token) return;
-  // A failed initialization may leave the pid file missing or partial; the owner token and inode already prove ownership.
-  const pid = allowIncomplete
-    ? (parseLockPid(await readFile(join(lockPath, "pid"), "utf8").catch(() => "")) ?? process.pid)
-    : await readLockPid(lockPath);
+  const pid = (await readLockPid(lockPath)) ?? (allowIncomplete ? process.pid : null);
   if (pid !== process.pid) return;
   await rm(lockPath, { recursive: true, force: true });
 }
@@ -572,7 +550,7 @@ export async function acquirePidLock(lockPath = statePaths.watcherLock): Promise
     const owner = await readLockPid(lockPath);
     if (owner === null) {
       if (Date.now() - observed.mtimeMs < LOCK_INITIALIZATION_GRACE_MS) return null;
-    } else if ((await probeLockOwner(owner)) === "live") {
+    } else if (isProcessAlive(owner)) {
       return null;
     }
     const stale = `${lockPath}.stale.${process.pid}.${Date.now()}.${randomUUID()}`;
@@ -638,8 +616,8 @@ async function runWatcher(): Promise<number> {
   try {
     while (true) {
       try {
-        const installation = await discoverCodexInstallation();
-        const main = findMainProcess(installation);
+        const { installation, rows } = await discoverCodexInstallationWithProcesses();
+        const main = findMainProcess(installation, rows);
         const port = await healthyDebugPort(main);
         const decision = evaluateWatcherPolicy(policy, {
           now: Date.now(),
@@ -658,7 +636,7 @@ async function runWatcher(): Promise<number> {
           }
         } else {
           enabledSignature = "";
-          await removeStaleBridgeState(null, log);
+          if (await removeStaleBridgeStateFile(statePaths.bridge, null)) await log("Removed stale bridge state.");
           if (decision.action.type === "restart-for-recovery" && main) {
             await log(`Recovering Codex bridge once for generation ${main.generation} (${decision.action.reason}).`);
             await terminateCodex(main);
@@ -775,20 +753,17 @@ async function waitForLegacyWatcherExit(lockPath: string): Promise<void> {
   const pid = Number((await readFile(join(lockPath, "pid"), "utf8").catch(() => "")).trim());
   if (!Number.isInteger(pid) || pid <= 0) return;
   const deadline = Date.now() + 15_000;
-  // A stale lock may name a reused PID, so only a process still running the old runtime counts.
   while (run("/bin/ps", ["-p", String(pid), "-o", "command="], { allowFailure: true }).includes(LEGACY_RUNTIME_NAME)) {
     if (Date.now() >= deadline) throw new Error(`The old watcher (PID ${pid}) did not exit.`);
     await delay(250);
   }
 }
 
-/** Moves the pre-rename directory in one same-volume rename; never merges into existing newer data. */
 async function migrateLegacyStateRoot(): Promise<string> {
   const { target, legacy } = stateRoots("darwin");
   if (!(await isDirectory(legacy))) return target;
   await waitForLegacyWatcherExit(join(legacy, "watcher.lock"));
   try {
-    // rename(2) keeps every inode, so private files keep their owner and 0600/0700 modes.
     await rename(legacy, target);
     console.log(`Moved Agent Deck data from ${legacy} to ${target}.`);
   } catch (error) {
@@ -811,7 +786,6 @@ async function installLaunchAgent(): Promise<void> {
   ) {
     throw new Error("Build the macOS launcher first with `npm run build`.");
   }
-  // Preflight outside the state directory: it may still be the legacy one that is moved below.
   const preflightRoot = await mkdtemp(join(tmpdir(), "agent-deck-install-"));
   const temporaryRuntime = join(preflightRoot, "agent-deck-macos.mjs");
   const temporaryLauncher = join(preflightRoot, "watcher-launch.sh");
@@ -821,8 +795,6 @@ async function installLaunchAgent(): Promise<void> {
     await copyFile(source, temporaryRuntime);
     await chmod(temporaryRuntime, 0o700);
     await atomicWrite(temporaryLauncher, buildWatcherLaunchScript(temporaryRuntime), 0o700);
-    // Exercise the same Node resolver and bundled runtime used at sign-in before
-    // stopping the installed watcher. Self-test never touches Codex or its data.
     run("/bin/zsh", [temporaryLauncher, "self-test"]);
     stopLaunchAgent(LEGACY_AGENT_LABEL);
     oldWatcherStopped = true;
@@ -898,8 +870,8 @@ async function uninstallLaunchAgent(): Promise<void> {
 }
 
 async function dryRun(): Promise<void> {
-  const installation = await discoverCodexInstallation();
-  const main = findMainProcess(installation);
+  const { installation, rows } = await discoverCodexInstallationWithProcesses();
+  const main = findMainProcess(installation, rows);
   const port = await healthyDebugPort(main);
   const staleState = await readJson<{ port?: unknown }>(statePaths.bridge);
   console.log(`Codex app: ${installation.appPath}`);
@@ -915,8 +887,8 @@ async function dryRun(): Promise<void> {
 }
 
 async function startOnce(allowRestart: boolean): Promise<number> {
-  let installation = await discoverCodexInstallation();
-  const main = findMainProcess(installation);
+  let { installation, rows } = await discoverCodexInstallationWithProcesses();
+  const main = findMainProcess(installation, rows);
   let port = await healthyDebugPort(main);
   if (main && !port && !allowRestart) {
     console.error("Codex is already running without a reusable loopback bridge.");

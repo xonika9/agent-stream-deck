@@ -17,7 +17,7 @@ export class AuthenticatedOpenCodeClient {
     maximumBytes = RESPONSE_LIMIT,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    const result = await this.fetchAuthenticated(connection, path, maximumBytes, signal);
+    const result = await this.fetchAuthenticated(connection, path, maximumBytes, { signal });
     if (result.status < 200 || result.status >= 300) throw new Error("http-status");
     try {
       return JSON.parse(result.body);
@@ -45,9 +45,28 @@ export class AuthenticatedOpenCodeClient {
     return false;
   }
 
-  private fetchAuthenticated(connection: Connection, path: string, maximumBytes: number, signal?: AbortSignal) {
+  async markViewed(connection: Connection, sessionId: string, idleAt: number): Promise<boolean> {
+    const response = await this.fetchAuthenticated(
+      connection,
+      `/api/session/${encodeURIComponent(sessionId)}/view`,
+      16 * 1024,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ idle: idleAt }),
+      },
+    );
+    return response.status >= 200 && response.status < 300;
+  }
+
+  private fetchAuthenticated(
+    connection: Connection,
+    path: string,
+    maximumBytes: number,
+    request: Pick<RequestInit, "method" | "headers" | "body" | "signal"> = {},
+  ) {
     const authorization = `Basic ${Buffer.from(`opencode:${connection.password}`).toString("base64")}`;
-    return this.fetchResponse(connection.endpoint, path, authorization, maximumBytes, { signal });
+    return this.fetchResponse(connection.endpoint, path, authorization, maximumBytes, request);
   }
 
   private identityMatches(connection: Connection, response: { status: number; body: string }): boolean {

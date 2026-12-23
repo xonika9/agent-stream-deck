@@ -36,10 +36,10 @@ Test at the public boundary of the module that owns the behavior:
 - **Stream Deck controller:** construct `DeckController` with stub sources,
   register fake `KeyAction`s, and assert the rendered images. Do not read or
   write private fields.
-- **Codex renderer expressions** (`src/codex/bridge.ts`, `runtime-override.ts`,
-  `active-catalog-expression.ts`): capture the expression and run it in
-  `node:vm` against fake renderer modules, as `test/micro-bridge.test.ts` and
-  `test/launcher.test.ts` do.
+- **Codex renderer expressions** (`src/codex/renderer-expressions.ts`,
+  `bridge.ts`, `runtime-override.ts`, `active-catalog-expression.ts`): capture
+  the expression and run it in `node:vm` against fake renderer modules, as
+  `test/micro-bridge.test.ts` and `test/launcher.test.ts` do.
 - **Property inspectors:** run the page script against a fake DOM and socket,
   as `test/agent-settings.test.ts` does.
 - **Scripts:** extract the logic into an importable module and run it on a

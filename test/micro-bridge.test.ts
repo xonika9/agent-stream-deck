@@ -15,7 +15,6 @@ import {
 } from "#codex";
 import {
   buildEnsureThreadActivatedExpression,
-  canonicalThreadId,
   CodexMicroRendererBridge,
   CodexNotRunningError,
   hasMacCodexExecutable,
@@ -25,8 +24,6 @@ import {
   resolveAgentDispatch,
   retainEvaluationPromise,
   selectCodexMainTarget,
-  selectSidebarThreadId,
-  threadKeysEquivalent,
 } from "#codex";
 import { ADDITIONAL_KEYCAPS, OFFICIAL_KEYCAP_IDS } from "#codex";
 import { visualStatusFromMicro } from "#agents";
@@ -78,14 +75,14 @@ test("macOS watcher state excludes CodexBar false positives before bridge discov
 
 test("renderer bridge discovers hashed modules at runtime and keeps Codex field names no harness executes", async () => {
   const bridgeSource = await readFile(new URL("../src/codex/bridge.ts", import.meta.url), "utf8");
+  const expressionsSource = await readFile(new URL("../src/codex/renderer-expressions.ts", import.meta.url), "utf8");
   const catalogSource = await readFile(new URL("../src/codex/active-catalog-expression.ts", import.meta.url), "utf8");
-  const source = `${bridgeSource}\n${catalogSource}`;
+  const source = `${bridgeSource}\n${expressionsSource}\n${catalogSource}`;
   // Codex renderer contract names read only from live Codex data; the vm harnesses below cover the rest.
   for (const contract of ["task_status_display", "latest_turn_status_display", "has_unread_turn", "conversation_id"]) {
     assert.ok(source.includes(contract), `missing Codex renderer contract ${contract}`);
   }
   assert.doesNotMatch(source, /D90_rd6W|SFcKxWqG|DJFcGyy5/);
-  assert.ok(bridgeSource.split("\n").length < 1000, "renderer bridge should keep catalog discovery extracted");
 });
 
 type CatalogHarness = {
@@ -417,24 +414,6 @@ test("renderer evaluations retain their awaited promise until CDP has collected 
   assert.match(namespaced, /codex-deck-bridge-a-1/);
 });
 
-test("renderer thread comparisons accept bare IDs without conflating host-prefixed mirrors", () => {
-  const threadId = "019fc4e4-4ecc-7f20-b7f5-855c11da7b37";
-  const local = `local:${threadId}`;
-  const remote = `remote-ssh-codex-managed:mlgpu:${threadId}`;
-
-  assert.equal(canonicalThreadId(threadId), threadId);
-  assert.equal(canonicalThreadId(local), threadId);
-  assert.equal(canonicalThreadId(remote), threadId);
-  assert.equal(threadKeysEquivalent(local, threadId), true);
-  assert.equal(threadKeysEquivalent(remote, threadId), true);
-  assert.equal(threadKeysEquivalent(local, remote), false);
-  assert.equal(selectSidebarThreadId(local, [threadId]), threadId);
-  assert.equal(selectSidebarThreadId(remote, [local, remote]), remote);
-  assert.equal(selectSidebarThreadId(threadId, [local]), local);
-  assert.equal(selectSidebarThreadId(threadId, [local, local]), local);
-  assert.equal(selectSidebarThreadId(threadId, [local, remote]), undefined);
-});
-
 async function evaluateThreadActivation(
   threadKey: string,
   sidebarThreadIds: string[],
@@ -488,6 +467,9 @@ test("thread activation evaluator preserves host identity across sidebar and com
   assert.equal(await evaluateThreadActivation(threadId, [local, remote], null, threadId), "missing");
   assert.equal(await evaluateThreadActivation(local, [local, remote], null, threadId), "failed");
   assert.equal(await evaluateThreadActivation(local, [local, remote], local, threadId), "active");
+  assert.equal(await evaluateThreadActivation(remote, [local, remote], remote, threadId), "active");
+  assert.equal(await evaluateThreadActivation(local, [remote], remote, null), "missing");
+  assert.equal(await evaluateThreadActivation(local, [threadId], threadId, null), "active");
   assert.equal(await evaluateThreadActivation(threadId, [local], null, threadId), "active");
   assert.equal(await evaluateThreadActivation(threadId, [local, local], local, threadId), "active");
   assert.equal(await evaluateThreadActivation(local, [], null, local), "active");
@@ -705,9 +687,8 @@ test("all official keycaps are covered by standalone or native actions", async (
     [],
     "every official keycap except MIC needs a standalone action",
   );
-  // Codex Micro ships 30 physical keycaps; a shorter list would silently drop actions and audit coverage.
-  assert.equal(OFFICIAL_KEYCAP_IDS.length, 30);
-  assert.equal(new Set(OFFICIAL_KEYCAP_IDS).size, 30);
+  assert.equal(OFFICIAL_KEYCAP_IDS.length, 30, "Codex Micro ships 30 physical keycaps");
+  assert.equal(new Set(OFFICIAL_KEYCAP_IDS).size, 30, "Codex Micro ships 30 unique physical keycaps");
   assert.equal(actions.has("com.xonika9.codex-deck.dictation"), true, "MIC uses the native press/release action");
 });
 
@@ -915,10 +896,11 @@ const offSlots = Array.from({ length: 6 }, (_, id) => ({
 
 test("renderer snapshot reads saved Micro settings through Codex's get-setting reader", async () => {
   const expression = await captureSnapshotExpression();
-  // Codex's reader is recognised by its source, so it must mention the get-setting channel and the default.
   function readMicroSetting(definition: { key: string; default: unknown }) {
-    const channel = "get-setting";
-    return channel && definition.key in savedMicroSettings ? savedMicroSettings[definition.key] : definition.default;
+    const discoveryMarker = "get-setting";
+    return discoveryMarker && definition.key in savedMicroSettings
+      ? savedMicroSettings[definition.key]
+      : definition.default;
   }
   const snapshot = await runSnapshot(
     expression,

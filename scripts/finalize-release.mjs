@@ -12,7 +12,6 @@ async function sha256(path) {
     .digest("hex");
 }
 
-// Checksums come first so the audit also inspects SHA256SUMS.txt.
 export async function finalizeReleaseDirectory(output, options = {}) {
   const artifactNames = (await readdir(output)).filter((name) => name !== "SHA256SUMS.txt").sort();
   const checksums = [];

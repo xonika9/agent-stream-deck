@@ -477,9 +477,7 @@ for (const change of ["replacement", "append"] as const) {
       const value = snapshotFor(threadId, false);
       assert.equal((await index.annotate(value, Date.now())).slots[0]!.status, "complete");
       assert.equal((await index.annotate(value, Date.now() + 1)).slots[0]!.status, "complete");
-      // The scan did not describe the opened file. Retry once instead of
-      // retaining that raced observation, then reuse the stable successful read.
-      assert.equal(reads, 2);
+      assert.equal(reads, 2, "a raced read is retried once");
       assert.equal((await index.annotate(value, Date.now() + 2)).slots[0]!.status, "complete");
       assert.equal(reads, 2);
     } finally {

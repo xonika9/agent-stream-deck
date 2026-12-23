@@ -2,8 +2,9 @@ import type { CodexHost, HostSessionPresence, MicroAgentCandidate, MicroSnapshot
 
 export type HostSnapshot = { host: CodexHost; snapshot: MicroSnapshot; observedAt: number };
 type ActivityRecord = { activityAt: number; signature: string; explicit: number | null; lastSeenAt: number };
-type SessionOwner = { input: HostSnapshot; session: HostSessionPresence };
 const SESSION_COMPLETION_FALLBACK_MS = 5 * 60_000;
+const ATTENTION_STATUSES = ["attention", "approval", "awaiting-approval", "awaiting-response", "error"] as const;
+const COMPLETION_STATUSES = ["complete", "completed", "done"] as const;
 
 export class LocalActivityIndex {
   private readonly activity = new Map<string, ActivityRecord>();
@@ -29,7 +30,6 @@ export class LocalActivityIndex {
     return slots;
   }
 
-  /** Uses the complete local renderer catalog for Active queue only. */
   mergeActiveCatalog(input: HostSnapshot | undefined, now = Date.now()): RoutedAgentSlot[] {
     if (!input) return [];
     if (input.snapshot.agentSource === "custom") return this.merge(input, now);
@@ -46,8 +46,7 @@ export class LocalActivityIndex {
         }));
     for (const candidate of candidates) {
       if (!candidate.threadKey) continue;
-      const identity =
-        candidate.conversationId?.toLowerCase() ?? `${input.host.hostId}:exact:${candidate.threadKey.toLowerCase()}`;
+      const identity = catalogIdentity(input.host.hostId, candidate.threadKey, candidate.conversationId);
       const key = `${input.host.hostId}:catalog:${identity}`;
       const signature = `${candidate.status}:${candidate.selected}:${candidate.title ?? ""}`;
       const activityAt = this.observeActivity(key, signature, candidate.activityAt, input.observedAt, now);
@@ -74,11 +73,10 @@ export class LocalActivityIndex {
 
     const mirrors = new Map<string, RoutedAgentSlot[]>();
     for (const slot of routed) {
-      const identity =
-        slot.conversationId?.toLowerCase() ?? `${slot.host.hostId}:exact:${slot.threadKey!.toLowerCase()}`;
-      const candidates = mirrors.get(identity) ?? [];
-      candidates.push(slot);
-      mirrors.set(identity, candidates);
+      const identity = catalogIdentity(slot.host.hostId, slot.threadKey!, slot.conversationId);
+      const group = mirrors.get(identity) ?? [];
+      group.push(slot);
+      mirrors.set(identity, group);
     }
     const sessionOwners = sessionOwnerIndex(input);
     const activeThreads = new Set([
@@ -87,16 +85,15 @@ export class LocalActivityIndex {
         .filter((slot) => slot.selected)
         .map((slot) => slot.conversationId?.toLowerCase() ?? threadIdentity(slot.threadKey!)),
     ]);
-    return [...mirrors.entries()].map(([identity, candidates]) => {
-      const sessionOwner = sessionOwners.get(identity);
-      return mergeMirrors(
+    return [...mirrors.entries()].map(([identity, group]) =>
+      mergeMirrors(
         identity,
-        candidates,
-        sessionOwner,
+        group,
+        sessionOwners.get(identity),
         this.acknowledgedCompletions,
         activeThreads.has(identity),
-      );
-    });
+      ),
+    );
   }
 
   private observeActivity(
@@ -110,8 +107,6 @@ export class LocalActivityIndex {
     const explicit = validTimestamp(explicitValue);
     const changed = prior != null && prior.signature !== signature;
     const explicitChanged = explicit !== (prior?.explicit ?? null);
-    // Snapshot receipt is not task activity. Only an explicit renderer time or
-    // an actually observed state change may advance task recency.
     let activityAt: number;
     if (changed) activityAt = Math.max(explicit ?? 0, observedAt);
     else if (explicitChanged) activityAt = explicit ?? prior?.activityAt ?? 0;
@@ -141,37 +136,59 @@ function compareOwnership(left: RoutedAgentSlot, right: RoutedAgentSlot): number
   const status = hostStatusPriority(right.status) - hostStatusPriority(left.status);
   if (status) return status;
   if (left.selected !== right.selected) return left.selected ? -1 : 1;
-  return compareActivity(left, right);
+  return (right.activityAt ?? 0) - (left.activityAt ?? 0) || left.sourceSlot - right.sourceSlot;
+}
+
+function resolveMirrorStatus(
+  candidates: readonly RoutedAgentSlot[],
+  strongestStatus: string,
+  strongestIsWorking: boolean,
+  sessionStatus: HostSessionPresence["status"] | undefined,
+  completionIsRecent: boolean,
+  completionAcknowledged: boolean,
+): string {
+  const attentionStatus = ATTENTION_STATUSES.find((status) =>
+    candidates.some((candidate) => candidate.status === status),
+  );
+  if (attentionStatus) return attentionStatus;
+  if (strongestIsWorking) return strongestStatus;
+  if (sessionStatus === "working") return "working";
+  if (sessionStatus === "complete" && completionIsRecent && !completionAcknowledged) {
+    return COMPLETION_STATUSES.includes(strongestStatus as (typeof COMPLETION_STATUSES)[number]) ||
+      strongestStatus === "unread"
+      ? strongestStatus
+      : "complete";
+  }
+  if (completionAcknowledged) return "idle";
+  return strongestStatus;
 }
 
 function mergeMirrors(
   identity: string,
   candidates: RoutedAgentSlot[],
-  sessionOwner: SessionOwner | undefined,
+  session: HostSessionPresence | undefined,
   acknowledgedCompletions: Map<string, number>,
   activeLocally: boolean,
 ): RoutedAgentSlot {
   const newestObservation = Math.max(...candidates.map((candidate) => candidate.observedAt));
-  const statusCandidates = candidates;
-  const statusSessionOwner = sessionOwner;
   let owner = candidates[0]!;
-  const explicitOwner = sessionOwner && candidates.find((candidate) => candidate.ownedByHost === true);
+  const explicitOwner = session && candidates.find((candidate) => candidate.ownedByHost === true);
   if (explicitOwner) owner = explicitOwner;
   else {
     for (const candidate of candidates.slice(1)) {
       if (compareOwnership(candidate, owner) < 0) owner = candidate;
     }
   }
-  const strongest = [...statusCandidates].sort(
+  const strongest = [...candidates].sort(
     (left, right) =>
       mirrorStatusPriority(right.status) - mirrorStatusPriority(left.status) ||
       Number(right.selected) - Number(left.selected),
   )[0]!;
   const ownedCandidates = candidates.filter((candidate) => candidate.ownedByHost === true);
   const recencyCandidates = ownedCandidates.length ? ownedCandidates : candidates;
-  const sessionStatus = statusSessionOwner?.session.status;
-  const completionRevision = statusSessionOwner?.session.completionRevision;
-  const completionKey = statusSessionOwner ? `${statusSessionOwner.input.host.hostId}:${identity}` : identity;
+  const sessionStatus = session?.status;
+  const completionRevision = session?.completionRevision;
+  const completionKey = session ? `${owner.host.hostId}:${identity}` : identity;
   const strongestIsWorking = ["working", "thinking"].includes(strongest.status);
   if (sessionStatus === "complete" && completionRevision != null && activeLocally && !strongestIsWorking) {
     acknowledgedCompletions.set(completionKey, completionRevision);
@@ -182,73 +199,52 @@ function mergeMirrors(
     acknowledgedCompletions.get(completionKey) === completionRevision;
   const completionIsRecent =
     sessionStatus === "complete" &&
-    statusSessionOwner != null &&
-    newestObservation - statusSessionOwner.session.activityAt <= SESSION_COMPLETION_FALLBACK_MS;
-  const attention = ["attention", "approval", "awaiting-approval", "awaiting-response", "error"];
-  const attentionStatus = attention.find((status) => statusCandidates.some((candidate) => candidate.status === status));
-  const completionLike = ["complete", "completed", "done"];
-  const status = attentionStatus
-    ? attentionStatus
-    : strongestIsWorking
-      ? strongest.status
-      : sessionStatus === "working"
-        ? "working"
-        : sessionStatus === "complete" && completionIsRecent && !completionAcknowledged
-          ? completionLike.includes(strongest.status) || strongest.status === "unread"
-            ? strongest.status
-            : "complete"
-          : completionAcknowledged
-            ? "idle"
-            : strongest.status;
-  const routedOwner = sessionOwner?.input.host ?? owner.host;
+    session != null &&
+    newestObservation - session.activityAt <= SESSION_COMPLETION_FALLBACK_MS;
+  const status = resolveMirrorStatus(
+    candidates,
+    strongest.status,
+    strongestIsWorking,
+    sessionStatus,
+    completionIsRecent,
+    completionAcknowledged,
+  );
   const contextCandidate =
     candidates.find((candidate) => candidate.ownedByHost === true && candidate.contextUsedPercent != null) ??
     candidates.find((candidate) => candidate.contextUsedPercent != null);
   const workStartOwner =
-    sessionOwner?.session ??
+    session ??
     candidates.find(
       (candidate) =>
         candidate.ownedByHost === true &&
-        !candidate.threadKey?.includes("client-new-thread") &&
+        !candidate.threadKey?.includes(TEMPORARY_THREAD_MARKER) &&
         (candidate.conversationId?.toLowerCase() === identity || threadIdentity(candidate.threadKey!) === identity) &&
         candidate.workStartedAt != null &&
         candidate.workStartRevision != null,
     );
-  const titleCandidate = candidates.find((candidate) => normalizedTitle(candidate.title));
+  const titleCandidate = candidates.find((candidate) => hasVisibleTitle(candidate.title));
   return {
     ...owner,
-    host: routedOwner,
-    ownedByHost: sessionOwner ? true : owner.ownedByHost,
-    title: normalizedTitle(owner.title) ? owner.title : (titleCandidate?.title ?? null),
+    ownedByHost: session ? true : owner.ownedByHost,
+    title: hasVisibleTitle(owner.title) ? owner.title : (titleCandidate?.title ?? null),
     status,
-    selected: statusCandidates.some((candidate) => candidate.selected),
-    contextUsedPercent: sessionOwner?.session.contextUsedPercent ?? contextCandidate?.contextUsedPercent,
+    selected: candidates.some((candidate) => candidate.selected),
+    contextUsedPercent: session?.contextUsedPercent ?? contextCandidate?.contextUsedPercent,
     workStartedAt: workStartOwner?.workStartedAt,
     workStartRevision: workStartOwner?.workStartRevision,
-    // Local session ownership supplies activity independently of renderer selection.
-    activityAt: Math.max(
-      sessionOwner?.session.activityAt ?? 0,
-      ...recencyCandidates.map((candidate) => candidate.activityAt ?? 0),
-    ),
+    activityAt: Math.max(session?.activityAt ?? 0, ...recencyCandidates.map((candidate) => candidate.activityAt ?? 0)),
     observedAt: newestObservation,
   };
 }
 
-function sessionOwnerIndex(input: HostSnapshot): Map<string, SessionOwner> {
-  const owners = new Map<string, SessionOwner>();
+function sessionOwnerIndex(input: HostSnapshot): Map<string, HostSessionPresence> {
+  const owners = new Map<string, HostSessionPresence>();
   for (const session of input.snapshot.hostSessions ?? []) {
     const identity = threadIdentity(session.threadId);
     const prior = owners.get(identity);
-    if (!prior || session.activityAt > prior.session.activityAt) owners.set(identity, { input, session });
+    if (!prior || session.activityAt > prior.activityAt) owners.set(identity, session);
   }
   return owners;
-}
-
-function compareActivity(left: RoutedAgentSlot, right: RoutedAgentSlot): number {
-  if (left.selected !== right.selected) return left.selected ? -1 : 1;
-  const status = hostStatusPriority(right.status) - hostStatusPriority(left.status);
-  if (status) return status;
-  return (right.activityAt ?? 0) - (left.activityAt ?? 0) || left.sourceSlot - right.sourceSlot;
 }
 
 function hostStatusPriority(status: string): number {
@@ -281,7 +277,10 @@ function derivedConversationIdentity(threadKey: string | null): { conversationId
   return BARE_UUID.test(identity) ? { conversationId: identity } : {};
 }
 
-function normalizedTitle(title: string | null | undefined): string | null {
-  const value = title?.trim().toLocaleLowerCase();
-  return value ? value : null;
+function catalogIdentity(hostId: string, threadKey: string, conversationId?: string): string {
+  return conversationId?.toLowerCase() ?? `${hostId}:exact:${threadKey.toLowerCase()}`;
+}
+
+function hasVisibleTitle(title: string | null | undefined): boolean {
+  return Boolean(title?.trim());
 }

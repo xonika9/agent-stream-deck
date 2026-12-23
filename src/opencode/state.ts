@@ -58,8 +58,8 @@ export class OpenCodeTaskState {
         task.label = `OpenCode ${binding.ordinal}`;
       }
     }
-    this.pruneLabels();
-    this.pruneTerminalBindings();
+    pruneByLastSeen(this.labels);
+    pruneByLastSeen(this.terminalBindings);
   }
 
   project(
@@ -111,7 +111,6 @@ export class OpenCodeTaskState {
           sessionId: root.id,
           status: root.outcome === "failed" ? "error" : "complete",
           terminalAt: binding.localAt,
-          viewedAt: root.time.viewed === undefined ? undefined : normalizeTime(root.time.viewed, now),
         };
       }
       if (!task) continue;
@@ -129,24 +128,13 @@ export class OpenCodeTaskState {
       tasks: candidates.slice(0, MAX_ROOTS),
     };
   }
+}
 
-  private pruneTerminalBindings(): void {
-    const maximumBindings = MAX_CONNECTIONS * MAX_SESSIONS;
-    if (this.terminalBindings.size <= maximumBindings) return;
-    const oldest = [...this.terminalBindings.entries()].sort(
-      (left, right) => left[1].lastSeenAt - right[1].lastSeenAt || left[0].localeCompare(right[0]),
-    );
-    for (const [identity] of oldest.slice(0, this.terminalBindings.size - maximumBindings)) {
-      this.terminalBindings.delete(identity);
-    }
-  }
-
-  private pruneLabels(): void {
-    const maximumLabels = MAX_CONNECTIONS * MAX_SESSIONS;
-    if (this.labels.size <= maximumLabels) return;
-    const oldest = [...this.labels.entries()].sort(
-      (left, right) => left[1].lastSeenAt - right[1].lastSeenAt || left[0].localeCompare(right[0]),
-    );
-    for (const [identity] of oldest.slice(0, this.labels.size - maximumLabels)) this.labels.delete(identity);
-  }
+function pruneByLastSeen<T extends { lastSeenAt: number }>(entries: Map<string, T>): void {
+  const maximum = MAX_CONNECTIONS * MAX_SESSIONS;
+  if (entries.size <= maximum) return;
+  const oldest = [...entries.entries()].sort(
+    (left, right) => left[1].lastSeenAt - right[1].lastSeenAt || left[0].localeCompare(right[0]),
+  );
+  for (const [identity] of oldest.slice(0, entries.size - maximum)) entries.delete(identity);
 }

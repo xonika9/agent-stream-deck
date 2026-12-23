@@ -87,35 +87,6 @@ test("clean tree with passing stubs reports pass with one row per check", async 
   }
 });
 
-test("a failing stub keeps the other rows and reports fail", async () => {
-  const repo = await initRepo();
-  const output = join(await mkdtemp(join(tmpdir(), "deck-acceptance-out-")), "result.json");
-  try {
-    const seen: string[] = [];
-    const { report } = await runStageAcceptance({
-      repoRoot: repo,
-      outputPath: output,
-      runCheck: async (check) => {
-        seen.push(check.name);
-        return { exitCode: check.name === "lint" ? 1 : 0 };
-      },
-    });
-    assert.equal(report.result, "fail");
-    assert.equal(report.checks.length, ACCEPTANCE_CHECKS.length);
-    assert.deepEqual(
-      seen,
-      ACCEPTANCE_CHECKS.map((check) => check.name),
-    );
-    const lint = report.checks.find((row) => row.name === "lint");
-    assert.equal(lint?.status, "fail");
-    assert.equal(lint?.exitCode, 1);
-    assert.ok(report.checks.filter((row) => row.name !== "lint").every((row) => row.status === "pass"));
-  } finally {
-    await rm(repo, { recursive: true, force: true });
-    await rm(join(output, ".."), { recursive: true, force: true }).catch(() => {});
-  }
-});
-
 test("an export failure is rejected with skipped rows and no check runs", async () => {
   const repo = await initRepo();
   const output = join(await mkdtemp(join(tmpdir(), "deck-acceptance-out-")), "result.json");
@@ -150,10 +121,12 @@ test("a throwing check fails with a null exit code and a non-zero exit carries i
   const repo = await initRepo();
   const output = join(await mkdtemp(join(tmpdir(), "deck-acceptance-out-")), "result.json");
   try {
+    const seen: string[] = [];
     const { report } = await runStageAcceptance({
       repoRoot: repo,
       outputPath: output,
       runCheck: async (check) => {
+        seen.push(check.name);
         if (check.name === "test") throw new Error("runner boom");
         if (check.name === "lint") return { exitCode: 1, outputTail: "lint tail" };
         return { exitCode: 0 };
@@ -161,6 +134,10 @@ test("a throwing check fails with a null exit code and a non-zero exit carries i
     });
     assert.equal(report.result, "fail");
     assert.equal(report.checks.length, ACCEPTANCE_CHECKS.length);
+    assert.deepEqual(
+      seen,
+      ACCEPTANCE_CHECKS.map((check) => check.name),
+    );
     const thrown = report.checks.find((row) => row.name === "test");
     assert.equal(thrown?.status, "fail");
     assert.equal(thrown?.exitCode, null);

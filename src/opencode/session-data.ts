@@ -97,6 +97,7 @@ export function sanitizeDisplayTitle(value: unknown): string | undefined {
     .replace(/\s+/gu, " ")
     .trim();
   if (!cleaned) return;
+  if (cleaned.length <= 120 && Buffer.byteLength(cleaned, "utf8") <= 256) return cleaned;
   const characters: string[] = [];
   let bytes = 0;
   for (const character of cleaned) {

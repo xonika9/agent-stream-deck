@@ -63,14 +63,17 @@ test("T3 connector requests only read access, saves a protected token, and never
       join(home, ".t3", "userdata", "server-runtime.json"),
       JSON.stringify({ version: 1, origin, pid: process.pid }),
     );
-    // Only the pre-rename directory exists: connect must keep using it until the launcher moves it.
-    const privateRoot = join(home, "Library", "Application Support", "CodexDeck");
-    await mkdir(privateRoot, { recursive: true });
+    const legacyPrivateRoot = join(home, "Library", "Application Support", "CodexDeck");
+    await mkdir(legacyPrivateRoot, { recursive: true });
     const remote = { host: "fixture-host", environmentId: "fixture-environment", token: "remote-fixture" };
     const preserved = { future: { nested: { enabled: true } }, sibling: "keep" };
-    await writeFile(join(privateRoot, "t3code.json"), JSON.stringify({ sshConnections: [remote], ...preserved }), {
-      mode: 0o600,
-    });
+    await writeFile(
+      join(legacyPrivateRoot, "t3code.json"),
+      JSON.stringify({ sshConnections: [remote], ...preserved }),
+      {
+        mode: 0o600,
+      },
+    );
     const result = await run(JSON.stringify({ credential: "pairing-fixture" }));
     assert.equal(result.code, 0, result.output);
     assert.match(result.output, /T3 Code connected/u);
@@ -312,9 +315,7 @@ if (process.env.T3_FAKE_UID) process.getuid = () => Number(process.env.T3_FAKE_U
   const server = createServer(async (request, response) => {
     requests++;
     if (request.url === "/oauth/token") {
-      for await (const _chunk of request) {
-        // Drain the token exchange form body.
-      }
+      await request.toArray();
       response.setHeader("content-type", "application/json");
       response.end(
         JSON.stringify({ token_type: "Bearer", scope: "orchestration:read", access_token: "access-fixture" }),
@@ -391,10 +392,11 @@ if (process.env.T3_FAKE_UID) process.getuid = () => Number(process.env.T3_FAKE_U
     execFileSync("/usr/bin/mkfifo", [runtimePath]);
     await rejectsBeforeIO();
 
+    const removeLockLeftByMismatchedUid = () =>
+      rm(join(home, "Library", "Application Support", "AgentDeck", "t3code-connect.lock"), { force: true });
     await writeRuntime({ version: 1, origin, pid: process.pid });
     await rejectsBeforeIO(realUid === 0 ? 1 : realUid + 1);
-    // Clear the lock file left because the mocked UID prevented lock cleanup from matching real file ownership.
-    await rm(join(home, "Library", "Application Support", "AgentDeck", "t3code-connect.lock"), { force: true });
+    await removeLockLeftByMismatchedUid();
 
     for (const pid of [0, -1, true, "123", 1.5, 2_147_483_648]) {
       await writeRuntime({ version: 1, origin, pid });

@@ -1,6 +1,5 @@
 // Runs inside the SSH host next to the shell reader. `server.getConfig` is only served over the T3
 // WebSocket RPC, so this is a minimal stdlib WebSocket client bound to the runtime's loopback origin.
-// Only usage-limit fields leave the host: no account fingerprints, messages, or other provider state.
 export const REMOTE_USAGE_READER = String.raw`
 import base64, signal, socket, struct
 def usage_number(value):
@@ -43,12 +42,14 @@ def read_usage_config(token):
   key = base64.b64encode(os.urandom(16)).decode()
   path = "/ws?" + urllib.parse.urlencode({"orchestrationProtocol": "2", "wsTicket": ticket})
   connection.sendall(("GET " + path + " HTTP/1.1\r\nHost: " + url.netloc + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-  buffer = b""
+  buffer = bytearray()
   while b"\r\n\r\n" not in buffer:
    chunk = connection.recv(4096)
    if not chunk or len(buffer) > 16384: raise ValueError("handshake")
-   buffer += chunk
-  head, buffer = buffer.split(b"\r\n\r\n", 1)
+   buffer.extend(chunk)
+  sep = buffer.index(b"\r\n\r\n")
+  head = bytes(buffer[:sep])
+  del buffer[:sep + 4]
   if not head.startswith(b"HTTP/1.1 101"): raise ValueError("handshake")
   def send(data, opcode=1):
    payload = data if isinstance(data, bytes) else data.encode()
@@ -58,15 +59,15 @@ def read_usage_config(token):
    header = bytes([first, 0x80 | size]) if size < 126 else bytes([first, 0x80 | 126]) + struct.pack(">H", size)
    connection.sendall(header + mask + bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload)))
   def take(size):
-   nonlocal buffer
    while len(buffer) < size:
     chunk = connection.recv(65536)
     if not chunk: raise ValueError("closed")
-    buffer += chunk
-   value, buffer = buffer[:size], buffer[size:]
+    buffer.extend(chunk)
+   value = bytes(buffer[:size])
+   del buffer[:size]
    return value
   send(json.dumps({"_tag": "Request", "id": "1", "tag": "server.getConfig", "payload": {}, "headers": []}))
-  message = b""
+  message = bytearray()
   while True:
    first, second = take(2)
    if second & 0x80: raise ValueError("masked")
@@ -84,9 +85,10 @@ def read_usage_config(token):
     take(size)
     continue
    if len(message) + size > ${8 * 1024 * 1024}: raise ValueError("size")
-   message += take(size)
+   message.extend(take(size))
    if not first & 0x80: continue
-   frame, message = json.loads(message), b""
+   frame = json.loads(message)
+   message.clear()
    if not isinstance(frame, dict): continue
    if frame.get("_tag") == "Ping":
     send('{"_tag":"Pong"}')

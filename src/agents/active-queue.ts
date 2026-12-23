@@ -32,7 +32,6 @@ const WORKING_STATUSES = new Set(["working", "thinking"]);
 const GROUP_ORDER: Record<QueueGroup, number> = { attention: 0, completion: 1, working: 2 };
 const RANK_RETENTION_MS = 24 * 60 * 60 * 1_000;
 
-/** Queue-local, process-memory ranks for one enabled Active queue epoch. */
 export class ActiveQueueRankIndex {
   private readonly records = new Map<string, RankRecord>();
   private nextFirstSeenOrdinal = 0;
@@ -81,7 +80,6 @@ export class ActiveQueueRankIndex {
         if (record.trustedOwner == null) {
           trustedEvents.push({ identity, slot, ...trusted, firstKnown: true });
         } else if (record.trustedOwner !== slot.host.hostId) {
-          // Ownership handoff is a baseline, not a new work event.
           record.trustedOwner = slot.host.hostId;
           record.trustedRevision = trusted.revision;
         } else if (record.trustedRevision == null || trusted.revision > record.trustedRevision) {
@@ -105,15 +103,7 @@ export class ActiveQueueRankIndex {
       const record = this.records.get(item.identity)!;
       if (item.firstKnown && record.trustedRank != null) continue;
 
-      // The epoch seed keeps timestamp order at rank zero. Later first-known starts
-      // advance only when they are newer than every trusted event already observed.
-      if (
-        !this.observed ||
-        (item.firstKnown && (priorTrustedMaximum == null || item.startedAt > priorTrustedMaximum))
-      ) {
-        if (!this.observed) record.trustedRank = 0;
-        else frontEvents.push(item);
-      } else if (!item.firstKnown) {
+      if (this.observed && (!item.firstKnown || priorTrustedMaximum == null || item.startedAt > priorTrustedMaximum)) {
         frontEvents.push(item);
       } else {
         record.trustedRank = 0;
@@ -127,8 +117,6 @@ export class ActiveQueueRankIndex {
       }
     }
 
-    // Assign oldest first so the decreasing ranks put the newest event first.
-    // Reverse identity ties make the final ascending identity order stable.
     frontEvents.sort((left, right) => left.startedAt - right.startedAt || compareText(right.identity, left.identity));
     for (const item of frontEvents) {
       this.records.get(item.identity)!.trustedRank = this.nextTrustedFront--;
@@ -168,7 +156,6 @@ export function projectActiveQueue(
   rankIndex = new ActiveQueueRankIndex(),
   now = Date.now(),
 ): RoutedAgentSlot[] {
-  // Observe the full routed catalog before filtering and the six-item projection.
   rankIndex.observe(routedSlots, now);
   const sessionsByHost = new Map(inputs.map((input) => [input.host.hostId, input.snapshot.hostSessions ?? []]));
   let sessionActivityByHost: Map<string, Map<string, number>> | undefined;

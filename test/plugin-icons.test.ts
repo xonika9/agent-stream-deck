@@ -179,7 +179,6 @@ test("edited drawing code executes fresh code in the same helper process", async
   await ensurePluginIcons(root);
   const generator = resolve(root, "scripts/generate-plugin-icons.mjs");
   const source = await readFile(generator, "utf8");
-  // Change an actual drawing input in the temporary executed module.
   await writeFile(generator, source.replace("let red = 45", "let red = 46"));
   await ensurePluginIcons(root);
   const image = await readFile(resolve(root, "static/imgs/plugin-icon.png"));
@@ -187,6 +186,19 @@ test("edited drawing code executes fresh code in the same helper process", async
   await writeFile(generator, source);
   await ensurePluginIcons(root);
   await assertImages(root);
+});
+
+test("generator modified while running does not stamp a cache marker", async (t) => {
+  const root = await fixture(t);
+  const generator = resolve(root, "scripts/generate-plugin-icons.mjs");
+  const source = await readFile(generator, "utf8");
+  await writeFile(
+    generator,
+    `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(generator)}, "\\n");\n${source}`,
+  );
+  await ensurePluginIcons(root);
+  await assertImages(root);
+  await assert.rejects(stat(resolve(root, "dist/.plugin-icons-cache.json")), { code: "ENOENT" });
 });
 
 test("mandatory partial image write failure propagates without a valid marker", async (t) => {

@@ -162,11 +162,7 @@ export class CodexSessionOwnershipIndex {
           const sessionId = sessionIdFromRolloutFilename(entry.name);
           if (!sessionId) continue;
           next.add(sessionId);
-          const parentPath =
-            (entry as typeof entry & { parentPath?: string; path?: string }).parentPath ??
-            (entry as typeof entry & { path?: string }).path;
-          if (!parentPath) continue;
-          sessionFiles.push({ threadId: sessionId, path: join(parentPath, entry.name) });
+          sessionFiles.push({ threadId: sessionId, path: join(entry.parentPath, entry.name) });
         }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
@@ -212,8 +208,6 @@ export class CodexSessionOwnershipIndex {
           const parsed = cached?.signature === signature ? cached : await readRecentSessionStatus(path);
           if (parsed) {
             recentStatus = parsed.status;
-            // Cache only a complete successful read of the file observed by
-            // this scan. Replacement, truncation and writes invalidate it.
             if (parsed.signature === signature && nextParsedStatuses.size < MAX_CACHED_SESSION_STATUSES) {
               nextParsedStatuses.set(path, parsed);
             }
@@ -289,8 +283,6 @@ function sessionFileSignature(info: Stats): string {
 const EVENT_RECORD_MARKER = Buffer.from('"event_msg"');
 const RESPONSE_RECORD_MARKER = Buffer.from('"response_item"');
 const USER_MESSAGE_MARKER = Buffer.from('"user_message"');
-// Match the quoted token_count value so the prefilter ignores JSON spacing
-// around the colon; structural parsing below still validates the event.
 const TOKEN_COUNT_MARKER = Buffer.from('"token_count"');
 const STATE_RECORD_MARKERS = [EVENT_RECORD_MARKER, RESPONSE_RECORD_MARKER];
 
@@ -308,35 +300,34 @@ type SessionTailState = {
   workStartRevision?: number;
 };
 
-/**
- * Locates the line containing the last occurrence of any marker at or after
- * `minimumStart` and before `position`. Scanning the tail from its end finds
- * the last state-bearing record after decoding a handful of lines instead of
- * the whole bounded window.
- */
-function previousMarkedLine(
+function createMarkedLineScanner(
   buffer: Buffer,
   markers: readonly Buffer[],
-  position: number,
   minimumStart: number,
-): SessionTailLine | null {
-  if (position <= minimumStart) return null;
-  let markerAt = -1;
-  for (const marker of markers) {
-    const found = buffer.lastIndexOf(marker, position - 1);
-    if (found > markerAt) markerAt = found;
-  }
-  if (markerAt < minimumStart) return null;
-  const start = markerAt === 0 ? 0 : buffer.lastIndexOf(0x0a, markerAt - 1) + 1;
-  const newline = buffer.indexOf(0x0a, markerAt);
-  return { start, end: newline < 0 ? buffer.length : newline };
+): (position: number) => SessionTailLine | null {
+  const lastFound = new Array<number>(markers.length).fill(Number.POSITIVE_INFINITY);
+  return (position: number): SessionTailLine | null => {
+    if (position <= minimumStart) return null;
+    let markerAt = -1;
+    for (let index = 0; index < markers.length; index++) {
+      let found = lastFound[index]!;
+      if (found >= position) {
+        found = buffer.lastIndexOf(markers[index]!, position - 1);
+        lastFound[index] = found;
+      }
+      if (found > markerAt) markerAt = found;
+    }
+    if (markerAt < minimumStart) return null;
+    const start = markerAt === 0 ? 0 : buffer.lastIndexOf(0x0a, markerAt - 1) + 1;
+    const newline = buffer.indexOf(0x0a, markerAt);
+    return { start, end: newline < 0 ? buffer.length : newline };
+  };
 }
 
 function parseTailLine(buffer: Buffer, line: SessionTailLine): SessionTailEvent | null {
   try {
     return JSON.parse(buffer.toString("utf8", line.start, line.end)) as SessionTailEvent;
   } catch {
-    /* Ignore a truncated or malformed JSONL record. */
     return null;
   }
 }
@@ -372,29 +363,20 @@ function classifyTailLine(event: SessionTailEvent | null, line: SessionTailLine,
   return {};
 }
 
-/**
- * A bounded tail that starts after the beginning of the file can begin in the
- * middle of a record. Only bytes after its first newline are confirmed record
- * starts; without that newline the tail has no trustworthy record boundary.
- */
 function firstCompleteRecordStart(buffer: Buffer, baseOffset: number): number {
   if (baseOffset === 0) return 0;
   const newline = buffer.indexOf(0x0a);
   return newline < 0 ? buffer.length : newline + 1;
 }
 
-/**
- * The last state-bearing record decides the lifecycle; an unreadable timestamp
- * does not erase an earlier readable activity time. The latest user_message
- * keeps its byte offset as the work-start revision.
- */
 function readTailSessionState(buffer: Buffer, baseOffset: number, minimumStart: number): SessionTailState {
+  const nextStateLine = createMarkedLineScanner(buffer, STATE_RECORD_MARKERS, minimumStart);
   let lifecycle: SessionTailState["lifecycle"];
   let completionRevision: number | undefined;
   let activityAt: number | undefined;
   let stateStart = minimumStart;
   for (let position = buffer.length; lifecycle === undefined; ) {
-    const line = previousMarkedLine(buffer, STATE_RECORD_MARKERS, position, minimumStart);
+    const line = nextStateLine(position);
     if (!line) break;
     position = line.start;
     stateStart = line.start;
@@ -406,7 +388,7 @@ function readTailSessionState(buffer: Buffer, baseOffset: number, minimumStart: 
   }
   if ((lifecycle === "working" || lifecycle === "complete") && activityAt == null) {
     for (let position = stateStart; ; ) {
-      const line = previousMarkedLine(buffer, STATE_RECORD_MARKERS, position, minimumStart);
+      const line = nextStateLine(position);
       if (!line) break;
       position = line.start;
       const state = classifyTailLine(parseTailLine(buffer, line), line, baseOffset);
@@ -416,10 +398,11 @@ function readTailSessionState(buffer: Buffer, baseOffset: number, minimumStart: 
       }
     }
   }
+  const nextUserMessageLine = createMarkedLineScanner(buffer, [USER_MESSAGE_MARKER], minimumStart);
   let workStartedAt: number | undefined;
   let workStartRevision: number | undefined;
   for (let position = buffer.length; ; ) {
-    const line = previousMarkedLine(buffer, [USER_MESSAGE_MARKER], position, minimumStart);
+    const line = nextUserMessageLine(position);
     if (!line) break;
     position = line.start;
     const state = classifyTailLine(parseTailLine(buffer, line), line, baseOffset);
@@ -450,8 +433,6 @@ async function readRecentSessionStatus(path: string): Promise<CachedSessionStatu
       );
       const contextUsedPercent = readContextUsedPercent(data, minimumStart);
       const workStart = workStartedAt != null && workStartRevision != null ? { workStartedAt, workStartRevision } : {};
-      // A short read can race a truncation. Preserve the current result but
-      // force another read next time rather than retaining the partial tail.
       const signature = bytesRead === length ? sessionFileSignature(info) : "";
       if (lifecycle === "working")
         return {
@@ -530,8 +511,9 @@ function reconcileOwnedStatus(nativeStatus: string, sessionStatus: HostSessionPr
 }
 
 function readContextUsedPercent(buffer: Buffer, minimumStart: number): number | null {
+  const nextTokenCountLine = createMarkedLineScanner(buffer, [TOKEN_COUNT_MARKER], minimumStart);
   for (let position = buffer.length; ; ) {
-    const line = previousMarkedLine(buffer, [TOKEN_COUNT_MARKER], position, minimumStart);
+    const line = nextTokenCountLine(position);
     if (!line) return null;
     position = line.start;
     try {
@@ -556,8 +538,6 @@ function readContextUsedPercent(buffer: Buffer, minimumStart: number): number | 
       ) {
         return Math.max(0, Math.min(100, Math.round((total / window) * 100)));
       }
-    } catch {
-      /* Ignore a truncated first or last JSONL record. */
-    }
+    } catch {}
   }
 }

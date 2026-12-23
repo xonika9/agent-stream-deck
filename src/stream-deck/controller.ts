@@ -1,13 +1,10 @@
 import streamDeck, { type KeyAction } from "@elgato/streamdeck";
-import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
-import { agentDeckStateRoot } from "../runtime/paths.js";
 import { ActiveQueueRankIndex, projectActiveQueue } from "#agents";
 import type { CodexSource } from "#codex";
 import { readCodexBarUsage } from "#usage";
 import type { OfficialKeycapId } from "#codex";
 import { LocalActivityIndex } from "#agents";
+import { readLocalKeycapSvg } from "./local-keycap.js";
 import {
   renderAgentBlackKey,
   renderAgentKey,
@@ -27,6 +24,7 @@ import { visualStatusFromMicro } from "#agents";
 import { parseTaskSources, selectTaskCandidates, taskSourcesEqual, usesActiveQueue } from "#agents";
 import type {
   HostHealth,
+  HostHealthState,
   MicroActionSlot,
   MicroDirection,
   MicroSnapshot,
@@ -42,7 +40,6 @@ import type {
 import {
   isT3UsageSource,
   selectAccountUsage,
-  selectUsageBarWindow,
   selectUsageWindow,
   usageLabel,
   usageTheme,
@@ -52,50 +49,17 @@ import {
 
 export type FixedIconSource = { kind: "local"; keycapId: string } | { kind: "builtin"; name: BuiltinIconName };
 
-const LOCAL_ICON_MAX_BYTES = 256 * 1024;
-const LOCAL_ICON_ID = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
-const READ_CHUNK_BYTES = 64 * 1024;
-
-async function readLocalKeycapSvg(keycapId: string): Promise<string | null> {
-  if (!LOCAL_ICON_ID.test(keycapId)) return null;
-  const iconRoot = join(agentDeckStateRoot(), "icons");
-  const root = await realpath(iconRoot);
-  const path = join(iconRoot, `${keycapId}.svg`);
-  const entry = await lstat(path);
-  if (!entry.isFile() || entry.isSymbolicLink() || entry.size > LOCAL_ICON_MAX_BYTES) return null;
-  const resolved = await realpath(path);
-  const inside = relative(root, resolved);
-  if (!inside || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return null;
-  const noFollow = "O_NOFOLLOW" in constants ? constants.O_NOFOLLOW : 0;
-  const nonBlocking = "O_NONBLOCK" in constants ? constants.O_NONBLOCK : 0;
-  const handle = await open(path, constants.O_RDONLY | noFollow | nonBlocking);
-  try {
-    const before = await handle.stat();
-    if (!before.isFile() || before.size > LOCAL_ICON_MAX_BYTES || before.dev !== entry.dev || before.ino !== entry.ino)
-      return null;
-    const chunks: Buffer[] = [];
-    let total = 0;
-    while (total < LOCAL_ICON_MAX_BYTES) {
-      const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, LOCAL_ICON_MAX_BYTES - total));
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-      chunks.push(chunk.subarray(0, bytesRead));
-    }
-    const after = await handle.stat();
-    if (!after.isFile() || after.size > LOCAL_ICON_MAX_BYTES || after.dev !== entry.dev || after.ino !== entry.ino)
-      return null;
-    return Buffer.concat(chunks, total).toString("utf8");
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-}
+const UNAVAILABLE_TITLES: Record<HostHealthState, string> = {
+  ready: "Not assigned",
+  degraded: "Signals uncertain",
+  offline: "Host offline",
+  connecting: "Connecting",
+};
 
 type FixedIconRegistration = { action: KeyAction<{}>; source: FixedIconSource };
 type AgentRegistration = { action: KeyAction<{}>; slot: number };
 type MicroActionRegistration = { action: KeyAction<{}>; slot: MicroActionSlot };
-type UsageLimitRegistration = { action: KeyAction<{}>; settings: UsageKeySettings };
-type UsageOverviewRegistration = { action: KeyAction<{}>; settings: UsageKeySettings };
+type UsageRegistration = { action: KeyAction<{}>; settings: UsageKeySettings };
 type ActionIdentity = { id: string };
 type DisplayState = {
   action: KeyAction<{}>;
@@ -103,8 +67,7 @@ type DisplayState = {
   revision: number;
   cleared: boolean;
   image?: string;
-  /** Last agent route delivered to this registration; `null` is an explicit empty slot. */
-  route?: RoutedAgentSlot | null;
+  deliveredRoute?: RoutedAgentSlot | null;
 };
 type AgentPress = { assignment?: RoutedAgentSlot; down: Promise<void>; abort: AbortController; failed: boolean };
 type AgentButton = { press?: AgentPress; active: Set<AgentPress>; tail?: Promise<void> };
@@ -120,10 +83,10 @@ type DeckControllerDependencies = {
   codex: CodexSource;
   openCode: OpenCodeSource;
   t3Code: T3CodeSource;
-  t3Usage?: T3UsageSource;
+  t3Usage?: T3UsageClient;
 };
 
-type T3UsageSource = {
+type T3UsageClient = {
   snapshots: T3UsageSnapshots;
   stale?: T3UsageStale;
   health: HostHealth;
@@ -145,8 +108,8 @@ export class DeckController {
   private nextDisplayPass?: DisplayPass;
   private titleListener?: ReturnType<typeof streamDeck.actions.onTitleParametersDidChange>;
   private readonly hostToggleActions = new Map<string, KeyAction<{}>>();
-  private readonly usageLimitActions = new Map<string, UsageLimitRegistration>();
-  private readonly usageOverviewActions = new Map<string, UsageOverviewRegistration>();
+  private readonly usageLimitActions = new Map<string, UsageRegistration>();
+  private readonly usageOverviewActions = new Map<string, UsageRegistration>();
   private readonly rateLimitResetActions = new Map<string, KeyAction<{}>>();
   private readonly activityIndex = new LocalActivityIndex();
   private readonly activeQueueRankIndex = new ActiveQueueRankIndex();
@@ -191,14 +154,15 @@ export class DeckController {
     return this.sources.t3Code;
   }
 
-  private get t3Usage(): T3UsageSource | undefined {
+  private get t3Usage(): T3UsageClient | undefined {
     return this.sources.t3Usage;
   }
 
-  async start(): Promise<void> {
-    const generation = ++this.displayGeneration;
+  private resetLifecycle(): void {
     if (this.poll) clearTimeout(this.poll);
     if (this.animation) clearTimeout(this.animation);
+    this.poll = undefined;
+    this.animation = undefined;
     this.refreshInFlight = undefined;
     this.quotaInFlight = undefined;
     this.t3UsageInFlight = undefined;
@@ -206,14 +170,21 @@ export class DeckController {
     this.codexStartInFlight = undefined;
     this.codexStartRetryAt = 0;
     this.displayStates.clear();
-    this.stopped = false;
     for (const unsubscribe of this.sourceUnsubscribes) unsubscribe();
+    this.sourceUnsubscribes = [];
+    this.titleListener?.dispose();
+    this.titleListener = undefined;
+  }
+
+  async start(): Promise<void> {
+    const generation = ++this.displayGeneration;
+    this.resetLifecycle();
+    this.stopped = false;
     this.sourceUnsubscribes = [this.openCode, this.t3Code].map((source) =>
       source.subscribe(() => {
         if (this.isCurrentGeneration(generation)) this.requestProjection();
       }),
     );
-    this.titleListener?.dispose();
     this.titleListener = streamDeck.actions.onTitleParametersDidChange((event) => {
       if (!event.payload.title) return;
       const state = this.displayStates.get(event.action.id);
@@ -262,19 +233,7 @@ export class DeckController {
     this.stopped = true;
     this.displayGeneration++;
     for (const listener of this.stopListeners) listener();
-    this.titleListener?.dispose();
-    this.titleListener = undefined;
-    this.displayStates.clear();
-    for (const unsubscribe of this.sourceUnsubscribes) unsubscribe();
-    this.sourceUnsubscribes = [];
-    this.codexStarted = false;
-    this.codexStartInFlight = undefined;
-    this.codexStartRetryAt = 0;
-    this.refreshInFlight = undefined;
-    this.quotaInFlight = undefined;
-    this.t3UsageInFlight = undefined;
-    if (this.poll) clearInterval(this.poll);
-    if (this.animation) clearInterval(this.animation);
+    this.resetLifecycle();
     for (const button of this.agentButtons.values()) for (const press of button.active) press.abort.abort();
     this.agentButtons.clear();
     this.codex.stop();
@@ -349,18 +308,25 @@ export class DeckController {
     this.unregister(action, this.hostToggleActions);
   }
 
-  registerUsageLimit(action: KeyAction<{}>, settings: UsageKeySettings): void {
-    this.resetDisplayState(action);
-    this.usageLimitActions.set(action.id, { action, settings });
+  private setUsageRegistration(
+    registrations: Map<string, UsageRegistration>,
+    label: string,
+    action: KeyAction<{}>,
+    settings: UsageKeySettings,
+    forceReset: boolean,
+  ): void {
+    if (forceReset || registrations.get(action.id)?.action !== action) this.resetDisplayState(action);
+    registrations.set(action.id, { action, settings });
     this.refreshT3Usage();
-    this.renderUsageAction("Usage limit", action);
+    this.renderUsageAction(label, action);
+  }
+
+  registerUsageLimit(action: KeyAction<{}>, settings: UsageKeySettings): void {
+    this.setUsageRegistration(this.usageLimitActions, "Usage limit", action, settings, true);
   }
 
   updateUsageLimitSettings(action: KeyAction<{}>, settings: UsageKeySettings): void {
-    if (this.usageLimitActions.get(action.id)?.action !== action) this.resetDisplayState(action);
-    this.usageLimitActions.set(action.id, { action, settings });
-    this.refreshT3Usage();
-    this.renderUsageAction("Usage limit", action);
+    this.setUsageRegistration(this.usageLimitActions, "Usage limit", action, settings, false);
   }
 
   unregisterUsageLimit(action: ActionIdentity): void {
@@ -368,17 +334,11 @@ export class DeckController {
   }
 
   registerUsageOverview(action: KeyAction<{}>, settings: UsageKeySettings): void {
-    this.resetDisplayState(action);
-    this.usageOverviewActions.set(action.id, { action, settings });
-    this.refreshT3Usage();
-    this.renderUsageAction("Usage overview", action);
+    this.setUsageRegistration(this.usageOverviewActions, "Usage overview", action, settings, true);
   }
 
   updateUsageOverviewSettings(action: KeyAction<{}>, settings: UsageKeySettings): void {
-    if (this.usageOverviewActions.get(action.id)?.action !== action) this.resetDisplayState(action);
-    this.usageOverviewActions.set(action.id, { action, settings });
-    this.refreshT3Usage();
-    this.renderUsageAction("Usage overview", action);
+    this.setUsageRegistration(this.usageOverviewActions, "Usage overview", action, settings, false);
   }
 
   unregisterUsageOverview(action: ActionIdentity): void {
@@ -436,7 +396,7 @@ export class DeckController {
     this.agentButtons.set(action.id, button);
     if (button.press) button.active.delete(button.press);
     const state = this.displayStates.get(action.id);
-    const route = state && state.generation === this.displayGeneration ? state.route : undefined;
+    const route = state && state.generation === this.displayGeneration ? state.deliveredRoute : undefined;
     const displayed = route !== undefined ? (route ?? undefined) : this.routedSlots[slot];
     const assignment = displayed && this.isAssignmentSourceEnabled(displayed) ? displayed : undefined;
     const emptyAllowed = this.effectiveActiveQueueEnabled();
@@ -445,11 +405,7 @@ export class DeckController {
     const down = this.enqueueAgent(action.id, button, async () => {
       if (abort.signal.aborted) return;
       const current = press.assignment;
-      if (!current) {
-        if (emptyAllowed) return;
-        throw new Error(`No Codex task is assigned to global agent slot ${slot + 1}.`);
-      }
-      if (!this.isAssignmentSourceEnabled(current)) {
+      if (!current || !this.isAssignmentSourceEnabled(current)) {
         press.assignment = undefined;
         if (emptyAllowed) return;
         throw new Error(`No Codex task is assigned to global agent slot ${slot + 1}.`);
@@ -563,12 +519,7 @@ export class DeckController {
   private refreshOwners(): void {
     if (this.stopped) return;
     const startGeneration = this.displayGeneration;
-    if (
-      !this.codexStarted &&
-      !this.codexStartInFlight &&
-      this.isCurrentGeneration(startGeneration) &&
-      Date.now() >= this.codexStartRetryAt
-    ) {
+    if (!this.codexStarted && !this.codexStartInFlight && Date.now() >= this.codexStartRetryAt) {
       void this.startCodex(startGeneration).catch((error) => {
         if (this.isCurrentGeneration(startGeneration))
           streamDeck.logger.error(`Codex initialization failed: ${String(error)}`);
@@ -683,7 +634,7 @@ export class DeckController {
       );
     }
 
-    const target = this.targetSnapshot();
+    const target = this.localSnapshot();
     const layout = JSON.stringify({ theme: target?.theme, slots: target?.layout.slots });
     if (layout !== this.lastLayoutSignature) {
       this.lastLayoutSignature = layout;
@@ -701,7 +652,6 @@ export class DeckController {
   private renderAll(animatedOnly = false): Promise<void> {
     this.desiredDisplayRevision++;
     if (!animatedOnly) this.displayNeedsAll = true;
-    // Input waits for the pass containing its revision, never for an endless animation drain.
     if (!this.nextDisplayPass) {
       let resolve!: () => void;
       let reject!: (error: unknown) => void;
@@ -796,17 +746,10 @@ export class DeckController {
       await this.setImage(action, renderAgentBlackKey(), undefined, null);
       return;
     }
-    const unavailableTitle =
-      health.state === "degraded"
-        ? "Signals uncertain"
-        : health.state === "offline"
-          ? "Host offline"
-          : health.state === "connecting"
-            ? "Connecting"
-            : "Not assigned";
-    const title = agent?.title ?? (agent?.threadKey && health.state === "ready" ? "New chat" : unavailableTitle);
+    const title =
+      agent?.title ?? (agent?.threadKey && health.state === "ready" ? "New chat" : UNAVAILABLE_TITLES[health.state]);
     const status = agent ? visualStatusFromMicro(agent.status) : "empty";
-    const theme = this.targetSnapshot()?.theme ?? this.codex.localSnapshot?.snapshot.theme ?? "light";
+    const theme = this.localSnapshot()?.theme ?? "light";
     const hostBadge = agent?.taskSource === "t3code" ? "T3" : agent?.taskSource === "opencode" ? "O" : undefined;
     await this.setImage(
       action,
@@ -840,7 +783,7 @@ export class DeckController {
 
   private async renderMicroAction({ action, slot }: MicroActionRegistration): Promise<void> {
     const state = this.displayState(action);
-    const snapshot = this.targetSnapshot();
+    const snapshot = this.localSnapshot();
     if (!snapshot) return;
     const keycapId = snapshot.layout.slots[slot]?.keycapId;
     if (!keycapId) {
@@ -853,7 +796,7 @@ export class DeckController {
 
   private async renderFixedAction(registration: FixedIconRegistration): Promise<void> {
     const state = this.displayState(registration.action);
-    const theme = this.targetSnapshot()?.theme ?? "dark";
+    const theme = this.localSnapshot()?.theme ?? "dark";
     const image =
       registration.source.kind === "builtin"
         ? renderBuiltinKeycap(registration.source.name, theme)
@@ -863,11 +806,11 @@ export class DeckController {
 
   private async renderHostToggle(action: KeyAction<{}>): Promise<void> {
     const label = (this.codex.localHost?.platform ?? process.platform) === "darwin" ? "MAC" : "WIN";
-    const theme = this.targetSnapshot()?.theme ?? "dark";
-    await this.setImage(action, renderHostTargetKey(label, this.targetHealth().state, theme));
+    const theme = this.localSnapshot()?.theme ?? "dark";
+    await this.setImage(action, renderHostTargetKey(label, this.localHealth().state, theme));
   }
 
-  private async renderUsageLimit({ action, settings }: UsageLimitRegistration): Promise<void> {
+  private async renderUsageLimit({ action, settings }: UsageRegistration): Promise<void> {
     const source = this.accountUsageSource(settings.source);
     const usage = source.usage;
     const window = selectUsageWindow(usage, settings.mode);
@@ -885,11 +828,11 @@ export class DeckController {
     );
   }
 
-  private async renderUsageOverview({ action, settings }: UsageOverviewRegistration): Promise<void> {
+  private async renderUsageOverview({ action, settings }: UsageRegistration): Promise<void> {
     const source = this.accountUsageSource(settings.source);
     const usage = source.usage;
-    const topWindow = selectUsageBarWindow(usage, settings.topWindow);
-    const bottomWindow = selectUsageBarWindow(usage, settings.bottomWindow);
+    const topWindow = selectUsageWindow(usage, settings.topWindow);
+    const bottomWindow = selectUsageWindow(usage, settings.bottomWindow);
     await this.setImage(
       action,
       renderUsageOverviewKey(
@@ -915,7 +858,7 @@ export class DeckController {
     );
   }
 
-  private targetHealth(): HostHealth {
+  private localHealth(): HostHealth {
     return this.codex.localHealth;
   }
 
@@ -928,12 +871,12 @@ export class DeckController {
 
   private selectedTaskHealth(): HostHealth {
     const selected: HostHealth[] = [
-      ...(this.taskSource.has("Codex") ? [this.targetHealth()] : []),
+      ...(this.taskSource.has("Codex") ? [this.localHealth()] : []),
       ...(this.taskSource.has("OpenCode") ? [this.openCode.openCodeHealth] : []),
       ...(this.taskSource.has("T3 Code") ? [this.t3Code.health] : []),
     ];
     if (selected.length === 1) return selected[0]!;
-    if (selected.length === 0) return this.targetHealth();
+    if (selected.length === 0) return this.localHealth();
     return (
       selected.find((item) => item.state === "ready") ??
       selected.find((item) => item.state === "degraded") ??
@@ -941,7 +884,7 @@ export class DeckController {
     );
   }
 
-  private targetSnapshot(): MicroSnapshot | undefined {
+  private localSnapshot(): MicroSnapshot | undefined {
     return this.codex.localSnapshot?.snapshot;
   }
 
@@ -953,7 +896,6 @@ export class DeckController {
           this.t3Usage?.stale?.[source] === true
             ? { state: "degraded", reason: "snapshot-stale", changedAt: health.changedAt }
             : health,
-        hostId: this.codex.localHost?.hostId,
         usage: this.t3Usage?.snapshots[source],
         theme: this.codex.localSnapshot?.snapshot.theme,
       };
@@ -1011,7 +953,7 @@ export class DeckController {
       if (!this.isCurrentDisplay(state)) return;
       state.image = image;
     }
-    if (route !== undefined) state.route = route;
+    if (route !== undefined) state.deliveredRoute = route;
   }
 
   private resetDisplayState(action: KeyAction<{}>): void {

@@ -4,20 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { deflateRawSync } from "node:zlib";
+import { crc32, deflateRawSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { OFFICIAL_KEYCAP_IDS } from "#codex";
 
 const auditScript = fileURLToPath(new URL("../scripts/audit-release.mjs", import.meta.url));
-
-function crc32(contents: Buffer): number {
-  let crc = 0xffffffff;
-  for (const byte of contents) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
 
 function buildZip(entries: Array<[string, string]>, comment = Buffer.alloc(0), method = 0): Buffer {
   const localParts: Buffer[] = [];
@@ -271,6 +262,38 @@ test("release audit handles deflated CRC integrity and rejects oversized input b
     assert.equal(oversized.status, 1);
     assert.match(oversized.stderr, /archive exceeds 536870912 bytes/);
     assert.ok(Number(oversized.stderr.match(/MAX_RSS=(\d+)/)?.[1]) < 128 * 1024, oversized.stderr);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("release audit rejects an archive that grows past the size cap after stat", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-growing-audit-"));
+  try {
+    const archive = join(root, "growing.zip");
+    await writeFile(archive, buildZip([["public.txt", "ok"]]));
+    const hook = join(root, "grow-hook.mjs");
+    await writeFile(
+      hook,
+      `import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+const maxArchiveBytes = 512 * 1024 * 1024;
+const realOpen = fsp.open;
+fsp.open = async (path, ...rest) => {
+  if (!String(path).endsWith("growing.zip")) return realOpen(path, ...rest);
+  return {
+    stat: async () => ({ size: maxArchiveBytes }),
+    read: async (_buffer, _offset, length) => ({ bytesRead: length }),
+    close: async () => {},
+  };
+};
+syncBuiltinESMExports();
+`,
+      "utf8",
+    );
+    const result = spawnSync(process.execPath, ["--import", hook, auditScript, archive], { encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /archive exceeds 536870912 bytes/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

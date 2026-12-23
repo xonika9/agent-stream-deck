@@ -576,6 +576,26 @@ test("T3 SSH setup preserves unrelated configuration and rejects non-object root
     assert.equal((await stat(configPath)).mode & 0o777, 0o600);
     assert.ok((await readFile(sshLog, "utf8")).trim().length > 0);
 
+    await writeFile(sshLog, "");
+    const reused = await run(["fixture-host"]);
+    assert.equal(reused.code, 0, reused.output);
+    const afterReuse = JSON.parse(await readFile(configPath, "utf8")) as {
+      sshConnections: Array<{ host: string; token: string }>;
+    };
+    assert.equal(
+      afterReuse.sshConnections.find((item) => item.host === "fixture-host")?.token,
+      "remote-fixture",
+      "saved SSH session is reused unless --replace is passed",
+    );
+    const reuseRequests = (await readFile(sshLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { pair?: boolean });
+    assert.equal(
+      reuseRequests.some((entry) => entry.pair === true),
+      false,
+    );
+
     for (const original of ["null", '[{"marker":"private-root-fixture"}]', '"private-root-fixture"']) {
       await writeFile(configPath, original, { mode: 0o600 });
       const invalid = await run(["new-host"]);

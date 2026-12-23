@@ -2,8 +2,9 @@ import type { AgentVisualStatus, HostHealthState, ThemeMode, UsageSource, UsageW
 import { clampPercent, usageLabel } from "#usage";
 import type { UsageOverviewLayout } from "#usage";
 import { providerMarkForSource, renderProviderMark } from "./provider-marks.js";
+import { findMarkupTagEnd, MONOCHROME_PAINT, recolorPaintMarkup } from "./svg-recolor.js";
 
-export type BuiltinIconName = "back" | "forward" | "sidebar" | "home" | "navigation";
+export type BuiltinIconName = "back" | "forward" | "sidebar";
 
 const SIGNAL_COLORS: Record<ThemeMode, Record<AgentVisualStatus, string>> = {
   light: {
@@ -103,6 +104,21 @@ export function renderAgentBlackSvg(): string {
   return '<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144"><rect width="144" height="144" fill="#000000"/></svg>';
 }
 
+function statusOpacity(status: AgentVisualStatus, pulse: number): { glow: number; surface: number } {
+  switch (status) {
+    case "empty":
+      return { glow: 0.12, surface: 0.04 };
+    case "idle":
+      return { glow: 0.18, surface: 0.06 };
+    case "thinking":
+      return { glow: 0.5 + pulse * 0.16, surface: 0.3 + pulse * 0.12 };
+    case "input":
+      return { glow: 0.42 + pulse * 0.12, surface: 0.24 + pulse * 0.08 };
+    default:
+      return { glow: 0.52, surface: 0.28 };
+  }
+}
+
 export function renderAgentSvg(
   slot: number,
   title: string,
@@ -121,49 +137,28 @@ export function renderAgentSvg(
   const statusPhase = status === "thinking" ? (phase + ((slot * 7) % 12)) % 12 : phase;
   const pulse = 0.7 + 0.3 * ((Math.sin((statusPhase / 12) * Math.PI * 2) + 1) / 2);
   const glowColor = status === "idle" ? (theme === "dark" ? "#D5D9DC" : "#AAB4BB") : color;
-  const themeBoost = theme === "dark" ? 0.08 : 0;
-  const glowOpacity = Math.min(
-    1,
-    (status === "empty"
-      ? 0.12
-      : status === "idle"
-        ? 0.18
-        : status === "thinking"
-          ? 0.5 + pulse * 0.16
-          : status === "input"
-            ? 0.42 + pulse * 0.12
-            : 0.52) + themeBoost,
-  );
-  const surfaceOpacity =
-    (status === "empty"
-      ? 0.04
-      : status === "idle"
-        ? 0.06
-        : status === "thinking"
-          ? 0.3 + pulse * 0.12
-          : status === "input"
-            ? 0.24 + pulse * 0.08
-            : 0.28) + (theme === "dark" && status !== "empty" ? 0.06 : 0);
+  const opacity = statusOpacity(status, pulse);
+  const glowOpacity = Math.min(1, opacity.glow + (theme === "dark" ? 0.08 : 0));
+  const surfaceOpacity = opacity.surface + (theme === "dark" && status !== "empty" ? 0.06 : 0);
   const contextRingShown = hostHealth === "ready" && status !== "empty" && showContextRing;
-  // The host badge yields the top-right corner to the context ring only while the ring is drawn.
   const badgeCenter = contextRingShown ? 96 : 116;
   const statusMark = hostHealth === "ready" ? renderAgentStatusMark(status, glowColor, statusPhase, pulse, theme) : "";
-  let titleLayout: Array<{ value: string; y: number; maximum: number; minimum?: number; letterSpacing: string }>;
+  const letterSpacing = line3 ? ".03" : ".04";
+  let titleLayout: Array<{ value: string; y: number; maximum: number; minimum?: number }>;
   if (line3) {
     titleLayout = [line1, line2, line3].map((value, index) => ({
       value,
       y: 62 + index * 29,
       maximum: 24,
       minimum: 17,
-      letterSpacing: ".03",
     }));
   } else if (line2) {
     titleLayout = [
-      { value: line1, y: 73, maximum: 26, minimum: 17, letterSpacing: ".04" },
-      { value: line2, y: 107, maximum: 26, minimum: 17, letterSpacing: ".04" },
+      { value: line1, y: 73, maximum: 26, minimum: 17 },
+      { value: line2, y: 107, maximum: 26, minimum: 17 },
     ];
   } else {
-    titleLayout = [{ value: line1, y: 90, maximum: 27, letterSpacing: ".04" }];
+    titleLayout = [{ value: line1, y: 90, maximum: 27 }];
   }
   const titleMarkup = titleLayout
     .map(
@@ -177,15 +172,15 @@ export function renderAgentSvg(
     `<defs>` +
     `<linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".48" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>` +
     `<linearGradient id="ft" y2="1"><stop stop-color="${surface.frostTop}" stop-opacity="${theme === "dark" ? ".12" : ".74"}"/><stop offset=".5" stop-color="${surface.frostTop}" stop-opacity="${theme === "dark" ? ".035" : ".12"}"/><stop offset="1" stop-color="${surface.frostEnd}" stop-opacity="${theme === "dark" ? ".28" : ".16"}"/></linearGradient>` +
-    `<linearGradient id="w" x2="0" y2="1"><stop stop-color="${glowColor}" stop-opacity="0"/><stop offset=".48" stop-color="${glowColor}" stop-opacity="${svgNumber(surfaceOpacity * 0.28)}"/><stop offset="1" stop-color="${glowColor}" stop-opacity="${svgNumber(surfaceOpacity)}"/></linearGradient>` +
-    `<radialGradient id="b" cy="100%" r="82%"><stop stop-color="${glowColor}" stop-opacity="${svgNumber(surfaceOpacity * 1.22)}"/><stop offset=".55" stop-color="${glowColor}" stop-opacity="${svgNumber(surfaceOpacity * 0.35)}"/><stop offset="1" stop-color="${glowColor}" stop-opacity="0"/></radialGradient>` +
+    `<linearGradient id="w" x2="0" y2="1"><stop stop-color="${glowColor}" stop-opacity="0"/><stop offset=".48" stop-color="${glowColor}" stop-opacity="${compactSvgNumber(surfaceOpacity * 0.28)}"/><stop offset="1" stop-color="${glowColor}" stop-opacity="${compactSvgNumber(surfaceOpacity)}"/></linearGradient>` +
+    `<radialGradient id="b" cy="100%" r="82%"><stop stop-color="${glowColor}" stop-opacity="${compactSvgNumber(surfaceOpacity * 1.22)}"/><stop offset=".55" stop-color="${glowColor}" stop-opacity="${compactSvgNumber(surfaceOpacity * 0.35)}"/><stop offset="1" stop-color="${glowColor}" stop-opacity="0"/></radialGradient>` +
     (selected
       ? `<radialGradient id="sb" cx="8%" cy="8%" r="90%"><stop stop-color="${surface.selected}" stop-opacity="${theme === "dark" ? ".32" : ".25"}"/><stop offset=".54" stop-color="${surface.selected}" stop-opacity=".06"/><stop offset="1" stop-color="${surface.selected}" stop-opacity="0"/></radialGradient>`
       : ``) +
     `<filter id="g" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="4.2"/></filter>` +
     `</defs>` +
     `<rect data-theme="${theme}" x="4.5" y="4.5" width="135" height="135" rx="20" fill="${surface.outer}" fill-opacity=".96"/>` +
-    `<rect data-agent-status-band="${status}" x="7" y="7" width="130" height="130" rx="17" fill="none" stroke="${glowColor}" stroke-width="8" stroke-opacity="${svgNumber(glowOpacity)}" filter="url(#g)"/>` +
+    `<rect data-agent-status-band="${status}" x="7" y="7" width="130" height="130" rx="17" fill="none" stroke="${glowColor}" stroke-width="8" stroke-opacity="${compactSvgNumber(glowOpacity)}" filter="url(#g)"/>` +
     (selected
       ? `<rect x="7" y="7" width="130" height="130" rx="17" fill="none" stroke="${surface.selected}" stroke-width="7" stroke-opacity=".34" filter="url(#g)"/>`
       : ``) +
@@ -202,7 +197,7 @@ export function renderAgentSvg(
     (hostBadge
       ? `<g data-agent-host="${escapeXml(hostBadge)}"><rect x="${badgeCenter - 10}" y="16" width="20" height="18" rx="7" fill="${surface.title}" fill-opacity=".11"/><text x="${badgeCenter}" y="29" text-anchor="middle" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" fill="${surface.title}" fill-opacity=".82">${escapeXml(hostBadge)}</text></g>`
       : ``) +
-    `<g font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" text-anchor="middle" font-weight="650" letter-spacing="${titleLayout[0]!.letterSpacing}">${titleMarkup}</g>` +
+    `<g font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" text-anchor="middle" font-weight="650" letter-spacing="${letterSpacing}">${titleMarkup}</g>` +
     statusMark +
     `</svg>`
   );
@@ -215,9 +210,7 @@ export function renderAgentSvg(
 const DATA_URL_PREFIX = "data:image/svg+xml;charset=utf8,";
 const DATA_URL_ESCAPES = /[%#?]|[^\x20-\x7E]/gu;
 
-// Exact compact number text: drop leading zeros and redundant trailing zeros so the same
-// value costs fewer payload bytes ("0.520" -> ".52", "180.00" -> "180").
-function svgNumber(value: number, decimals = 3): string {
+function compactSvgNumber(value: number, decimals = 3): string {
   const fixed = value.toFixed(decimals);
   return fixed.includes(".")
     ? fixed
@@ -231,140 +224,20 @@ export function toDataUrl(svg: string): string {
   return `${DATA_URL_PREFIX}${normalizeXmlText(svg).replace(DATA_URL_ESCAPES, (character) => encodeURIComponent(character))}`;
 }
 
-const PAINT_PROPERTIES = new Set(["fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"]);
-const MONOCHROME_PAINT = /^(?:currentColor|black|white|#(?:000000|000|ffffff|fff))$/i;
-
-function findMarkupTagEnd(markup: string, start: number): number {
-  let quote = "";
-  for (let index = start; index < markup.length; index++) {
-    const character = markup[index]!;
-    if (quote) {
-      if (character === quote) quote = "";
-    } else if (character === '"' || character === "'") {
-      quote = character;
-    } else if (character === ">") {
-      return index;
-    }
-  }
-  return -1;
+function keycapGradient(surface: SurfacePalette): string {
+  return `<linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>`;
 }
 
-function recolorPaint(value: string, glyphColor: string): string {
-  return MONOCHROME_PAINT.test(value.trim()) ? glyphColor : value;
+function keycapFrame(surface: SurfacePalette, theme: ThemeMode): string {
+  return `<rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>`;
 }
 
-function recolorStyle(style: string, glyphColor: string): string {
-  return style
-    .split(";")
-    .map((declaration) => {
-      const colon = declaration.indexOf(":");
-      if (colon < 0) return declaration;
-      if (!PAINT_PROPERTIES.has(declaration.slice(0, colon).trim().toLowerCase())) return declaration;
-      const match = /^(\s*)([\s\S]*?)(\s*)$/.exec(declaration.slice(colon + 1))!;
-      const value = match[2]!;
-      const important = /^([\s\S]*?)(\s*!important)$/i.exec(value);
-      const recolored = important
-        ? `${recolorPaint(important[1]!, glyphColor)}${important[2]}`
-        : recolorPaint(value, glyphColor);
-      return `${declaration.slice(0, colon + 1)}${match[1]!}${recolored}${match[3]!}`;
-    })
-    .join(";");
+function keycapInnerBorder(surface: SurfacePalette): string {
+  return `<rect x="7.5" y="7.5" width="129" height="129" rx="15" fill="none" stroke="${surface.innerBorder}"/>`;
 }
 
-function recolorAttributeValue(name: string, value: string, glyphColor: string): string {
-  const lowerName = name.toLowerCase();
-  if (lowerName === "style") return recolorStyle(value, glyphColor);
-  return PAINT_PROPERTIES.has(lowerName) ? recolorPaint(value, glyphColor) : value;
-}
-
-function recolorTagAttributes(tag: string, glyphColor: string): string {
-  let index = 1;
-  while (index < tag.length && !/[\s/>]/.test(tag[index]!)) index++;
-  let output = tag.slice(0, index);
-  while (index < tag.length) {
-    const character = tag[index]!;
-    if (character === ">" || character === "/") return output + tag.slice(index);
-    if (/\s/.test(character)) {
-      output += character;
-      index++;
-      continue;
-    }
-    const nameStart = index;
-    while (index < tag.length && !/[\s=/>]/.test(tag[index]!)) index++;
-    const name = tag.slice(nameStart, index);
-    output += name;
-    const spaceStart = index;
-    while (index < tag.length && /\s/.test(tag[index]!)) index++;
-    output += tag.slice(spaceStart, index);
-    if (tag[index] !== "=") continue;
-    output += "=";
-    index++;
-    const valueSpaceStart = index;
-    while (index < tag.length && /\s/.test(tag[index]!)) index++;
-    output += tag.slice(valueSpaceStart, index);
-    const quote = tag[index];
-    if (quote !== '"' && quote !== "'") {
-      const valueStart = index;
-      while (index < tag.length && !/[\s/>]/.test(tag[index]!)) index++;
-      output += recolorAttributeValue(name, tag.slice(valueStart, index), glyphColor);
-      continue;
-    }
-    index++;
-    const valueStart = index;
-    while (index < tag.length && tag[index] !== quote) index++;
-    output += `${quote}${recolorAttributeValue(name, tag.slice(valueStart, index), glyphColor)}`;
-    if (tag[index] === quote) {
-      output += quote;
-      index++;
-    }
-  }
-  return output;
-}
-
-function rawMarkupTerminator(markup: string, start: number): { terminator: string; openingLength: number } | undefined {
-  for (const [opening, terminator] of [
-    ["<!--", "-->"],
-    ["<![CDATA[", "]]>"],
-    ["<?", "?>"],
-  ] as const) {
-    if (markup.startsWith(opening, start)) return { terminator, openingLength: opening.length };
-  }
-  return undefined;
-}
-
-function recolorStyleBlock(css: string, glyphColor: string): string {
-  return css.replace(/\{([^{}]*)\}/g, (_match, declarations: string) => `{${recolorStyle(declarations, glyphColor)}}`);
-}
-
-function recolorPaintMarkup(markup: string, glyphColor: string): string {
-  let output = "";
-  let index = 0;
-  while (index < markup.length) {
-    const tagStart = markup.indexOf("<", index);
-    if (tagStart < 0) return output + markup.slice(index);
-    output += markup.slice(index, tagStart);
-    const raw = rawMarkupTerminator(markup, tagStart);
-    if (raw) {
-      const end = markup.indexOf(raw.terminator, tagStart + raw.openingLength);
-      if (end < 0) return output + markup.slice(tagStart);
-      output += markup.slice(tagStart, end + raw.terminator.length);
-      index = end + raw.terminator.length;
-      continue;
-    }
-    const tagEnd = findMarkupTagEnd(markup, tagStart + 1);
-    if (tagEnd < 0) return output + markup.slice(tagStart);
-    const tag = markup.slice(tagStart, tagEnd + 1);
-    output += tag.startsWith("<!") ? tag : recolorTagAttributes(tag, glyphColor);
-    index = tagEnd + 1;
-    if (/^<style(?:\s|>)/i.test(tag) && !/\/>\s*$/.test(tag)) {
-      const closeMatch = /<\/style\s*>/i.exec(markup.slice(index));
-      if (!closeMatch) return output + recolorStyleBlock(markup.slice(index), glyphColor);
-      output += recolorStyleBlock(markup.slice(index, index + closeMatch.index), glyphColor);
-      output += closeMatch[0];
-      index += closeMatch.index + closeMatch[0].length;
-    }
-  }
-  return output;
+function keycapSheen(surface: SurfacePalette, theme: ThemeMode): string {
+  return `<path d="M16 18C45 8 101 8 128 20" fill="none" stroke="${surface.sheen}" stroke-width="6" stroke-linecap="round" opacity="${theme === "dark" ? "0" : ".72"}"/>`;
 }
 
 export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): string {
@@ -395,10 +268,10 @@ export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): s
   const inheritedFill = rootFill && MONOCHROME_PAINT.test(rootFill.trim()) ? glyphColor : "none";
 
   return toDataUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
-    <defs><linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient></defs>
-    <rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>
-    <rect x="7.5" y="7.5" width="129" height="129" rx="15" fill="none" stroke="${surface.innerBorder}"/>
-    <path d="M16 18C45 8 101 8 128 20" fill="none" stroke="${surface.sheen}" stroke-width="6" stroke-linecap="round" opacity="${theme === "dark" ? "0" : ".72"}"/>
+    <defs>${keycapGradient(surface)}</defs>
+    ${keycapFrame(surface, theme)}
+    ${keycapInnerBorder(surface)}
+    ${keycapSheen(surface, theme)}
     <g data-icon-source="local-user-file" transform="translate(${x.toFixed(3)} ${y.toFixed(3)}) scale(${scale.toFixed(5)})" fill="${inheritedFill}" color="${glyphColor}">${glyph}</g>
   </svg>`);
 }
@@ -410,14 +283,12 @@ export function renderBuiltinKeycap(name: BuiltinIconName, theme: ThemeMode = "l
     back: `<path d="M88 36L58 62l30 26M59 62h41"/>`,
     forward: `<path d="M56 36l30 26-30 26M44 62h41"/>`,
     sidebar: `<rect x="39" y="34" width="66" height="56" rx="10"/><path d="M64 34v56M48 48h8M48 61h8M48 74h8"/>`,
-    home: `<path d="M40 60l32-27 32 27M50 56v35h44V56M65 91V70h14v21"/>`,
-    navigation: `<circle cx="58" cy="48" r="6"/><circle cx="86" cy="48" r="6"/><circle cx="58" cy="76" r="6"/><circle cx="86" cy="76" r="6"/>`,
   };
   return toDataUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
-    <defs><linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient></defs>
-    <rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>
-    <rect x="7.5" y="7.5" width="129" height="129" rx="15" fill="none" stroke="${surface.innerBorder}"/>
-    <path d="M16 18C45 8 101 8 128 20" fill="none" stroke="${surface.sheen}" stroke-width="6" stroke-linecap="round" opacity="${theme === "dark" ? "0" : ".72"}"/>
+    <defs>${keycapGradient(surface)}</defs>
+    ${keycapFrame(surface, theme)}
+    ${keycapInnerBorder(surface)}
+    ${keycapSheen(surface, theme)}
     <g data-icon-source="codex-deck-original" fill="none" stroke="${glyphColor}" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 10)">${glyphs[name]}</g>
   </svg>`);
 }
@@ -427,9 +298,9 @@ export function renderFallbackKeycap(keycapId: string, theme: ThemeMode = "light
   const label = escapeXml(keycapId);
   const fontSize = keycapId.length <= 4 ? 34 : keycapId.length === 5 ? 29 : 24;
   return toDataUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
-    <defs><linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient></defs>
-    <rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>
-    <rect x="7.5" y="7.5" width="129" height="129" rx="15" fill="none" stroke="${surface.innerBorder}"/>
+    <defs>${keycapGradient(surface)}</defs>
+    ${keycapFrame(surface, theme)}
+    ${keycapInnerBorder(surface)}
     <text data-icon-source="fallback-label" x="72" y="83" text-anchor="middle" font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" font-size="${fontSize}" font-weight="700" letter-spacing=".7" fill="${surface.title}">${label}</text>
   </svg>`);
 }
@@ -450,13 +321,13 @@ export function renderHostTargetKey(label: "WIN" | "MAC", health: HostHealthStat
   return toDataUrl(
     `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144" text-anchor="middle" font-family="Bahnschrift, Segoe UI Variable Display, Segoe UI, Arial, sans-serif" font-weight="700">` +
       `<defs>` +
-      `<linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>` +
+      keycapGradient(surface) +
       `<radialGradient id="hb" cy="100%" r="78%"><stop stop-color="${signal}" stop-opacity=".36"/><stop offset="1" stop-color="${signal}" stop-opacity="0"/></radialGradient>` +
       (glow
         ? `<filter id="hg" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>`
         : ``) +
       `</defs>` +
-      `<rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>` +
+      keycapFrame(surface, theme) +
       `<rect data-host-health="${health}" x="7.5" y="7.5" width="129" height="129" rx="15" fill="url(#hb)" stroke="${signal}" stroke-width="2" stroke-opacity="${health === "ready" ? ".34" : ".82"}"/>` +
       (glow
         ? `<rect x="8" y="8" width="128" height="128" rx="15" fill="none" stroke="${signal}" stroke-width="7" stroke-opacity=".24" filter="url(#hg)"/>`
@@ -468,6 +339,22 @@ export function renderHostTargetKey(label: "WIN" | "MAC", health: HostHealthStat
   );
 }
 
+function usageReading(
+  window: UsageWindow | undefined,
+  health: HostHealthState,
+  theme: ThemeMode,
+  showRemaining: boolean,
+): { shown: number | null; valueName: "remaining" | "used"; signal: string; track: string } {
+  const remaining = window ? Math.round(clampPercent(window.remainingPercent)) : null;
+  const used = window ? Math.round(clampPercent(window.usedPercent)) : null;
+  return {
+    shown: showRemaining ? remaining : used,
+    valueName: showRemaining ? "remaining" : "used",
+    signal: usageSignal(remaining, health, theme),
+    track: theme === "dark" ? "#45494C" : "#AAB2B8",
+  };
+}
+
 export function renderUsageLimitKey(
   window: UsageWindow | undefined,
   requestedKind: UsageWindowKind,
@@ -477,12 +364,7 @@ export function renderUsageLimitKey(
   showRemaining = false,
 ): string {
   const surface = SURFACES[theme];
-  const remaining = window ? Math.round(clampPercent(window.remainingPercent)) : null;
-  const used = window ? Math.round(clampPercent(window.usedPercent)) : null;
-  const shown = showRemaining ? remaining : used;
-  const valueName = showRemaining ? "remaining" : "used";
-  const signal = usageSignal(remaining, health, theme);
-  const track = theme === "dark" ? "#45494C" : "#AAB2B8";
+  const { shown, valueName, signal, track } = usageReading(window, health, theme, showRemaining);
   const circumference = 2 * Math.PI * 40;
   const dash = shown == null ? 0 : (circumference * shown) / 100;
   const label = usageLabel(window?.kind ?? requestedKind);
@@ -495,19 +377,19 @@ export function renderUsageLimitKey(
   return toDataUrl(
     `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-weight="700">` +
       `<defs>` +
-      `<linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>` +
+      keycapGradient(surface) +
       `<radialGradient id="ub" cy="52%" r="52%"><stop stop-color="${signal}" stop-opacity=".13"/><stop offset=".76" stop-color="${signal}" stop-opacity=".02"/><stop offset="1" stop-color="${signal}" stop-opacity="0"/></radialGradient>` +
       (glow
         ? `<filter id="ug" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>`
         : ``) +
       `</defs>` +
-      `<rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>` +
-      `<rect x="7.5" y="7.5" width="129" height="129" rx="15" fill="none" stroke="${surface.innerBorder}"/>` +
+      keycapFrame(surface, theme) +
+      keycapInnerBorder(surface) +
       `<circle cx="72" cy="70" r="55" fill="url(#ub)"/>` +
       `<circle cx="72" cy="70" r="40" fill="none" stroke="${track}" stroke-width="7"/>` +
       (shown == null
         ? ``
-        : `<circle data-usage-${valueName}="${shown}" cx="72" cy="70" r="40" fill="none" stroke="${signal}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${svgNumber(dash, 2)} ${svgNumber(circumference, 2)}" transform="rotate(-90 72 70)"/>`) +
+        : `<circle data-usage-${valueName}="${shown}" cx="72" cy="70" r="40" fill="none" stroke="${signal}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${compactSvgNumber(dash, 2)} ${compactSvgNumber(circumference, 2)}" transform="rotate(-90 72 70)"/>`) +
       (glow
         ? `<circle cx="72" cy="70" r="48" fill="none" stroke="${signal}" stroke-width="4" stroke-opacity=".13" filter="url(#ug)"/>`
         : ``) +
@@ -545,9 +427,9 @@ export function renderUsageOverviewKey(
         : `${renderUsageBar(topLabel, top, 44, surface, theme, health, showRemaining)}
     ${renderUsageBar(bottomLabel, bottom, 93, surface, theme, health, showRemaining)}`;
   return toDataUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
-    <defs><linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient></defs>
-    <rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>
-    <rect x="7.5" y="7.5" width="129" height="129" rx="15" fill="none" stroke="${surface.innerBorder}"/>
+    <defs>${keycapGradient(surface)}</defs>
+    ${keycapFrame(surface, theme)}
+    ${keycapInnerBorder(surface)}
     ${markMarkup}
     ${windows}
   </svg>`);
@@ -566,11 +448,11 @@ export function renderRateLimitResetKey(
   const healthColor = usageSignal(null, health, theme);
   return toDataUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
     <defs>
-      <linearGradient id="keycap" x2="0" y2="1"><stop stop-color="${surface.keyTop}"/><stop offset=".52" stop-color="${surface.keyMiddle}"/><stop offset="1" stop-color="${surface.keyBottom}"/></linearGradient>
+      ${keycapGradient(surface)}
       <radialGradient id="resetBloom" cx="50%" cy="50%" r="50%"><stop stop-color="${countColor}" stop-opacity="${enabled ? ".13" : "0"}"/><stop offset="1" stop-color="${countColor}" stop-opacity="0"/></radialGradient>
     </defs>
-    <rect data-theme="${theme}" x="4" y="4" width="136" height="136" rx="18" fill="url(#keycap)" stroke="${surface.border}" stroke-width="2" stroke-opacity="${theme === "dark" ? ".88" : ".34"}"/>
-    <rect x="7.5" y="7.5" width="129" height="129" rx="15" fill="none" stroke="${surface.innerBorder}"/>
+    ${keycapFrame(surface, theme)}
+    ${keycapInnerBorder(surface)}
     <circle cx="72" cy="69" r="54" fill="url(#resetBloom)"/>
     <g transform="translate(33.6 30.6) scale(3.2)" fill="none" stroke="${glyph}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
@@ -589,12 +471,7 @@ function renderUsageBar(
   health: HostHealthState,
   showRemaining = false,
 ): string {
-  const remaining = window ? Math.round(clampPercent(window.remainingPercent)) : null;
-  const used = window ? Math.round(clampPercent(window.usedPercent)) : null;
-  const shown = showRemaining ? remaining : used;
-  const valueName = showRemaining ? "remaining" : "used";
-  const signal = usageSignal(remaining, health, theme);
-  const track = theme === "dark" ? "#45494C" : "#AAB2B8";
+  const { shown, valueName, signal, track } = usageReading(window, health, theme, showRemaining);
   const width = shown == null ? 0 : (96 * shown) / 100;
   return `<g data-usage-window="${label}">
     <text x="24" y="${y}" fill="${surface.title}" fill-opacity=".72" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing=".8">${label}</text>
@@ -613,12 +490,7 @@ function renderUsageRing(
   health: HostHealthState,
   showRemaining: boolean,
 ): string {
-  const remaining = window ? Math.round(clampPercent(window.remainingPercent)) : null;
-  const used = window ? Math.round(clampPercent(window.usedPercent)) : null;
-  const shown = showRemaining ? remaining : used;
-  const valueName = showRemaining ? "remaining" : "used";
-  const signal = usageSignal(remaining, health, theme);
-  const track = theme === "dark" ? "#45494C" : "#AAB2B8";
+  const { shown, valueName, signal, track } = usageReading(window, health, theme, showRemaining);
   const radius = 24;
   const circumference = 2 * Math.PI * radius;
   const dash = shown == null ? 0 : (circumference * shown) / 100;
@@ -639,19 +511,14 @@ function renderUsageSplitRing(
   health: HostHealthState,
   showRemaining: boolean,
 ): string {
-  const remaining = window ? Math.round(clampPercent(window.remainingPercent)) : null;
-  const used = window ? Math.round(clampPercent(window.usedPercent)) : null;
-  const shown = showRemaining ? remaining : used;
-  const valueName = showRemaining ? "remaining" : "used";
-  const signal = usageSignal(remaining, health, theme);
-  const track = theme === "dark" ? "#45494C" : "#AAB2B8";
+  const { shown, valueName, signal, track } = usageReading(window, health, theme, showRemaining);
   const cx = 72;
   const cy = 70;
   const radius = 42;
   const strokeWidth = 7;
   const [start, end] = side === "top" ? [276, 444] : [96, 264];
-  const base = usageArc(cx, cy, radius, start, end, 1);
-  const filled = shown == null ? "" : usageArc(cx, cy, radius, start, start + (end - start) * (shown / 100), 1);
+  const base = usageArc(cx, cy, radius, start, end);
+  const filled = shown == null ? "" : usageArc(cx, cy, radius, start, start + (end - start) * (shown / 100));
   const y = side === "top" ? 63 : 93;
   return `<g data-usage-window="${label}">
     <path d="${base}" fill="none" stroke="${track}" stroke-width="${strokeWidth}" stroke-linecap="round"/>
@@ -664,10 +531,10 @@ function renderUsageSplitDivider(surface: SurfacePalette): string {
   return `<line x1="50" y1="71" x2="94" y2="71" stroke="${surface.title}" stroke-opacity=".14" stroke-width="2"/>`;
 }
 
-function usageArc(cx: number, cy: number, radius: number, from: number, to: number, sweep: 0 | 1): string {
+function usageArc(cx: number, cy: number, radius: number, from: number, to: number): string {
   const [x1, y1] = usageArcPoint(cx, cy, radius, from);
   const [x2, y2] = usageArcPoint(cx, cy, radius, to);
-  return `M${x1} ${y1}A${radius} ${radius} 0 0 ${sweep} ${x2} ${y2}`;
+  return `M${x1} ${y1}A${radius} ${radius} 0 0 1 ${x2} ${y2}`;
 }
 
 function usageArcPoint(cx: number, cy: number, radius: number, degrees: number): [string, string] {
@@ -685,7 +552,10 @@ function usageSignal(remaining: number | null, health: HostHealthState, theme: T
 // XML 1.0 permits tab, line feed, carriage return, and printable scalar values. Replace
 // malformed UTF-16 with U+FFFD and other XML-invalid characters with a space so SVG text
 // stays parseable and URI encoding never receives lone surrogates.
+const XML_NEEDS_NORMALIZATION = /[^\t\n\r\x20-\uD7FF\uE000-\uFFFD]/;
+
 function normalizeXmlText(value: string): string {
+  if (!XML_NEEDS_NORMALIZATION.test(value)) return value;
   let result = "";
   for (const character of value) {
     const code = character.codePointAt(0) ?? 0;
@@ -773,7 +643,7 @@ function renderAgentStatusMark(
     return `<g data-agent-motion="working"><rect x="13" y="19" width="26" height="11" rx="5.5" fill="${contrastInk}" fill-opacity=".16" stroke="${contrastInk}" stroke-width="1.5" stroke-opacity=".42"/><rect x="${x.toFixed(2)}" y="21" width="10" height="7" rx="3.5" fill="${contrastInk}" fill-opacity=".98" stroke="${color}" stroke-width="1"/><rect x="${(x - 2).toFixed(2)}" y="19" width="14" height="11" rx="5.5" fill="${color}" fill-opacity=".38" filter="url(#g)"/></g>`;
   }
   if (status === "input")
-    return `<g data-agent-motion="input" fill="${color}" fill-opacity="${svgNumber(0.72 + pulse * 0.24)}"><rect x="19" y="17" width="4" height="17" rx="2"/><rect x="27" y="17" width="4" height="17" rx="2"/><circle cx="25" cy="25" r="14" fill="${color}" fill-opacity="${svgNumber(0.04 + pulse * 0.06)}" filter="url(#g)"/></g>`;
+    return `<g data-agent-motion="input" fill="${color}" fill-opacity="${compactSvgNumber(0.72 + pulse * 0.24)}"><rect x="19" y="17" width="4" height="17" rx="2"/><rect x="27" y="17" width="4" height="17" rx="2"/><circle cx="25" cy="25" r="14" fill="${color}" fill-opacity="${compactSvgNumber(0.04 + pulse * 0.06)}" filter="url(#g)"/></g>`;
   if (status === "complete")
     return `<g data-agent-motion="complete" fill="none" stroke="${color}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><circle cx="25" cy="25" r="11"/><path d="M19 25l4 4 8-9"/></g>`;
   if (status === "error")
@@ -804,7 +674,7 @@ function renderContextRing(value: number | undefined, theme: ThemeMode, surface:
       `</g>`
     );
   }
-  const percent = Math.max(0, Math.min(100, value));
+  const percent = clampPercent(value);
   const radius = 9;
   const circumference = 2 * Math.PI * radius;
   const dash = (circumference * percent) / 100;
@@ -812,7 +682,7 @@ function renderContextRing(value: number | undefined, theme: ThemeMode, surface:
   return (
     `<g data-context-used="${Math.round(percent)}" aria-label="Context usage ${Math.round(percent)} percent">` +
     `<circle cx="116" cy="25" r="${radius}" fill="${surface.keyMiddle}" fill-opacity=".58" stroke="${surface.title}" stroke-width="3" stroke-opacity=".14"/>` +
-    `<circle cx="116" cy="25" r="${radius}" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${svgNumber(dash, 2)} ${svgNumber(circumference, 2)}" transform="rotate(-90 116 25)"/>` +
+    `<circle cx="116" cy="25" r="${radius}" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${compactSvgNumber(dash, 2)} ${compactSvgNumber(circumference, 2)}" transform="rotate(-90 116 25)"/>` +
     `</g>`
   );
 }

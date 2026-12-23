@@ -33,16 +33,10 @@ function asksUser(thread: RecordValue): boolean {
   return active && (request?.kind !== "user_input" || request.userOnly === true);
 }
 
-/**
- * Threads for the queue, each with whether it asks the user for itself or for a hidden nested thread.
- * A request whose visible ancestor is absent from the snapshot stays on its own thread so it is never lost.
- * `delegatedFrom` names the thread in another environment that T3 nests this one under while it is available.
- */
 export function sidebarThreads(
   threads: RecordValue[],
   isShown: (thread: RecordValue) => boolean,
 ): { thread: RecordValue; asked: boolean; delegatedFrom?: ThreadRef }[] {
-  // Parent lookup and slot keys require one retained row per case-sensitive identity in this environment.
   const byId = new Map<unknown, RecordValue>();
   for (const thread of threads) {
     if (byId.has(thread.id)) throw new Error("Conflicting thread identity");

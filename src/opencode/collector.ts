@@ -129,7 +129,6 @@ export class OpenCodeCollector {
       this.running = true;
       this.generation++;
       this.current = { version: 1, observedAt: 0, connections: [] };
-      // One cadence, independent work: neither a slow discovery nor a slow collection owns this timer.
       this.interval = this.deps.setInterval(() => {
         void this.poll().catch(() => undefined);
       }, POLL_INTERVAL_MS);
@@ -197,19 +196,7 @@ export class OpenCodeCollector {
     )
       return false;
     try {
-      const authorization = `Basic ${Buffer.from(`opencode:${connection.password}`).toString("base64")}`;
-      const response = await environment.client.fetchResponse(
-        connection.endpoint,
-        `/api/session/${encodeURIComponent(sessionId)}/view`,
-        authorization,
-        16 * 1024,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ idle: binding.idleAt }),
-        },
-      );
-      return response.status >= 200 && response.status < 300;
+      return await environment.client.markViewed(connection, sessionId, binding.idleAt);
     } catch {
       return false;
     }
@@ -255,22 +242,23 @@ export class OpenCodeCollector {
     for (const listener of this.listeners) listener();
   }
 
+  private publishableIds(): Set<string> {
+    const allowed = new Set(this.admitted().map((environment) => environment.connectionId));
+    for (const environment of this.remote.values()) if (!environment.connection) allowed.add(environment.connectionId);
+    return allowed;
+  }
+
   private publish(now: number): void {
-    const admitted = new Set(this.admitted().map((environment) => environment.connectionId));
+    const allowed = this.publishableIds();
     const connections = [...this.snapshots.values()]
-      .filter(
-        (snapshot) =>
-          admitted.has(snapshot.connectionId) ||
-          (!this.remote.get(snapshot.connectionId)?.connection && this.remote.has(snapshot.connectionId)),
-      )
+      .filter((snapshot) => allowed.has(snapshot.connectionId))
       .sort((left, right) => left.connectionId.localeCompare(right.connectionId));
     this.current = { version: 1, observedAt: now, connections };
     this.notify();
   }
 
   private prunePublished(): void {
-    const allowed = new Set(this.admitted().map((environment) => environment.connectionId));
-    for (const environment of this.remote.values()) if (!environment.connection) allowed.add(environment.connectionId);
+    const allowed = this.publishableIds();
     if (
       this.current.connections.some(
         (connection) => !allowed.has(connection.connectionId) || !this.snapshots.has(connection.connectionId),
@@ -343,7 +331,6 @@ export class OpenCodeCollector {
         );
         servers = parseSshServers(bytes);
       } catch {
-        // A failed read is not authority to remove a saved environment or its tunnel.
         return generation === this.generation ? [...this.remote.values()] : [];
       }
       if (!this.running || generation !== this.generation) return [];
@@ -380,9 +367,7 @@ export class OpenCodeCollector {
           try {
             await this.deps.reapOrphanedTunnels(templates);
             if (this.running && generation === this.generation) this.orphansReaped = true;
-          } catch {
-            /* Retried on the next discovery. */
-          }
+          } catch {}
         }
       }
       return this.running && generation === this.generation ? [...next.values()] : [];
@@ -467,9 +452,7 @@ export class OpenCodeCollector {
         try {
           candidate = await this.collectConnection(connection, environment.client);
           if (!candidate) health = "incompatible";
-        } catch {
-          /* A failed connection contributes only its unavailable snapshot. */
-        }
+        } catch {}
         if (
           !this.active(environment) ||
           environment.connection !== connection ||
@@ -477,7 +460,6 @@ export class OpenCodeCollector {
         )
           return;
         const now = this.deps.now();
-        // Project only at synchronous commit: acknowledgements made while I/O was pending remain authoritative.
         const snapshot = candidate
           ? this.state.project(
               environment.connectionId,
@@ -538,9 +520,7 @@ export class OpenCodeCollector {
           version: registration.version,
           pid: registration.pid,
         });
-      } catch {
-        // Unsafe and unreadable registrations are absent by design.
-      }
+      } catch {}
     }
     return [...new Map(connections.map((connection) => [connection.connectionId, connection])).values()];
   }
@@ -660,7 +640,6 @@ export class OpenCodeCollector {
     let complete = rootPage.complete;
     const requested = [...new Set([...activeIds, ...attentionIds])];
     const lineages = new Map<string, RawSession[]>();
-    // Scoped to this connection and cycle: identity checks and later refreshes still read fresh data.
     const sessionRequests = new Map<string, Promise<RawSession>>();
     await mapConcurrent(requested, 4, async (id, ancestorSignal) => {
       const lineage: RawSession[] = [];
@@ -712,8 +691,6 @@ export class OpenCodeCollector {
     return { rootSessions, attentionRoots, activeRoots, complete };
   }
 
-  // Command lines a tunnel for each saved target would have; an earlier plugin process killed without
-  // stop() leaves such tunnels reparented to init.
   private tunnelTemplates(servers: SshServer[]): string[] {
     return servers.flatMap((server) => {
       try {

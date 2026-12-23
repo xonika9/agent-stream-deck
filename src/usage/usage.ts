@@ -1,8 +1,8 @@
 import type {
   CodexHost,
-  HostSnapshot,
   HostHealth,
-  MicroSnapshot,
+  HostSnapshot,
+  T3UsageSource,
   ThemeMode,
   UsageLimitMode,
   UsageSnapshot,
@@ -13,8 +13,6 @@ import type {
 
 export type AccountUsageSource = {
   health: HostHealth;
-  hostId?: string;
-  snapshot?: MicroSnapshot;
   usage?: UsageSnapshot;
   theme?: ThemeMode;
 };
@@ -43,13 +41,6 @@ export function selectUsageWindow(usage: UsageSnapshot | undefined, mode: UsageL
 
 export type UsageOverviewWindow = Exclude<UsageWindowKind, "other">;
 
-export function selectUsageBarWindow(
-  usage: UsageSnapshot | undefined,
-  kind: UsageOverviewWindow,
-): UsageWindow | undefined {
-  return selectUsageWindow(usage, kind);
-}
-
 const CODEX_MODES: UsageLimitMode[] = ["auto", "five-hour", "weekly"];
 
 const MODES_BY_SOURCE: Record<UsageSource, UsageLimitMode[]> = {
@@ -62,23 +53,23 @@ const MODES_BY_SOURCE: Record<UsageSource, UsageLimitMode[]> = {
   "t3-antigravity": ["auto", "five-hour", "weekly", "five-hour-shared", "weekly-shared"],
 };
 
-export function isT3UsageSource(
-  source: UsageSource,
-): source is "t3-codex" | "t3-claude" | "t3-opencode" | "t3-antigravity" {
+const USAGE_LABELS: Record<UsageWindowKind, string> = {
+  "five-hour": "5H",
+  weekly: "W",
+  "weekly-fable": "FBL",
+  monthly: "M",
+  "five-hour-shared": "C5H",
+  "weekly-shared": "CW",
+  other: "LIMIT",
+};
+
+export function isT3UsageSource(source: UsageSource): source is T3UsageSource {
   return source === "t3-codex" || source === "t3-claude" || source === "t3-opencode" || source === "t3-antigravity";
 }
 
 export function parseUsageSource(value: unknown, platform: string = process.platform): UsageSource {
   if (platform === "win32") return "codex-auto";
-  return value === "codex-auto" ||
-    value === "codex-bar" ||
-    value === "codex-app" ||
-    value === "t3-codex" ||
-    value === "t3-claude" ||
-    value === "t3-opencode" ||
-    value === "t3-antigravity"
-    ? value
-    : "codex-auto";
+  return typeof value === "string" && Object.hasOwn(MODES_BY_SOURCE, value) ? (value as UsageSource) : "codex-auto";
 }
 
 export function parseUsageLimitMode(value: unknown, source: UsageSource = "codex-auto"): UsageLimitMode {
@@ -87,13 +78,8 @@ export function parseUsageLimitMode(value: unknown, source: UsageSource = "codex
 }
 
 export function parseUsageBarWindow(value: unknown, fallback: UsageOverviewWindow): UsageOverviewWindow {
-  return value === "five-hour" ||
-    value === "weekly" ||
-    value === "weekly-fable" ||
-    value === "monthly" ||
-    value === "five-hour-shared" ||
-    value === "weekly-shared"
-    ? value
+  return typeof value === "string" && value !== "other" && Object.hasOwn(USAGE_LABELS, value)
+    ? (value as UsageOverviewWindow)
     : fallback;
 }
 
@@ -129,13 +115,7 @@ export function parseUsageSettings(settings: unknown, platform: string = process
 }
 
 export function usageLabel(kind: UsageWindowKind): string {
-  if (kind === "five-hour") return "5H";
-  if (kind === "weekly") return "W";
-  if (kind === "weekly-fable") return "FBL";
-  if (kind === "monthly") return "M";
-  if (kind === "five-hour-shared") return "C5H";
-  if (kind === "weekly-shared") return "CW";
-  return "LIMIT";
+  return USAGE_LABELS[kind];
 }
 
 export function clampPercent(value: number): number {
@@ -143,10 +123,9 @@ export function clampPercent(value: number): number {
 }
 
 export function usageTheme(source: AccountUsageSource): ThemeMode {
-  return source.theme ?? source.snapshot?.theme ?? "light";
+  return source.theme ?? "light";
 }
 
-/** macOS Codex data: fresh CodexBar first for automatic, the app bridge as fallback. */
 export function composeMacUsage(
   codexBar: UsageSnapshot | undefined,
   bridge: UsageSnapshot | undefined,
@@ -193,20 +172,16 @@ export function selectAccountUsage(
   const bridgeStopped = localHealth.state === "degraded" && localHealth.reason === "codex-not-running";
   const bridgeUsage = bridgeStopped ? undefined : localSnapshot?.snapshot.usage;
   if (localHost?.platform !== "darwin") {
-    const localUsage = bridgeUsage;
-    const localUsageHealth: HostHealth = localUsage
-      ? { state: "ready", changedAt: localUsage.observedAt }
+    const localUsageHealth: HostHealth = bridgeUsage
+      ? { state: "ready", changedAt: bridgeUsage.observedAt }
       : localHealth;
     return {
       health: localUsageHealth,
-      hostId: localHost?.hostId,
-      snapshot: localSnapshot?.snapshot,
-      usage: localUsage,
+      usage: bridgeUsage,
       theme: localSnapshot?.snapshot.theme,
     };
   }
-  const codexSource = source === "codex-bar" || source === "codex-app" ? source : "codex-auto";
-  const macUsage = composeMacUsage(codexBarUsage, bridgeUsage, codexSource);
+  const macUsage = composeMacUsage(codexBarUsage, bridgeUsage, source);
   const localUsageHealth: HostHealth =
     macUsage && macUsage.windows.length > 0
       ? { state: "ready", changedAt: macUsage.observedAt }
@@ -215,8 +190,6 @@ export function selectAccountUsage(
         : localHealth;
   return {
     health: localUsageHealth,
-    hostId: localHost?.hostId,
-    snapshot: localSnapshot?.snapshot,
     usage: macUsage,
     theme: localSnapshot?.snapshot.theme,
   };

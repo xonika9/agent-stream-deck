@@ -1,10 +1,10 @@
-export type WatcherObservation = {
+type WatcherObservation = {
   now: number;
   generation: string | null;
   bridgeHealthy: boolean;
 };
 
-export type WatcherAction =
+type WatcherAction =
   | { type: "preserve-initial-session" }
   | { type: "reuse-bridge" }
   | { type: "wait"; reason: string }
@@ -24,10 +24,21 @@ export type WatcherPolicyState = {
   recoveryAttempts: string[];
 };
 
-export const DEFAULT_STARTUP_GRACE_MS = 30_000;
-export const DEFAULT_UNBRIDGED_STABLE_MS = 10_000;
-export const DEFAULT_RECOVERY_STARTUP_MS = 30_000;
-export const DEFAULT_RECOVERY_COOLDOWN_MS = 10 * 60_000;
+const DEFAULT_STARTUP_GRACE_MS = 30_000;
+const DEFAULT_UNBRIDGED_STABLE_MS = 10_000;
+const DEFAULT_RECOVERY_STARTUP_MS = 30_000;
+const DEFAULT_RECOVERY_COOLDOWN_MS = 10 * 60_000;
+
+function recoveryReason(
+  generationChanged: boolean,
+  observedStoppedInterval: boolean,
+  hadHealthyBridge: boolean,
+): string {
+  if (generationChanged) return "main-process-generation-changed";
+  if (observedStoppedInterval) return "normal-launch-after-stopped-interval";
+  if (hadHealthyBridge) return "previous-healthy-bridge-missing";
+  return "normal-launch-after-startup-grace";
+}
 
 export function createWatcherPolicyState(now = Date.now()): WatcherPolicyState {
   return {
@@ -159,12 +170,6 @@ export function evaluateWatcherPolicy(
   next.recoveryCooldownUntil = now + DEFAULT_RECOVERY_COOLDOWN_MS;
   next.unbridgedGeneration = null;
   next.unbridgedSince = null;
-  const reason = generationChanged
-    ? "main-process-generation-changed"
-    : observedStoppedInterval
-      ? "normal-launch-after-stopped-interval"
-      : next.hadHealthyBridge
-        ? "previous-healthy-bridge-missing"
-        : "normal-launch-after-startup-grace";
+  const reason = recoveryReason(generationChanged, observedStoppedInterval, next.hadHealthyBridge);
   return { state: next, action: { type: "restart-for-recovery", generation, reason } };
 }

@@ -125,21 +125,6 @@ test("concurrent secret creators converge on one restrictive key without residue
   assert.deepEqual(await readdir(root), ["opencode-identity.key"]);
 });
 
-test("rejects broad permissions and symlinks", { skip: process.platform === "win32" }, async () => {
-  const root = await mkdtemp(join(tmpdir(), "codex-deck-secret-"));
-  try {
-    const path = join(root, "opencode-identity.key");
-    await getOrCreateOpenCodeIdentitySecret(root);
-    await chmod(path, 0o644);
-    await assert.rejects(() => getOrCreateOpenCodeIdentitySecret(root), /unsafe/u);
-    await rm(path);
-    await symlink(join(root, "missing"), path);
-    await assert.rejects(() => getOrCreateOpenCodeIdentitySecret(root));
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 test("keeps malformed, symlinked, and permissive existing keys untouched", {
   skip: process.platform === "win32",
 }, async () => {

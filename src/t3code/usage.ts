@@ -1,13 +1,13 @@
 import WebSocket from "ws";
-import type { HostHealth, UsageSnapshot, UsageWindow, UsageWindowKind } from "#agents";
-import { clampPercent, FIVE_HOUR_MINUTES, WEEKLY_MINUTES } from "#usage";
+import type { HostHealth, T3UsageSource, UsageSnapshot, UsageWindow, UsageWindowKind } from "#agents";
+import { clampPercent, usageWindowKind } from "#usage";
 import {
   defaultT3ConfigPath,
-  readLocalConnection,
-  readPrivateConfig,
   type LocalConnection,
   type LocalConnectionOptions,
-} from "./source.js";
+  readLocalConnection,
+  readPrivateConfig,
+} from "./local-connection.js";
 import { readSavedSshConnections, type T3SshConnection, t3SshRequest } from "./ssh.js";
 
 const REQUEST_TIMEOUT_MS = 5_000;
@@ -15,7 +15,7 @@ const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_TICKET_BYTES = 16 * 1024;
 const FRESH_MS = 5 * 60_000;
 
-export type T3UsageProvider = "t3-codex" | "t3-claude" | "t3-opencode" | "t3-antigravity";
+export type T3UsageProvider = T3UsageSource;
 export type T3UsageSnapshots = Partial<Record<T3UsageProvider, UsageSnapshot>>;
 export type T3UsageStale = Partial<Record<T3UsageProvider, boolean>>;
 export type T3UsageReaderOptions = LocalConnectionOptions;
@@ -47,7 +47,7 @@ export class T3UsageReader {
   private pending?: Promise<void>;
   private abort?: AbortController;
   private generation = 0;
-  private readonly reported = new Map<FailureReason, true>();
+  private readonly reported = new Set<FailureReason>();
   private localCache?: CachedSource;
   private readonly remoteCaches = new Map<string, CachedSource>();
   private remoteFailed = false;
@@ -134,7 +134,6 @@ export class T3UsageReader {
     }
     this.reportFailure(local.failure);
     if (remote.fresh.some(hasWindows)) {
-      // The local server is unusable, but a saved SSH environment still reports the account limits.
       this.setHealth({ state: "ready", changedAt: Date.now() });
     } else if (local.offline) {
       if (hasWindows(this.snapshots)) this.setDegraded();
@@ -174,20 +173,12 @@ export class T3UsageReader {
     }
   }
 
-  /**
-   * Limits from the saved T3 SSH environments, used where the local server reports no windows for a
-   * provider. They are account limits, so any environment signed in to the same account reports them.
-   */
   private async pollRemote(generation: number, signal: AbortSignal): Promise<RemotePollResult> {
     let connections: T3SshConnection[] = [];
     try {
       const config = await readPrivateConfig(this.options.configPath ?? defaultT3ConfigPath());
-      if (!this.isCurrent(generation, signal)) return { fresh: [], stale: [] };
       connections = readSavedSshConnections(config.sshConnections).entries.map(({ connection }) => connection);
-    } catch {
-      if (!this.isCurrent(generation, signal)) return { fresh: [], stale: [] };
-      // Without a readable private configuration there are no saved SSH environments to ask.
-    }
+    } catch {}
     if (!this.isCurrent(generation, signal)) return { fresh: [], stale: [] };
     if (connections.length === 0) {
       this.remoteCaches.clear();
@@ -253,8 +244,7 @@ export class T3UsageReader {
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
       });
     } catch (error) {
-      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"))
-        throw timeoutError();
+      if (isTimeout(error)) throw timeoutError();
       throw new Error("Ticket request failed");
     }
     if (response.status === 401 || response.status === 403) throw new T3UsageCredentialError();
@@ -299,9 +289,7 @@ export class T3UsageReader {
         cleanup();
         try {
           socket?.terminate();
-        } catch {
-          // The socket is already gone; the error above carries the outcome.
-        }
+        } catch {}
         reject(error);
       };
       const url = new URL("/ws", origin.replace(/^http:/u, "ws:"));
@@ -333,20 +321,16 @@ export class T3UsageReader {
           if (frame?._tag === "Ping") {
             try {
               socket?.send(JSON.stringify({ _tag: "Pong" }));
-            } catch {
-              // A missed pong only delays the Exit; the request timeout still bounds the poll.
-            }
+            } catch {}
           }
           return;
         }
-        if (frame._tag !== "Exit" || frame.requestId !== "1" || settled) return;
+        if (frame._tag !== "Exit" || frame.requestId !== "1") return;
         settled = true;
         cleanup();
         try {
           socket?.close();
-        } catch {
-          // Closing is best effort; the Exit frame already carries the outcome.
-        }
+        } catch {}
         const exit = (frame as { exit?: unknown }).exit;
         if (!exit || typeof exit !== "object" || (exit as { _tag?: unknown })._tag !== "Success") {
           reject(new Error("Usage request failed"));
@@ -386,7 +370,7 @@ export class T3UsageReader {
 
   private reportFailure(reason: FailureReason): void {
     if (this.reported.has(reason)) return;
-    this.reported.set(reason, true);
+    this.reported.add(reason);
     const detail = {
       "credential-rejected": "credential rejected; reconnect with npm run connect:t3",
       "runtime-unavailable": "server is not running or its port changed",
@@ -464,7 +448,6 @@ function sameSnapshots(left: T3UsageSnapshots, right: T3UsageSnapshots): boolean
   return keys.length === Object.keys(right).length && keys.every((key) => left[key] === right[key]);
 }
 
-/** Per provider, the first source with windows wins; an empty snapshot keeps the earlier source's entry. */
 function resolveUsage(
   fresh: T3UsageSnapshots[],
   cached: T3UsageSnapshots[],
@@ -560,7 +543,6 @@ function antigravityWindow(window: UsageWindow): UsageWindow | null {
     : null;
 }
 
-/** A key shows one window per kind; when a provider reports several, it shows the most used one. */
 function mostUsedPerKind(windows: UsageWindow[]): UsageWindow[] {
   const result: UsageWindow[] = [];
   for (const window of windows) {
@@ -573,9 +555,9 @@ function mostUsedPerKind(windows: UsageWindow[]): UsageWindow[] {
 
 function normalizeWindowKind(id: string, kind: string, durationMins: number | null): UsageWindowKind {
   if (kind === "monthly") return "monthly";
-  if (kind === "session" && durationMins != null && Math.abs(durationMins - FIVE_HOUR_MINUTES) <= 1) return "five-hour";
-  if (kind === "weekly" && durationMins != null && Math.abs(durationMins - WEEKLY_MINUTES) <= 1)
-    return id === "seven_day_fable" ? "weekly-fable" : "weekly";
+  const byDuration = usageWindowKind(durationMins);
+  if (kind === "session" && byDuration === "five-hour") return "five-hour";
+  if (kind === "weekly" && byDuration === "weekly") return id === "seven_day_fable" ? "weekly-fable" : "weekly";
   return "other";
 }
 

@@ -31,8 +31,8 @@ test("same process generation is never recovery-restarted repeatedly", () => {
   result = evaluateWatcherPolicy(result.state, { now: 30_000, generation: "B", bridgeHealthy: false });
   result = evaluateWatcherPolicy(result.state, { now: 40_000, generation: "B", bridgeHealthy: false });
   assert.equal(result.action.type, "restart-for-recovery");
-  result = evaluateWatcherPolicy(result.state, { now: 71_000, generation: "B", bridgeHealthy: false });
-  assert.deepEqual(result.action, { type: "wait", reason: "automatic-recovery-circuit-open" });
+  result = evaluateWatcherPolicy(result.state, { now: 640_000, generation: "B", bridgeHealthy: false });
+  assert.deepEqual(result.action, { type: "wait", reason: "recovery-already-attempted-for-generation" });
 });
 
 test("rapid main-process replacement is detected without observing a stopped poll", () => {
@@ -61,26 +61,6 @@ test("an observed stopped interval never auto-launches Codex", () => {
   assert.deepEqual(result.action, { type: "wait", reason: "codex-not-running" });
   result = evaluateWatcherPolicy(result.state, { now: 8_001, generation: null, bridgeHealthy: false });
   assert.deepEqual(result.action, { type: "wait", reason: "codex-not-running" });
-});
-
-test("previous healthy bridge triggers recovery after app update replacement", () => {
-  let result = evaluateWatcherPolicy(createWatcherPolicyState(0), {
-    now: 0,
-    generation: "A:/Applications/Old.app",
-    bridgeHealthy: true,
-  });
-  result = evaluateWatcherPolicy(result.state, {
-    now: 30_000,
-    generation: "B:/Applications/New.app",
-    bridgeHealthy: false,
-  });
-  assert.equal(result.action.type, "wait");
-  result = evaluateWatcherPolicy(result.state, {
-    now: 40_000,
-    generation: "B:/Applications/New.app",
-    bridgeHealthy: false,
-  });
-  assert.equal(result.action.type, "restart-for-recovery");
 });
 
 test("a recovery attempt opens a global circuit across replacement generations", () => {

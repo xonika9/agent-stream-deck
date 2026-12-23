@@ -2,6 +2,7 @@ type RecordValue = Record<string, unknown>;
 const MAX_VALUE_CHARS = 256 * 1024;
 const MAX_RETAINED_THREADS = 10_000;
 const MAX_RETAINED_BYTES = 8 * 1024 * 1024;
+const MAX_UTF8_BYTES_PER_UTF16_UNIT = 3;
 
 const TAB = 9;
 const LF = 10;
@@ -16,14 +17,12 @@ const CLOSE_BRACKET = 93;
 const OPEN_BRACE = 123;
 const CLOSE_BRACE = 125;
 
-// One active scanner per record kind keeps the per-character loops monomorphic.
 const STRUCTURE = 0;
 const PRIMITIVE = 1;
 const STRING = 2;
 const CONTAINER = 3;
 const CONTAINER_STRING = 4;
 
-// The HTTP shell has no history filter. Bound each JSON record, not the accumulated history.
 export async function readShell(
   body: AsyncIterable<Uint8Array>,
   keep: (thread: RecordValue) => boolean,
@@ -40,7 +39,6 @@ class ShellReader {
   private key = "";
   private readonly keys = new Set<string>();
   private emptyAllowed = true;
-  // A token opens in a mode, finishes the same way, and may span chunks; `start` marks its first character.
   private mode = STRUCTURE;
   private priorBackslashes = 0;
   private depth = 0;
@@ -174,7 +172,6 @@ class ShellReader {
       }
 
       if (mode === STRING || mode === CONTAINER_STRING) {
-        // Only backslash parity can hide a closing quote, so jump quote to quote.
         let end = -1;
         let pos = i;
         while (pos < length) {
@@ -281,9 +278,6 @@ class ShellReader {
     this.parts.push(part);
   }
 
-  // A UTF-16 unit is at most three UTF-8 bytes, so byte counting can wait until the
-  // cheap character total proves the limit could be reached; the stream span keeps the
-  // deferred records (and their parent chunks) bounded.
   private measurePendingBytes(): void {
     this.exactBytes = true;
     for (const raw of this.pendingBytes) this.retainedBytes += Buffer.byteLength(raw);
@@ -317,7 +311,7 @@ class ShellReader {
             if (this.pendingBytes.length === 0) this.pendingStream = 0;
             this.pendingBytes.push(raw);
             this.pendingChars += raw.length;
-            if (this.pendingChars > MAX_RETAINED_BYTES / 3) this.measurePendingBytes();
+            if (this.pendingChars > MAX_RETAINED_BYTES / MAX_UTF8_BYTES_PER_UTF16_UNIT) this.measurePendingBytes();
           }
           if (this.threads.length >= MAX_RETAINED_THREADS) throw new Error("Too many active threads");
           this.threads.push(thread);

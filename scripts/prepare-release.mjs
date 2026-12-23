@@ -94,8 +94,6 @@ async function removeBestEffort(path, label, warn) {
   }
 }
 
-// Build and audit the candidate beside the destination, then swap directories
-// so a packaging, audit, or final-move failure leaves the previous release intact.
 export async function stageReleaseDirectory(options) {
   const {
     destination,

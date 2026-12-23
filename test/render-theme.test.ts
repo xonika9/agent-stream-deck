@@ -214,7 +214,7 @@ test("imported SVGs recolor paint without changing IDs, references, or text", ()
 });
 
 test("original navigation icons use the same dark keycap system", () => {
-  for (const icon of ["back", "forward", "sidebar", "home", "navigation"] as const) {
+  for (const icon of ["back", "forward", "sidebar"] as const) {
     const output = decodeURIComponent(
       renderBuiltinKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
     );

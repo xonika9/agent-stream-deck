@@ -6,7 +6,6 @@ function isTaskSourceName(value: unknown): value is TaskSourceName {
   return value === "Codex" || value === "OpenCode" || value === "T3 Code";
 }
 
-/** Legacy single task source value, kept so an older plugin version still reads downgraded settings. */
 export function parseTaskSource(value: unknown): TaskSource {
   if (value === "Both") return "All";
   return value === "OpenCode" || value === "T3 Code" || value === "All" ? value : "Codex";
@@ -40,14 +39,6 @@ export function toTaskSourceSet(sources: TaskSourceSet | TaskSource): TaskSource
   return sources;
 }
 
-/** Nearest legacy value for a set: the single source, or `All` for any combination. */
-export function legacyTaskSource(sources: TaskSourceSet | TaskSource): TaskSource {
-  const set = toTaskSourceSet(sources);
-  if (set.size !== 1) return "All";
-  return set.has("OpenCode") ? "OpenCode" : set.has("T3 Code") ? "T3 Code" : "Codex";
-}
-
-/** Selected sources in canonical Codex, OpenCode, T3 Code order. */
 export function taskSourceNames(sources: TaskSourceSet | TaskSource): TaskSourceName[] {
   const set = toTaskSourceSet(sources);
   return TASK_SOURCE_NAMES.filter((name) => set.has(name));
