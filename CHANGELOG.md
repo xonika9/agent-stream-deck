@@ -2,6 +2,20 @@
 
 Versions through `0.7.0.2` below are the historical upstream releases by Dazer. Starting with `1.0.0`, releases belong to the xonika9 fork and use its own plugin identity. Releases after `2.2.2` use calendar versions `YY.M.D.N` (Moscow date, daily release number).
 
+## 26.12.23.1 - 2026-12-23
+
+### Highlights
+
+- **Verified macOS Codex signing and recovery restarts:** macOS launcher discovery, pre-launch startup, and the watcher's Spotlight Node fallback now verify the OpenAI code signature (`codesign --verify --strict`, Team ID `2DC432GLL2`) before running a Codex bundle. Watcher-initiated recovery restarts now wait for `/usr/bin/open` and finish the restart reliably only after `SIGTERM` succeeds, never relaunching an unverified app or a Codex closed by the user; stale watcher PID locks compare process start times so a reused PID cannot stall startup; and pre-rename `CodexDeck` → `AgentDeck` migration coordinates with active T3 connect locks.
+- **Safer Stream Deck input handling, lifecycle, icons, and quota expiry:** Micro key, joystick, and encoder commands are serialized per input with a 2-second staleness bound and send matching releases when a held key disappears; dispatched agent press routes survive activation failures; quick reasoning taps surface errors cleanly; removing and re-adding a key reloads local SVG icons; root-stroked and default-filled SVGs render visibly instead of blank keycaps; the plugin awaits collector shutdown on `SIGTERM`/`SIGINT` and exits if the parent Stream Deck process stops; T3 usage keys expire stale data from each source's last successful refresh; and interrupted Codex `working` rollouts yield to native status after 15 minutes while active tool calls keep turns working.
+- **Hardened OpenCode, T3 Code SSH, Windows scanning, and release gates:** macOS OpenCode SSH tunnels verify the loopback listener PID via `lsof`, abort pending polls on tunnel exit, log connection failures and recoveries without degrading healthy local OpenCode keys when a remote host is offline, and back off failing OpenCode and T3 Code SSH hosts exponentially from 5 seconds up to 5 minutes. `connect:t3:ssh` drops unrelated damaged entries while requiring `--replace` for a damaged target alias and preserving sibling environments on the same alias. Windows Codex discovery throttles repeated PowerShell scans while Codex is closed; `release:prepare` and `dev` handle Windows `npm.cmd` and spaced Node paths; and release packaging/auditing rejects symlinks, nested archives, and macOS launcher archives missing required files or owner read/execute permissions.
+
+### Compatibility
+
+- The macOS launcher and watcher now require a genuine OpenAI-signed Codex app bundle (`com.openai.codex`, Team ID `2DC432GLL2`). Reinstalling the macOS launcher (`start-agent-deck.sh install` from the new macOS archive) is recommended to pick up signature verification, recovery relaunch, and stale-lock fixes.
+- Profiles, saved settings, existing Codex / OpenCode / T3 Code connections, and plugin/action UUIDs (including legacy `rate-limit-reset`) are unchanged.
+- Automated checks (clean `npm ci`, lint, boundaries, typecheck, version check, unit/integration suite with two Windows-only skips, plugin validation, packaging, ZIP archive integrity tests, `SHA256SUMS.txt` verification, and release audit) passed on macOS in an isolated copy. Read-only macOS signature verification was checked against local `/Applications/ChatGPT.app`. Live Stream Deck plugin restart, live remote SSH hosts, native Windows execution, and physical Stream Deck hardware were not tested for this release.
+
 ## 26.12.19.1 - 2026-12-19
 
 ### Fixes
