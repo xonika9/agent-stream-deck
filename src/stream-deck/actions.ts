@@ -215,10 +215,13 @@ class EncoderAction extends HeldFixedKeyAction {
 }
 
 /** `cancelled` marks a vanished key or a stopped controller; an ordinary release still reports its failure. */
-type ReasoningHold = { timer?: NodeJS.Timeout; cancelled: boolean };
+type ReasoningAttempt = { cancelled: boolean };
+type ReasoningHold = ReasoningAttempt & { timer?: NodeJS.Timeout };
 
 abstract class ReasoningAdjustmentAction extends FixedKeyAction {
   private readonly holds = new Map<string, ReasoningHold>();
+  /** Adjustments still awaiting Codex; they outlive the hold when the key is released first. */
+  private readonly pending = new Map<string, Set<ReasoningAttempt>>();
 
   constructor(
     controller: DeckController,
@@ -241,23 +244,41 @@ abstract class ReasoningAdjustmentAction extends FixedKeyAction {
   override onWillDisappear(ev: WillDisappearEvent): void {
     const hold = this.holds.get(ev.action.id);
     if (hold) hold.cancelled = true;
+    for (const attempt of this.pending.get(ev.action.id) ?? []) attempt.cancelled = true;
     this.stop(ev.action.id);
     super.onWillDisappear(ev);
   }
 
   private async repeat(ev: KeyDownEvent, hold: ReasoningHold, delay: number): Promise<void> {
     if (this.holds.get(ev.action.id) !== hold) return;
+    const attempt = this.trackAttempt(ev.action.id);
     try {
       await this.controller.adjustReasoning(this.direction);
     } catch (error) {
-      if (hold.cancelled) return;
+      if (hold.cancelled || attempt.cancelled) return;
       if (this.holds.get(ev.action.id) === hold) this.stop(ev.action.id);
       await reportActionFailure(ev.action, `Reasoning ${this.direction} failed`, error);
       return;
+    } finally {
+      this.forgetAttempt(ev.action.id, attempt);
     }
     if (this.holds.get(ev.action.id) === hold) {
       hold.timer = setTimeout(() => void this.repeat(ev, hold, 300), delay);
     }
+  }
+
+  private trackAttempt(id: string): ReasoningAttempt {
+    const attempt: ReasoningAttempt = { cancelled: false };
+    const attempts = this.pending.get(id) ?? new Set<ReasoningAttempt>();
+    attempts.add(attempt);
+    this.pending.set(id, attempts);
+    return attempt;
+  }
+
+  private forgetAttempt(id: string, attempt: ReasoningAttempt): void {
+    const attempts = this.pending.get(id);
+    attempts?.delete(attempt);
+    if (attempts?.size === 0) this.pending.delete(id);
   }
 
   private stop(id: string): void {
@@ -272,6 +293,7 @@ abstract class ReasoningAdjustmentAction extends FixedKeyAction {
       if (hold.timer) clearTimeout(hold.timer);
     }
     this.holds.clear();
+    for (const attempts of this.pending.values()) for (const attempt of attempts) attempt.cancelled = true;
   }
 }
 

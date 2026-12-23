@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -374,6 +387,35 @@ test("late T3 lock cleanup cannot remove a replacement lock", macOnly, async () 
         await writePrivateFile(path, replacement);
       });
       assert.equal(await readFile(path, "utf8"), replacement);
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("T3 lock is released after the launcher renames CodexDeck to AgentDeck", macOnly, async () => {
+  const home = await mkdtemp(join(tmpdir(), "deck-t3-lock-"));
+  const support = join(home, "Library", "Application Support");
+  const legacy = join(support, "CodexDeck");
+  const target = join(support, "AgentDeck");
+  try {
+    await mkdir(legacy, { recursive: true, mode: 0o700 });
+    await withHome(home, async () => {
+      await withT3ConfigLock(async () => {
+        await rename(legacy, target);
+        await access(join(target, "t3code-connect.lock"));
+      });
+      await assert.rejects(access(join(target, "t3code-connect.lock")), { code: "ENOENT" });
+      await assert.rejects(access(legacy), { code: "ENOENT" });
+
+      await rename(target, legacy);
+      const replacement = lockContents(424242, TOKEN_B);
+      await withT3ConfigLock(async () => {
+        await rename(legacy, target);
+        await rm(join(target, "t3code-connect.lock"));
+        await writePrivateFile(join(target, "t3code-connect.lock"), replacement);
+      });
+      assert.equal(await readFile(join(target, "t3code-connect.lock"), "utf8"), replacement);
     });
   } finally {
     await rm(home, { recursive: true, force: true });

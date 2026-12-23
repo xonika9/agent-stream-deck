@@ -29,6 +29,7 @@ import {
 } from "./watcher-policy.js";
 
 const CODEX_BUNDLE_ID = "com.openai.codex";
+const OPENAI_CODESIGN_REQUIREMENT = '=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"';
 const AGENT_LABEL = "com.xonika9.agent-deck.watcher";
 const LEGACY_AGENT_LABEL = "com.simeo.codex-deck.watcher";
 const LEGACY_RUNTIME_NAME = "codex-deck-macos.mjs";
@@ -67,6 +68,13 @@ const LOG_LIMIT_BYTES = 1_000_000;
 const INSTALLATION_METADATA_LIMIT = 128;
 const PROCESS_LISTING_TIMEOUT_MS = 5_000;
 const METADATA_DISCOVERY_TIMEOUT_MS = 2_000;
+// Verifying the real 1.5 GB bundle takes 1-2 s with a warm cache, so the metadata timeout is too short.
+const CODESIGN_TIMEOUT_MS = 20_000;
+// A bundle that is still being copied fails verification with its final Info.plist already in place.
+const REJECTED_SIGNATURE_RETRY_MS = 60_000;
+const OPEN_TIMEOUT_MS = 15_000;
+const RELAUNCH_WINDOW_MS = 60_000;
+const RELAUNCH_ATTEMPTS = 3;
 
 type CodexInstallation = {
   appPath: string;
@@ -76,7 +84,10 @@ type CodexInstallation = {
   executablePath: string;
 };
 
-const installationMetadata = new Map<string, { fingerprint: string; installation: CodexInstallation | null }>();
+const installationMetadata = new Map<
+  string,
+  { fingerprint: string; installation: CodexInstallation | null; retryAt?: number }
+>();
 
 function plistFingerprint(value: Stats): string {
   return [value.dev, value.ino, value.size, value.mtimeMs, value.ctimeMs].join(":");
@@ -131,6 +142,16 @@ function plistValue(infoPath: string, key: string): string {
   });
 }
 
+function hasOpenAiSignature(appPath: string): boolean {
+  const result = spawnSync("/usr/bin/codesign", ["--verify", "--strict", "-R", OPENAI_CODESIGN_REQUIREMENT, appPath], {
+    encoding: "utf8",
+    timeout: CODESIGN_TIMEOUT_MS,
+  });
+  // A timeout or spawn failure says nothing about the signature: reject now, but do not cache the verdict.
+  if (result.error || result.status === null) throw new Error(`Could not verify the signature of ${appPath}.`);
+  return result.status === 0;
+}
+
 async function isDirectory(path: string): Promise<boolean> {
   try {
     return (await stat(path)).isDirectory();
@@ -170,12 +191,16 @@ async function installationFromApp(appPath: string): Promise<CodexInstallation |
     const fingerprint = plistFingerprint(await stat(infoPath));
     const cached = installationMetadata.get(appPath);
     let installation: CodexInstallation | null;
-    if (cached?.fingerprint === fingerprint) {
+    let retryAt: number | undefined;
+    if (cached?.fingerprint === fingerprint && Date.now() < (cached.retryAt ?? Infinity)) {
       installation = cached.installation;
+      retryAt = cached.retryAt;
     } else {
       const bundleId = plistValue(infoPath, "CFBundleIdentifier");
       installation = null;
-      if (bundleId === CODEX_BUNDLE_ID) {
+      if (bundleId === CODEX_BUNDLE_ID && !hasOpenAiSignature(appPath)) {
+        retryAt = Date.now() + REJECTED_SIGNATURE_RETRY_MS;
+      } else if (bundleId === CODEX_BUNDLE_ID) {
         const executableName = plistValue(infoPath, "CFBundleExecutable");
         installation = {
           appPath,
@@ -193,7 +218,7 @@ async function installationFromApp(appPath: string): Promise<CodexInstallation |
       installationMetadata.delete(appPath);
       return null;
     }
-    installationMetadata.set(appPath, { fingerprint, installation });
+    installationMetadata.set(appPath, { fingerprint, installation, retryAt });
     while (installationMetadata.size > INSTALLATION_METADATA_LIMIT) {
       installationMetadata.delete(installationMetadata.keys().next().value!);
     }
@@ -438,8 +463,23 @@ async function launchCodex(installation: CodexInstallation, port: number): Promi
   // Launch through LaunchServices so macOS associates TCC/Input Monitoring
   // state with the signed app bundle, while still passing Electron's CDP flags.
   const spec = buildCodexLaunchSpec(installation, port);
-  const child = spawn(spec.command, spec.args, { detached: true, stdio: "ignore" });
-  child.unref();
+  // `open` hands the app to LaunchServices and exits; its status is the only report of a failed launch.
+  await new Promise<void>((resolveLaunch, reject) => {
+    const child = spawn(spec.command, spec.args, { detached: true, stdio: "ignore" });
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`${spec.command} did not exit within ${OPEN_TIMEOUT_MS} ms.`));
+    }, OPEN_TIMEOUT_MS);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) resolveLaunch();
+      else reject(new Error(`${spec.command} failed to launch Codex (${signal ?? `exit ${code}`}).`));
+    });
+  });
 }
 
 function isNoSuchProcess(error: unknown): boolean {
@@ -609,6 +649,32 @@ export async function acquirePidLock(lockPath = statePaths.watcherLock): Promise
   };
 }
 
+type PendingRelaunch = {
+  installation: CodexInstallation;
+  generation: string;
+  attempts: number;
+  deadline: number;
+};
+
+// Finishes a restart the watcher began. Returns what is still pending, or null once launched or abandoned.
+async function continueRelaunch(pending: PendingRelaunch): Promise<PendingRelaunch | null> {
+  if (Date.now() >= pending.deadline) {
+    await log("Gave up relaunching Codex: the recovery window expired.");
+    return null;
+  }
+  const attempts = pending.attempts + 1;
+  try {
+    const installation = await installationAfterStop(pending.installation).catch(() => pending.installation);
+    await launchCodex(installation, await chooseLoopbackPort());
+    // `open` succeeded; a second launch before the new process is listed would start a duplicate instance.
+    return null;
+  } catch (error) {
+    const exhausted = attempts >= RELAUNCH_ATTEMPTS;
+    await log(`Codex relaunch attempt ${attempts} failed${exhausted ? "; no attempts left" : ""}: ${String(error)}`);
+    return exhausted ? null : { ...pending, attempts };
+  }
+}
+
 async function runWatcher(): Promise<number> {
   const release = await acquirePidLock();
   if (!release) {
@@ -637,11 +703,14 @@ async function runWatcher(): Promise<number> {
   await log(`Watcher started. token=${process.argv[3] ?? ""}`);
   let policy = resumeWatcherPolicyState(await readJson<WatcherPolicyState>(statePaths.watcherState));
   let enabledSignature = "";
+  let pendingRelaunch = null as PendingRelaunch | null;
   try {
     while (true) {
       try {
         const { installation, rows } = await discoverCodexInstallationWithProcesses();
         const main = findMainProcess(installation, rows);
+        // The process that got SIGTERM may outlive the wait for its exit; only another one ends the restart.
+        if (main && main.generation !== pendingRelaunch?.generation) pendingRelaunch = null;
         const port = await healthyDebugPort(main);
         const decision = evaluateWatcherPolicy(policy, {
           now: Date.now(),
@@ -663,9 +732,16 @@ async function runWatcher(): Promise<number> {
           if (await removeStaleBridgeStateFile(statePaths.bridge, null)) await log("Removed stale bridge state.");
           if (decision.action.type === "restart-for-recovery" && main) {
             await log(`Recovering Codex bridge once for generation ${main.generation} (${decision.action.reason}).`);
+            pendingRelaunch = {
+              installation,
+              generation: main.generation,
+              attempts: 0,
+              deadline: Date.now() + RELAUNCH_WINDOW_MS,
+            };
             await terminateCodex(main);
-            const refreshed = await installationAfterStop(installation);
-            await launchCodex(refreshed, await chooseLoopbackPort());
+            pendingRelaunch = await continueRelaunch(pendingRelaunch);
+          } else if (!main && pendingRelaunch) {
+            pendingRelaunch = await continueRelaunch(pendingRelaunch);
           }
         }
       } catch (error) {
@@ -688,24 +764,28 @@ export function buildWatcherLaunchScript(
 set -u
 
 runtime=${shellQuote(runtimePath)}
-typeset -a candidates
-candidates=(/opt/homebrew/bin/node /usr/local/bin/node)
-for node_candidate in "$HOME"/.nvm/versions/node/*/bin/node(N); do
-  candidates+=("$node_candidate")
+runtime_command=\${1:-watch}
+
+start_with() {
+  local node_candidate=$1 node_version node_major
+  [[ -x "$node_candidate" ]] || return
+  node_version=$("$node_candidate" --version 2>/dev/null) || return
+  node_major=\${\${node_version#v}%%.*}
+  [[ "$node_major" == <-> && "$node_major" -ge 24 ]] || return
+  exec "$node_candidate" "$runtime" "$runtime_command" ${shellQuote(startupToken)}
+}
+
+for node_candidate in /opt/homebrew/bin/node /usr/local/bin/node "$HOME"/.nvm/versions/node/*/bin/node(N); do
+  start_with "$node_candidate"
 done
 for app_candidate in /Applications/Codex.app /Applications/ChatGPT.app; do
-  candidates+=("$app_candidate/Contents/Resources/cua_node/bin/node")
+  start_with "$app_candidate/Contents/Resources/cua_node/bin/node"
 done
+# Any bundle can claim this identifier, so run Node only from one signed by OpenAI. Checking a real app takes
+# seconds, so it happens only when every location above failed.
 for app_candidate in \${(f)"$(/usr/bin/mdfind 'kMDItemCFBundleIdentifier == "com.openai.codex"' 2>/dev/null)"}; do
-  candidates+=("$app_candidate/Contents/Resources/cua_node/bin/node")
-done
-
-for node_candidate in "\${candidates[@]}"; do
-  [[ -x "$node_candidate" ]] || continue
-  node_version=$("$node_candidate" --version 2>/dev/null) || continue
-  node_major=\${\${node_version#v}%%.*}
-  [[ "$node_major" == <-> && "$node_major" -ge 24 ]] || continue
-  exec "$node_candidate" "$runtime" "\${1:-watch}" ${shellQuote(startupToken)}
+  /usr/bin/codesign --verify --strict -R ${shellQuote(OPENAI_CODESIGN_REQUIREMENT)} "$app_candidate" >/dev/null 2>&1 || continue
+  start_with "$app_candidate/Contents/Resources/cua_node/bin/node"
 done
 
 print -r -- "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) [launcher] Node.js 24 or newer was not found; watcher did not start." >> ${shellQuote(watcherLogPath)}
@@ -783,10 +863,22 @@ async function waitForLegacyWatcherExit(lockPath: string): Promise<void> {
   }
 }
 
+// A T3 connect command holds this lock while it pairs and writes t3code.json into the directory about to move.
+async function waitForT3ConnectExit(lockPath: string): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const pid = (await readJson<{ pid?: unknown }>(lockPath))?.pid;
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PROCESS_ID) return;
+    if (!isProcessAlive(pid)) return;
+    await delay(250);
+  }
+}
+
 async function migrateLegacyStateRoot(): Promise<string> {
   const { target, legacy } = stateRoots("darwin");
   if (!(await isDirectory(legacy))) return target;
   await waitForLegacyWatcherExit(join(legacy, "watcher.lock"));
+  await waitForT3ConnectExit(join(legacy, "t3code-connect.lock"));
   try {
     await rename(legacy, target);
     console.log(`Moved Agent Deck data from ${legacy} to ${target}.`);

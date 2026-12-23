@@ -1,7 +1,7 @@
 import { execFile, spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -21,6 +21,21 @@ export const ACCEPTANCE_CHECKS = [
 
 function defaultRepoRoot() {
   return dirname(dirname(fileURLToPath(import.meta.url)));
+}
+
+// Compares real paths, because a symlinked parent (/tmp, /var on macOS) would hide a path inside the repository.
+async function assertSafeOutputPath(repoRoot, outputPath) {
+  const realRepoRoot = await realpath(repoRoot).catch(() => resolve(repoRoot));
+  const absolute = resolve(outputPath);
+  const realOutput = join(await realpath(dirname(absolute)), basename(absolute));
+  const fromRepo = relative(realRepoRoot, realOutput);
+  if (fromRepo !== ".." && !fromRepo.startsWith(`..${sep}`) && !isAbsolute(fromRepo))
+    throw new Error(`The acceptance report must be written outside the repository: ${outputPath}`);
+  const existing = await lstat(realOutput).catch((error) => {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  });
+  if (existing) throw new Error(`The acceptance report path already exists: ${outputPath}`);
 }
 
 async function gitHead(repoRoot) {
@@ -78,13 +93,15 @@ export async function runStageAcceptance(options = {}) {
   const checks = options.checks ?? ACCEPTANCE_CHECKS;
   const runCheck = options.runCheck ?? defaultRunCheck;
   const exportTree = options.exportTree ?? defaultExportTree;
+  // Checked before the long run as well as by the exclusive write at its end.
+  if (options.outputPath !== undefined) await assertSafeOutputPath(repoRoot, options.outputPath);
   const startedAt = new Date().toISOString();
   const revision = await gitHead(repoRoot);
   const startStatus = await gitStatus(repoRoot);
   const outputPath = options.outputPath ?? join(await mkdtemp(join(tmpdir(), "stage-acceptance-")), "acceptance.json");
 
   async function writeReport(report) {
-    await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
     return { outputPath, report };
   }
 
@@ -95,11 +112,12 @@ export async function runStageAcceptance(options = {}) {
   if (startStatus.trim() !== "") return rejectReport(skippedRows(checks), "working tree is dirty");
 
   const workDir = await mkdtemp(join(tmpdir(), "stage-acceptance-tree-"));
+  // Reports are awaited here: a failed write must reject this call, not surface unhandled during the cleanup below.
   try {
     try {
       await exportTree({ repoRoot, destDir: workDir, revision });
     } catch (error) {
-      return rejectReport(skippedRows(checks), `could not export HEAD tree: ${String(error)}`);
+      return await rejectReport(skippedRows(checks), `could not export HEAD tree: ${String(error)}`);
     }
     const rows = [];
     for (const check of checks) {
@@ -125,10 +143,10 @@ export async function runStageAcceptance(options = {}) {
     }
     const finishedAt = new Date().toISOString();
     if ((await gitHead(repoRoot)) !== revision || (await gitStatus(repoRoot)).trim() !== "") {
-      return rejectReport(rows, "repository changed during the run", finishedAt);
+      return await rejectReport(rows, "repository changed during the run", finishedAt);
     }
     const failed = rows.some((row) => row.status !== "pass");
-    return writeReport({ revision, startedAt, finishedAt, checks: rows, result: failed ? "fail" : "pass" });
+    return await writeReport({ revision, startedAt, finishedAt, checks: rows, result: failed ? "fail" : "pass" });
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

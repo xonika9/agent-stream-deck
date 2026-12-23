@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { T3CodeSource } from "#t3code";
-import type { CodexHost } from "#agents";
+import { type CodexHost, parseTaskSources } from "#agents";
 
 const host: CodexHost = { hostId: "local", hostName: "Mac", platform: "darwin" };
 
@@ -75,10 +75,10 @@ test("authenticated T3 shell becomes a queue, acknowledges only the displayed re
     },
   });
   try {
-    source.syncDemand("Codex", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "Codex" }), host, false);
     await source.refresh();
     assert.equal(requests, 0);
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     await refreshSnapshot(source);
     assert.equal(source.health.state, "ready");
     assert.deepEqual(
@@ -133,7 +133,7 @@ test("authenticated T3 shell becomes a queue, acknowledges only the displayed re
     await refreshSnapshot(source);
     assert.equal(requests, protectedRequests);
     assert.equal(source.health.state, "degraded");
-    source.syncDemand("OpenCode", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "OpenCode" }), host, false);
     fail = false;
     const previous = requests;
     await source.refresh();
@@ -155,7 +155,7 @@ test("T3 title truncation keeps a surrogate pair crossing the length limit well-
   await fixture.save();
   fixture.local.payload = shell("local", `${"a".repeat(159)}😀tail`);
   try {
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     await wait(() => source.health.state === "ready");
     const title = source.slots.find((slot) => slot.threadKey === "local")?.title ?? "";
     assert.equal(title, "a".repeat(159));
@@ -186,7 +186,7 @@ test("T3 logs each connection failure reason once and its recovery without priva
   const logs: string[] = [];
   const source = new T3CodeSource((message) => logs.push(message), { configPath, runtimePath });
   try {
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     await refreshSnapshot(source);
     assert.equal(source.health.state, "ready");
     assert.deepEqual(logs, []);
@@ -308,7 +308,7 @@ test("T3 publishes and repeats local cycles while SSH is held without cancelling
   const source = new T3CodeSource(() => {}, { configPath, runtimePath, foreground: async () => {} });
   let preparation: Promise<void> | undefined;
   try {
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     preparation = source.refresh();
     await Promise.all([localReturned.promise, remoteStarted.promise]);
     for (let turn = 0; turn < 8; turn++) await yieldIO();
@@ -478,7 +478,7 @@ test("T3 pending snapshots keep observation time; empty success and failure clea
   const fixture = await t3Fixture(context);
   const { source, wait, waitJob, local } = fixture;
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     const first = await waitJob(1);
     first.finish(shell("task", "Remote"));
     await wait(() => source.health.state === "ready");
@@ -542,7 +542,7 @@ test("T3 keeps the verified remote tasks through one SSH deadline, recovers, and
   const fixture = await t3Fixture(context);
   const { source, wait, waitJob } = fixture;
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     (await waitJob(1)).finish(shell("task", "Remote"));
     await wait(() => source.health.state === "ready");
     const remote = source.slots.find((slot) => slot.threadKey === "ssh:remote:task")!;
@@ -592,7 +592,7 @@ test("T3 keeps local tasks through one HTTP deadline and clears them on the next
   try {
     fixture.config.sshConnections = [];
     await fixture.save();
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     await wait(() => source.health.state === "ready");
     const local = source.slots[0];
     context.mock.method(globalThis, "fetch", async () => {
@@ -616,7 +616,7 @@ test("T3 clears only the affected SSH environment immediately on auth rejection 
   const fixture = await t3Fixture(context);
   const { source, wait, waitJob } = fixture;
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     (await waitJob(1)).finish(shell("task", "Remote"));
     await wait(() => source.health.state === "ready");
     context.mock.timers.tick(5000);
@@ -654,7 +654,7 @@ test("T3 acknowledges the exact remote revision during a pending cycle without r
   const { source, wait, waitJob } = fixture;
   fixture.local.payload = shell("task", "Local done", 100_000);
   try {
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     (await waitJob(1)).finish(shell("task", "Done", 100_000));
     await wait(() => source.health.state === "ready");
     const assignment = source.slots.find((slot) => slot.threadKey === "ssh:remote:task")!;
@@ -716,7 +716,7 @@ test("T3 keeps an opened thread's result until it is read, settled or pressed", 
     return source.slots.filter((slot) => slot.threadKey !== "marker").map((slot) => [slot.threadKey, slot.status]);
   };
   try {
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     await waitJob(1);
     const threads = [
       thread("opened"),
@@ -781,7 +781,7 @@ test("T3 requires a valid positive visit timestamp to retain old terminal result
     return source.slots.filter((slot) => slot.threadKey !== "marker").map((slot) => [slot.threadKey, slot.status]);
   };
   try {
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     await waitJob(1);
     assert.deepEqual(
       await statuses([
@@ -817,7 +817,7 @@ test("T3 replacement, removal, disable and stop retire only their own pending ge
   const fixture = await t3Fixture(context);
   const { source, wait, waitJob, config, save } = fixture;
   try {
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     const original = await waitJob(1);
     config.sshConnections[0]!.token = "new-token";
     await save();
@@ -856,14 +856,14 @@ test("T3 replacement, removal, disable and stop retire only their own pending ge
     await save();
     await source.refresh();
     const disabled = await waitJob(4);
-    source.syncDemand("Codex", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "Codex" }), host, false);
     assert.equal(disabled.signal.aborted, true);
     assert.deepEqual([...source.slots], []);
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     const stopped = await waitJob(5);
     source.stop();
     assert.equal(stopped.signal.aborted, true);
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     const restarted = await waitJob(6);
     disabled.finish(shell("task", "Disabled"));
     stopped.finish(shell("task", "Stopped"));
@@ -899,7 +899,7 @@ test("T3 keeps SSH ordinal labels and failure logs aligned across reorder and re
   try {
     config.sshConnections = [first, second];
     await save();
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     const initialFirst = await waitJob(1);
     const initialSecond = await waitJob(2);
     assert.equal(initialFirst.input.environmentId, "remote");
@@ -999,7 +999,7 @@ test("T3 admits eight SSH environments concurrently and rejects excess and dupli
       token: "fixture-token",
     }));
     await save();
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     await waitJob(8);
     assert.equal(fixture.jobs.length, 8);
     assert.ok(fixture.jobs.every((job) => !job.signal.aborted));
@@ -1051,7 +1051,7 @@ test("T3 admits valid saved SSH siblings after malformed, duplicate and excess e
       token: "fixture-token",
     }));
     await save();
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     await source.refresh();
     await wait(() => source.slots.some((slot) => slot.threadKey === "local"));
     assert.ok(local.requests > 0);
@@ -1093,7 +1093,7 @@ test("T3 runtime disappearance retires a held local response without cancelling 
   const gate = deferred<Response>();
   try {
     local.gate = gate.promise;
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     const remote = await waitJob(1);
     await source.refresh();
     for (let turn = 0; turn < 4; turn++) await yieldIO();
@@ -1131,7 +1131,7 @@ test("T3 streams local history above eight MiB and ten thousand inactive threads
   }));
   local.payload = { schemaVersion: 2, threads: [...history, ...shell("local", "Local").threads] };
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     (await waitJob(1)).finish(shell("task", "Remote"));
     await wait(() => source.health.state !== "connecting");
     assert.equal(source.health.state, "ready");
@@ -1154,7 +1154,7 @@ test("T3 rejects an oversized local response without erasing an authenticated re
   const fixture = await t3Fixture(context);
   const { source, wait, waitJob, local } = fixture;
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     (await waitJob(1)).finish(shell("task", "Remote"));
     await wait(() => source.health.state === "ready");
     const remote = source.slots.find((slot) => slot.threadKey === "ssh:remote:task");
@@ -1180,7 +1180,7 @@ test("T3 rejects an oversized SSH response without erasing the local snapshot", 
   const fixture = await t3Fixture(context);
   const { source, wait, waitJob } = fixture;
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     (await waitJob(1)).finish(shell("task", "x".repeat(8 * 1024 * 1024)));
     await wait(() => source.health.state === "degraded" && source.slots.length === 1);
     assert.deepEqual(
@@ -1201,7 +1201,7 @@ test("T3 repeats a ready SSH environment while another SSH environment keeps its
   try {
     config.sshConnections.push({ host: "fast-host", environmentId: "fast", token: "fixture-token" });
     await save();
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     const held = await waitJob(1);
     (await waitJob(2)).finish(shell("task", "Fast 0"));
     await wait(() => source.slots.some((slot) => slot.title === "Fast 0"));
@@ -1234,7 +1234,7 @@ test("T3 starts SSH reads at most every five seconds while the local read follow
   const fixture = await t3Fixture(context);
   const { source, local, wait, waitJob } = fixture;
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     (await waitJob(1)).finish(shell("task", "Remote"));
     await wait(() => source.health.state === "ready");
     // 1200 ms and 4900 ms after the SSH read started: each local tick commits, SSH stays idle.
@@ -1251,6 +1251,52 @@ test("T3 starts SSH reads at most every five seconds while the local read follow
     context.mock.timers.tick(100);
     await source.refresh();
     assert.equal((await waitJob(2)).input.environmentId, "remote");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("T3 backs off a failing SSH environment up to five minutes and resets after it recovers", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"] });
+  const fixture = await t3Fixture(context);
+  const { source, wait, waitJob, jobs, local } = fixture;
+  try {
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
+    let started = 1;
+    const failThenRetryAfter = async (delay: number) => {
+      const job = await waitJob(started);
+      const settled = new Promise<void>((resolve) => {
+        const unsubscribe = source.subscribe(() => {
+          if (source.health.state !== "degraded") return;
+          unsubscribe();
+          resolve();
+        });
+      });
+      job.finish({}, 1);
+      await settled;
+      await yieldIO();
+      context.mock.timers.tick(delay - 1);
+      const localReads = local.requests;
+      await source.refresh();
+      assert.equal(jobs.length, started, `no SSH retry before ${delay} ms`);
+      assert.equal(local.requests, localReads + 1, "local reads keep the caller's cadence");
+      await yieldIO();
+      context.mock.timers.tick(1);
+      await source.refresh();
+      await waitJob(++started);
+    };
+    for (const delay of [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000])
+      await failThenRetryAfter(delay);
+
+    jobs.at(-1)!.finish(shell("task", "Recovered"));
+    await wait(() => source.health.state === "ready");
+    await yieldIO();
+    context.mock.timers.tick(5_000);
+    await source.refresh();
+    started++;
+    await failThenRetryAfter(5_000);
   } finally {
     await fixture.close();
   }
@@ -1277,7 +1323,7 @@ test("T3 press opens the exact local or remote thread and falls back to the appl
   };
   const environmentIdPath = join(dirname(fixture.runtimePath), "environment-id");
   try {
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     (await waitJob(1)).finish(shell("mcp:launch:1", "Remote"));
     await wait(() => source.health.state === "ready");
     assert.equal(await press("ssh:remote:mcp:launch:1"), "t3code://threads/remote/mcp%3Alaunch%3A1");
@@ -1335,7 +1381,7 @@ test("T3 keeps local IDs separate from matching remote keys and escaped local pr
     );
   };
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     (await waitJob(1)).finish({ schemaVersion: 2, threads: remoteThreads });
     await wait(() => source.health.state === "ready" && source.slots.length === 4);
     assert.deepEqual(
@@ -1413,7 +1459,7 @@ test("T3 hides threads nested in the left menu and shows their user requests on 
     return source.slots.filter((slot) => slot.threadKey !== "marker").map((slot) => [slot.threadKey, slot.status]);
   };
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     await waitJob(1);
     await wait(() => source.slots.length > 0);
     const root = thread("root");
@@ -1533,7 +1579,7 @@ test("T3 hides a task delegated from another environment only while its origin i
       .map((slot) => [slot.threadKey, slot.status]);
   };
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     const delegated = thread("delegated", from("local-environment", "origin"));
     assert.deepEqual(await keys([thread("origin")], [delegated]), [["origin", "working"]]);
     assert.deepEqual(await keys([thread("delegated", from("remote", "origin"))], [thread("origin")]), [
@@ -1594,7 +1640,7 @@ test("T3 rejects conflicting repeated thread IDs within one environment without 
     await committed;
   };
   try {
-    source.syncDemand("All", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     (await waitJob(1)).finish(shell("shared", "Remote"));
     await wait(() => source.health.state === "ready");
     assert.deepEqual(
@@ -1638,7 +1684,7 @@ test("T3 press passes macOS only the application and the thread link", {
   syncBuiltinESMExports();
   const source = new T3CodeSource(() => {}, { configPath: fixture.configPath, runtimePath: fixture.runtimePath });
   try {
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     (await fixture.waitJob(1)).finish(shell("task", "Remote title"));
     await new Promise<void>((resolve) => {
       const check = () => source.health.state === "ready" && resolve();
@@ -1665,7 +1711,7 @@ test("T3 starts on demand using caller cadence without registering another repea
   const fixture = await t3Fixture(context);
   const clock = context.mock.method(globalThis, "setInterval");
   try {
-    fixture.source.syncDemand("All", host, false);
+    fixture.source.syncDemand(parseTaskSources({ taskSource: "All" }), host, false);
     await fixture.source.refresh();
     await fixture.waitJob(1);
     await fixture.wait(() => fixture.source.slots.some((slot) => slot.threadKey === "local"));
@@ -1728,7 +1774,7 @@ test("T3 local source rejects invalid runtime inputs before HTTP or probing and 
     const beforeRequests = requests;
     const source = createSource();
     const degraded = waitForState(source, "degraded");
-    source.syncDemand("T3 Code", host, false);
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     await degraded;
     assert.equal(source.health.state, "degraded");
     assert.equal(probes.length, beforeProbes);
@@ -1767,7 +1813,7 @@ test("T3 local source rejects invalid runtime inputs before HTTP or probing and 
     await writeRuntime({ version: 1, origin, pid: process.pid });
     const valid = createSource();
     const ready = waitForState(valid, "ready");
-    valid.syncDemand("T3 Code", host, false);
+    valid.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
     await ready;
     assert.deepEqual(probes, [process.pid]);
     assert.equal(requests, 1);

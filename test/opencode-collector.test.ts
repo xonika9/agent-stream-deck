@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import nodeTest, { type TestContext } from "node:test";
 import { setImmediate as yieldIO } from "node:timers/promises";
@@ -10,6 +13,8 @@ import type { CodexHost } from "#agents";
 import {
   OpenCodeCollector,
   type OpenCodeCollectorDependencies,
+  type OpenCodeCollectorSnapshot,
+  type OpenCodeConnectionHealth,
   type OpenCodeProcess,
   OpenCodeSource,
   openCodeTaskSlot,
@@ -23,6 +28,7 @@ import {
   sshTunnelArgs,
   TUNNEL_FORWARD_PLACEHOLDER,
   terminateProcessGroup,
+  verifyLoopbackListenerPid,
   waitForLoopbackPort,
 } from "../src/opencode/ssh.js";
 
@@ -151,6 +157,8 @@ function fixture(input: {
     async waitForLoopbackPort() {
       return input.waitForTunnel !== false;
     },
+    // Fake tunnels have no real listener for lsof to find.
+    verifyTunnelListener: async () => true,
     async terminateProcessGroup(process) {
       terminated.push(process.pid);
       process.kill("SIGTERM");
@@ -1485,6 +1493,167 @@ test("waitForLoopbackPort releases its active probe and pending delay when abort
   const waiting = waitForLoopbackPort(port, 5_000, controller.signal);
   controller.abort();
   assert.equal(await beforeDeadline(waiting, 1_000), false);
+});
+
+test("a foreign listener on the tunnel port never receives the service credential", async () => {
+  const setup = fixture({
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes: basicRoutes(),
+    processes: sshProcesses(7501, 7502),
+  });
+  const verified: number[][] = [];
+  setup.dependencies.verifyTunnelListener = async (pid, port) => {
+    verified.push([pid, port]);
+    return false;
+  };
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const snapshot = await startAndRefresh(collector);
+    assert.equal(snapshot.connections[0]?.health, "unavailable");
+    assert.deepEqual(verified, [[7502, 43123]]);
+    assert.deepEqual(setup.terminated, [7502]);
+    assert.deepEqual(setup.requests, []);
+  } finally {
+    await collector.stop();
+  }
+});
+
+test("listener verification accepts only the process that owns the loopback port", async (context) => {
+  if (process.platform !== "darwin") return context.skip("lsof verification runs only on macOS");
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const { signal } = new AbortController();
+  try {
+    assert.equal(await verifyLoopbackListenerPid(process.pid, port, signal), true);
+    assert.equal(await verifyLoopbackListenerPid(process.ppid, port, signal), false);
+    assert.equal(await verifyLoopbackListenerPid(process.pid, port, AbortSignal.abort()), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  assert.equal(await verifyLoopbackListenerPid(process.pid, port, signal), false);
+});
+
+test("failing SSH discovery backs off to five minutes and resets on recovery or a changed target", async () => {
+  let now = 1_000_000;
+  const files: Record<string, FileEntry> = {
+    [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "unreachable", name: "Fixture" }] } },
+  };
+  const setup = remoteFixture(files, basicRoutes());
+  setup.dependencies.now = () => now;
+  const spawn = setup.dependencies.spawn;
+  let discoveries = 0;
+  let reachable = false;
+  let exitTunnel!: () => void;
+  setup.dependencies.spawn = async (command, args, options) => {
+    if (args.includes("-N")) {
+      const tunnel = await spawn(command, args, options);
+      tunnel.exited = new Promise((resolve) => {
+        exitTunnel = () => resolve(255);
+      });
+      return tunnel;
+    }
+    discoveries++;
+    return spawn(command, reachable ? args.filter((argument) => argument !== "unreachable") : args, options);
+  };
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  const expectRetryAfter = async (delay: number) => {
+    const before = discoveries;
+    now += delay - 1;
+    await collector.refresh();
+    assert.equal(discoveries, before, `no attempt before ${delay} ms`);
+    now += 1;
+    await collector.refresh();
+    assert.equal(discoveries, before + 1, `one attempt after ${delay} ms`);
+  };
+  try {
+    await startAndRefresh(collector);
+    assert.equal(discoveries, 1);
+    for (const delay of [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000]) await expectRetryAfter(delay);
+
+    reachable = true;
+    await expectRetryAfter(300_000);
+    assert.equal(collector.snapshot().connections[0]?.health, "ready");
+    exitTunnel();
+    await yieldIO();
+    reachable = false;
+    await collector.refresh();
+    await expectRetryAfter(5_000);
+
+    const before = discoveries;
+    files[SETTINGS] = { body: { "ssh.servers": [{ id: "saved", target: "other-host", name: "Fixture" }] } };
+    await collector.refresh();
+    assert.equal(discoveries, before + 1, "a changed target is tried at once");
+    assert.equal(collector.snapshot().connections[0]?.health, "ready");
+  } finally {
+    await collector.stop();
+  }
+});
+
+test("OpenCode source logs each connection failure once, its recovery, and reports partial failure as degraded", async (context) => {
+  const home = await mkdtemp(join(tmpdir(), "deck-opencode-health-"));
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
+  let current!: OpenCodeCollectorSnapshot;
+  let changed!: () => void;
+  context.mock.method(OpenCodeCollector.prototype, "start", async () => current);
+  context.mock.method(OpenCodeCollector.prototype, "stop", async () => {});
+  context.mock.method(OpenCodeCollector.prototype, "snapshot", () => current);
+  context.mock.method(OpenCodeCollector.prototype, "subscribe", (listener: () => void) => {
+    changed = listener;
+    return () => {};
+  });
+  const logs: string[] = [];
+  const source = new OpenCodeSource((message) => logs.push(message));
+  const publish = (remote: OpenCodeConnectionHealth) => {
+    current = {
+      version: 1,
+      observedAt: 1,
+      connections: [
+        {
+          connectionId: "local",
+          health: "ready",
+          complete: true,
+          observedAt: 1,
+          tasks: [{ source: "opencode", connectionId: "local", sessionId: "task", label: "Task", status: "working" }],
+        },
+        { connectionId: "private-remote", health: remote, complete: false, observedAt: 1, tasks: [] },
+      ],
+    };
+  };
+  const sync = () =>
+    source.syncDemand(new Set(["OpenCode"] as const), { hostId: "local", hostName: "Mac", platform: "darwin" }, false);
+  try {
+    publish("unavailable");
+    await sync();
+    assert.equal(source.openCodeHealth.state, "degraded");
+    assert.equal(source.openCodeSlots.length, 1, "the healthy connection keeps its tasks");
+    changed();
+    await sync();
+    assert.deepEqual(logs, ["OpenCode connection unavailable."]);
+    publish("incompatible");
+    changed();
+    publish("ready");
+    changed();
+    changed();
+    assert.equal(source.openCodeHealth.state, "ready");
+    publish("unavailable");
+    changed();
+    assert.deepEqual(logs, [
+      "OpenCode connection unavailable.",
+      "OpenCode connection incompatible.",
+      "OpenCode connection restored.",
+      "OpenCode connection unavailable.",
+    ]);
+    await source.stop();
+    await sync();
+    assert.equal(logs.length, 5, "a restarted source reports a failure that is still there");
+  } finally {
+    await source.stop();
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("keeps the full startup budget for a living tunnel and authenticates after readiness", async () => {

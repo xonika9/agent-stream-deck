@@ -8,8 +8,8 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import streamDeck, { type KeyAction, type TitleParametersDidChangeEvent } from "@elgato/streamdeck";
-import type { HostHealth, HostSnapshot, RoutedAgentSlot, TaskSource, UsageSnapshot } from "#agents";
-import { parseTaskSources, taskSourceNames, toTaskSourceSet } from "#agents";
+import type { HostHealth, HostSnapshot, RoutedAgentSlot, TaskSourceName, TaskSourceSet, UsageSnapshot } from "#agents";
+import { parseTaskSources, taskSourceNames } from "#agents";
 import { CodexMicroRendererBridge, type CodexSource } from "#codex";
 import { OpenCodeCollector, type OpenCodeCollectorSnapshot, OpenCodeSource, type OpenCodeTask } from "#opencode";
 import {
@@ -88,8 +88,8 @@ function createCodexStub(): CodexStub {
 
 /** Real OpenCode source logic, but a demand change never starts a real collector or reads the secret store. */
 class OfflineOpenCodeSource extends OpenCodeSource {
-  override syncDemand(_source: TaskSource, hostIdentity: typeof host | undefined, stopped: boolean): Promise<void> {
-    return super.syncDemand("Codex", hostIdentity, stopped);
+  override syncDemand(_source: TaskSourceSet, hostIdentity: typeof host | undefined, stopped: boolean): Promise<void> {
+    return super.syncDemand(new Set<TaskSourceName>(["Codex"]), hostIdentity, stopped);
   }
 }
 
@@ -684,12 +684,12 @@ for (const platform of ["darwin", "win32"] as const) {
         deck.openCode.openCodeHealth = { state: "ready", changedAt: 1 };
         deck.openCode.openCodeSlots = [tasks[0]!];
         deck.openCode.syncDemand = (async (source) => {
-          demands.openCode.push(taskSourceNames(toTaskSourceSet(source)));
+          demands.openCode.push(taskSourceNames(source));
         }) as typeof deck.openCode.syncDemand;
         deck.t3Code.health = { state: "ready", changedAt: 1 };
         deck.t3Code.slots = [tasks[1]!];
         deck.t3Code.syncDemand = (source) => {
-          demands.t3.push(taskSourceNames(toTaskSourceSet(source)));
+          demands.t3.push(taskSourceNames(source));
         };
         const settings = item.settings as AgentDisplaySettings;
 
@@ -2089,8 +2089,8 @@ test("stopping the controller drops a queued release", async (context) => {
   assert.deepEqual(phases, [1]);
 });
 
-test("a quick reasoning tap reports an adjustment that fails after the release", async () => {
-  for (const outcome of ["release", "disappearance"] as const) {
+test("a quick reasoning tap reports a late failure only while its key is still visible", async () => {
+  for (const outcome of ["release", "disappearance", "release then disappearance", "release then stop"] as const) {
     const deck = createDeck();
     const gate = defer();
     deck.codex.microBridge.adjustReasoning = async () => {
@@ -2100,8 +2100,9 @@ test("a quick reasoning tap reports an adjustment that fails after the release",
     const action = new ReasoningUp(deck.controller);
     const key = fakeKey(`reasoning-${outcome}`);
     const down = action.onKeyDown(key.event);
-    if (outcome === "release") action.onKeyUp(key.event);
-    else action.onWillDisappear(key.event);
+    if (outcome.startsWith("release")) action.onKeyUp(key.event);
+    if (outcome.endsWith("disappearance")) action.onWillDisappear(key.event);
+    if (outcome.endsWith("stop")) await deck.controller.stop();
     gate.resolve();
     await down;
     assert.equal(key.alerts(), outcome === "release" ? 1 : 0, outcome);
@@ -2369,6 +2370,36 @@ test("duplicate Agent downs keep the first assignment until release and capture 
     [0, 1, nextKey],
     [0, 0, nextKey],
   ]);
+});
+
+test("a repeated Agent down after a failed activation keeps the dispatched task until its release", async (context) => {
+  const original = createMicroSnapshot();
+  const replacement = structuredClone(original);
+  const firstKey = original.slots[0]!.threadKey!;
+  const nextKey = "thread-replacement";
+  replacement.slots[0]!.threadKey = nextKey;
+  const deck = createDeck();
+  deck.codex.localSnapshot = { host, snapshot: original, observedAt: 1_000 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  deck.codex.microBridge.sendAgent = async (...args) => {
+    deck.codex.sends.push(args.slice(0, 3));
+    if (args[1] === 1 && args[2] === firstKey) throw new Error("fixture activation failed");
+  };
+  await startDeck(context, deck, { mockTimers: true });
+
+  await assert.rejects(deck.controller.sendAgent(0, 1, { id: "held-key" }), /fixture activation failed/);
+  deck.codex.localSnapshot = { host, snapshot: replacement, observedAt: 2_000 };
+  await poll(context, deck);
+  await assert.rejects(deck.controller.sendAgent(0, 1, { id: "held-key" }), /fixture activation failed/);
+  await deck.controller.sendAgent(0, 0, { id: "held-key" });
+  const firstPair = [
+    [0, 1, firstKey],
+    [0, 0, firstKey],
+  ];
+  assert.deepEqual(deck.codex.sends, firstPair);
+
+  await deck.controller.sendAgent(0, 1, { id: "held-key" });
+  assert.deepEqual(deck.codex.sends, [...firstPair, [0, 1, nextKey]], "a down after the release takes the new task");
 });
 
 test("a delayed Agent down coalesces its duplicate and queues the next pair after its release", async (context) => {
@@ -3121,12 +3152,12 @@ for (const change of ["identical", "demand cancellation", "stop cancellation"] a
     context.mock.method(OpenCodeCollector.prototype, "snapshot", () => ready);
     const source = new OpenCodeSource(() => {});
     context.after(() => source.stop());
-    const first = source.syncDemand("OpenCode", host, false);
+    const first = source.syncDemand(new Set<TaskSourceName>(["OpenCode"]), host, false);
     await entered.promise;
-    if (change === "demand cancellation") await source.syncDemand("Codex", host, false);
+    if (change === "demand cancellation") await source.syncDemand(new Set<TaskSourceName>(["Codex"]), host, false);
     if (change === "stop cancellation") source.stop();
     const latestHost = { ...host, hostId: "latest-local-host" };
-    const second = source.syncDemand("OpenCode", latestHost, false);
+    const second = source.syncDemand(new Set<TaskSourceName>(["OpenCode"]), latestHost, false);
     await drain();
     gate.resolve();
     await Promise.all([first, second]);
@@ -3173,16 +3204,16 @@ test("OpenCode hides tasks started by T3 Code only while the T3 Code source is s
   const source = new OpenCodeSource(() => {});
   context.after(() => source.stop());
   const titles = () => source.openCodeSlots.map((slot) => [slot.title, slot.sourceSlot]);
-  await source.syncDemand("OpenCode", host, false);
+  await source.syncDemand(new Set<TaskSourceName>(["OpenCode"]), host, false);
   const all = [
     ["t3", 0],
     ["own", 1],
     ["t3-asks", 2],
   ];
   assert.deepEqual(titles(), all);
-  await source.syncDemand("All", host, false);
+  await source.syncDemand(new Set<TaskSourceName>(["Codex", "OpenCode", "T3 Code"]), host, false);
   assert.deepEqual(titles(), [["own", 0]]);
-  await source.syncDemand(new Set(["Codex", "OpenCode"] as const), host, false);
+  await source.syncDemand(new Set<TaskSourceName>(["Codex", "OpenCode"]), host, false);
   assert.deepEqual(titles(), all);
 });
 
@@ -3223,21 +3254,23 @@ for (const cancel of ["demand", "stop"] as const) {
       source.stop();
       for (const gate of gates) gate.resolve();
     });
-    const first = source.syncDemand("OpenCode", host, false);
+    const first = source.syncDemand(new Set<TaskSourceName>(["OpenCode"]), host, false);
     await entered[0]!.promise;
     const old = source.openCodeCollector;
     if (cancel === "stop") source.stop();
-    else await source.syncDemand("Codex", host, false);
-    const replacement = source.syncDemand("OpenCode", host, false);
+    else await source.syncDemand(new Set<TaskSourceName>(["Codex"]), host, false);
+    const replacement = source.syncDemand(new Set<TaskSourceName>(["OpenCode"]), host, false);
     await entered[1]!.promise;
     const current = source.openCodeCollector;
     assert.notEqual(current, old);
     gates[0]!.resolve();
     await first;
     let joinedDone = false;
-    const joined = source.syncDemand("OpenCode", { ...host, hostId: "replacement-host" }, false).then(() => {
-      joinedDone = true;
-    });
+    const joined = source
+      .syncDemand(new Set<TaskSourceName>(["OpenCode"]), { ...host, hostId: "replacement-host" }, false)
+      .then(() => {
+        joinedDone = true;
+      });
     await drain();
     assert.equal(joinedDone, false, "old finally cannot clear the still-pending replacement");
     assert.equal(source.openCodeCollector, current);

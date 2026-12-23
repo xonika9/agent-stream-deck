@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { mkdir, open } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readT3Config, writeT3Config } from "./t3-config-file.mjs";
@@ -144,11 +144,15 @@ async function connect() {
   });
   await response.body?.cancel();
   if (!response.ok) throw new Error("T3 Code rejected the connection; configuration was not changed.");
-  const root = t3StateRoot();
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const path = join(root, "t3code.json");
-  const config = await readT3Config(path);
-  await writeT3Config(path, { ...config, origin: url.origin, token });
+  // The lock already created the directory. Creating it here could bring back a CodexDeck the launcher just moved.
+  let root = t3StateRoot();
+  let config = await readT3Config(join(root, "t3code.json"));
+  const currentRoot = t3StateRoot();
+  if (currentRoot !== root) {
+    root = currentRoot;
+    config = await readT3Config(join(root, "t3code.json"));
+  }
+  await writeT3Config(join(root, "t3code.json"), { ...config, origin: url.origin, token });
   console.log("T3 Code connected. Select T3 Code or All in any Agent key's settings.");
 }
 

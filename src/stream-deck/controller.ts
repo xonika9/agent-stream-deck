@@ -71,7 +71,14 @@ type DisplayState = {
   image?: string;
   deliveredRoute?: RoutedAgentSlot | null;
 };
-type AgentPress = { assignment?: RoutedAgentSlot; down: Promise<void>; abort: AbortController; failed: boolean };
+type AgentPress = {
+  assignment?: RoutedAgentSlot;
+  down: Promise<void>;
+  abort: AbortController;
+  failed: boolean;
+  /** Codex may have received the press even if it failed afterwards, so its release is still owed. */
+  dispatched: boolean;
+};
 type AgentButton = { press?: AgentPress; active: Set<AgentPress>; tail?: Promise<void> };
 type DisplayPass = { promise: Promise<void>; resolve(): void; reject(error: unknown): void };
 export type AgentDisplaySettings = {
@@ -402,7 +409,7 @@ export class DeckController {
       });
     }
     const existing = this.agentButtons.get(action.id);
-    if (existing?.press && !existing.press.failed) return existing.press.down;
+    if (existing?.press && (!existing.press.failed || existing.press.dispatched)) return existing.press.down;
     const button = existing ?? { active: new Set<AgentPress>() };
     this.agentButtons.set(action.id, button);
     if (button.press) button.active.delete(button.press);
@@ -412,7 +419,7 @@ export class DeckController {
     const assignment = displayed && this.isAssignmentSourceEnabled(displayed) ? displayed : undefined;
     const emptyAllowed = this.effectiveActiveQueueEnabled();
     const abort = new AbortController();
-    const press: AgentPress = { assignment, down: Promise.resolve(), abort, failed: false };
+    const press: AgentPress = { assignment, down: Promise.resolve(), abort, failed: false, dispatched: false };
     const down = this.enqueueAgent(action.id, button, async () => {
       if (abort.signal.aborted) return;
       const current = press.assignment;
@@ -430,6 +437,7 @@ export class DeckController {
         return;
       }
       if (!current.threadKey) throw new Error("The selected Codex task has no stable thread identity.");
+      press.dispatched = true;
       await this.codex.microBridge.sendAgent(current.sourceSlot, 1, current.threadKey, abort.signal);
     });
     press.down = down;

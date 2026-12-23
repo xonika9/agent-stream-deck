@@ -37,6 +37,15 @@ import { agentDeckStateRoot, stateRoots } from "../src/runtime/paths.js";
 
 const execFileAsync = promisify(execFile);
 
+// Fixture bundles are unsigned. A bundle counts as signed by OpenAI unless its folder holds a "forged" file.
+const codesignMock = `if (command === "/usr/bin/codesign") {
+  const [verify, strict, flag, requirement, bundle] = args;
+  if (verify !== "--verify" || strict !== "--strict" || flag !== "-R" ||
+    requirement !== '=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"')
+    throw new Error("Unexpected codesign arguments: " + JSON.stringify(args));
+  return { status: process.getBuiltinModule("node:fs").existsSync(bundle + "/forged") ? 3 : 0, stdout: "", stderr: "" };
+}`;
+
 test("macOS launcher uses LaunchServices and passes loopback-only CDP arguments", () => {
   const spec = buildCodexLaunchSpec({ appPath: "/Applications/Unexpected Codex Name.app" }, 43123);
   assert.equal(spec.command, "/usr/bin/open");
@@ -170,6 +179,7 @@ test("macOS launcher writes runtime-compatible host identity and preserves stabl
         if (command === "/bin/ps") return { status: 0, stdout: "100 1 Mon Dec 15 10:00:00 2026 " + appPath + "/Contents/MacOS/Codex --remote-debugging-address=127.0.0.1 --remote-debugging-port=" + wsPort, stderr: "" };
         if (command === "/usr/bin/mdfind") return { status: 0, stdout: appPath, stderr: "" };
         if (command === "/usr/sbin/scutil") return { status: 0, stdout: readFileSync(hostNamePath, "utf8"), stderr: "" };
+        ${codesignMock}
         if (command === "/usr/bin/plutil") {
           return { status: 0, stdout: JSON.parse(readFileSync(args[5], "utf8"))[args[1]], stderr: "" };
         }
@@ -480,6 +490,173 @@ exit 99
   }
 });
 
+test("watcher launch script runs Node from a Spotlight app only when OpenAI signed it", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-signature-")));
+  try {
+    const executable = async (path: string, body: string) => {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, `#!/bin/zsh\n${body}\n`);
+      await chmod(path, 0o755);
+    };
+    const forged = join(root, "Forged.app");
+    const signed = join(root, "Signed Codex.app");
+    for (const app of [forged, signed]) {
+      await executable(
+        join(app, "Contents/Resources/cua_node/bin/node"),
+        `[[ "$1" == "--version" ]] && { print v24.16.0; exit 0; }\nprint -r -- "\${0:A}"`,
+      );
+    }
+    await executable(join(root, "mdfind"), `print -r -- '${forged}'\nprint -r -- '${signed}'`);
+    const requirement = '=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"';
+    await executable(
+      join(root, "codesign"),
+      `[[ "$1 $2 $3" == "--verify --strict -R" && "$4" == '${requirement}' && "$5" == '${signed}' ]]`,
+    );
+    const scriptPath = join(root, "watcher-launch.sh");
+    const log = join(root, "watcher.log");
+    await writeFile(
+      scriptPath,
+      buildWatcherLaunchScript(join(root, "runtime.mjs"), "token", log)
+        .replaceAll("/opt/homebrew/", `${root}/missing/`)
+        .replaceAll("/usr/local/", `${root}/missing/`)
+        .replaceAll("/Applications/", `${root}/missing/`)
+        .replaceAll("/usr/bin/mdfind", join(root, "mdfind"))
+        .replaceAll("/usr/bin/codesign", join(root, "codesign")),
+    );
+    const launch = () => spawnSync("/bin/zsh", [scriptPath], { env: { HOME: root }, encoding: "utf8" });
+    const accepted = launch();
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.equal(accepted.stdout.trim(), join(signed, "Contents/Resources/cua_node/bin/node"));
+
+    await executable(join(root, "mdfind"), `print -r -- '${forged}'`);
+    const rejected = launch();
+    assert.equal(rejected.status, 78, rejected.stderr);
+    assert.equal(rejected.stdout, "");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("macOS watcher finishes the restart it began and never launches a Codex the user closed", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-relaunch-")));
+  try {
+    const app = join(root, "Codex.app");
+    await mkdir(join(app, "Contents/MacOS"), { recursive: true });
+    await writeFile(
+      join(app, "Contents/Info.plist"),
+      JSON.stringify({
+        CFBundleIdentifier: "com.openai.codex",
+        CFBundleExecutable: "Codex",
+        CFBundleShortVersionString: "1.0",
+        CFBundleVersion: "100",
+      }),
+    );
+    await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
+    const runtime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: runtime,
+      ...buildOptions("macos", true),
+    });
+    const mockPath = join(root, "mock.mjs");
+    await writeFile(
+      mockPath,
+      `
+      import cp from "node:child_process";
+      import { EventEmitter } from "node:events";
+      import fs from "node:fs";
+      import fsp from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const scenario = process.env.SCENARIO;
+      const app = ${JSON.stringify(app)};
+      const events = [];
+      let clock = Date.now();
+      const startedAt = clock;
+      let alive = true, terminatedAt;
+      Date.now = () => clock;
+      // Watcher polls advance a virtual clock; longer guard timers stay real and are cleared before firing.
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = (callback, delay, ...rest) => {
+        if (delay > 1_000) return realSetTimeout(callback, delay, ...rest);
+        return realSetTimeout(() => { clock += delay; callback(...rest); }, 0);
+      };
+      process.kill = (pid, signal) => {
+        if (pid !== 4242) throw new Error("Unexpected signal target " + pid);
+        if (signal === "SIGTERM") {
+          events.push("terminate");
+          terminatedAt = clock;
+          if (scenario !== "slow-exit") alive = false;
+          return true;
+        }
+        if (!alive) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        return true;
+      };
+      fsp.readdir = async () => [];
+      cp.spawn = (command, args) => {
+        if (command !== "/usr/bin/open" || args[args.indexOf("-a") + 1] !== app) throw new Error("Unexpected launch");
+        const launches = events.filter((event) => event.startsWith("open")).length;
+        const status = scenario === "open-always-fails" || (scenario === "open-fails-once" && launches === 0) ? 1 : 0;
+        events.push("open " + status);
+        const child = new EventEmitter();
+        child.kill = () => {};
+        process.nextTick(() => child.emit("exit", status, null));
+        return child;
+      };
+      cp.spawnSync = (command, args) => {
+        if (command === "/bin/ps") {
+          // The slow process quits after the watcher stopped waiting for it.
+          if (scenario === "slow-exit" && terminatedAt && clock - terminatedAt > 20_000) alive = false;
+          if (scenario === "user-closed" && clock - startedAt > 20_000) alive = false;
+          if (clock - startedAt > 180_000) {
+            fs.writeFileSync(process.env.EVENTS_PATH, JSON.stringify(events));
+            process.exit(0);
+          }
+          const codex = alive ? "4242 1 Tue Oct 13 10:00:00 2026 " + app + "/Contents/MacOS/Codex\\n" : "";
+          return { status: 0, stdout: "1 0 Tue Oct 13 10:00:00 2026 /sbin/launchd\\n" + codex, stderr: "" };
+        }
+        if (command === "/usr/bin/mdfind") return { status: 0, stdout: app, stderr: "" };
+        ${codesignMock}
+        if (command === "/usr/bin/plutil")
+          return { status: 0, stdout: JSON.parse(fs.readFileSync(args[5], "utf8"))[args[1]], stderr: "" };
+        throw new Error("Unexpected external command " + command);
+      };
+      globalThis.fetch = () => { throw new Error("Unexpected network"); };
+      syncBuiltinESMExports();
+    `,
+    );
+    for (const [scenario, expected] of [
+      ["open-fails-once", ["terminate", "open 1", "open 0"]],
+      ["open-always-fails", ["terminate", "open 1", "open 1", "open 1"]],
+      ["slow-exit", ["terminate", "open 0"]],
+      ["user-closed", []],
+    ] as const) {
+      const home = join(root, scenario);
+      const state = join(home, "Library/Application Support/AgentDeck");
+      await mkdir(state, { recursive: true });
+      // A previously healthy bridge makes the running, now unbridged process eligible for recovery.
+      await writeFile(
+        join(state, "watcher-state.json"),
+        JSON.stringify({ initialized: true, hadHealthyBridge: true, recoveryAttempts: [] }),
+      );
+      const eventsPath = join(home, "events.json");
+      const result = spawnSync(process.execPath, ["--import", mockPath, runtime, "watch"], {
+        env: { ...process.env, HOME: home, CODEX_DECK_APP_PATH: "", SCENARIO: scenario, EVENTS_PATH: eventsPath },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(result.status, 0, `${scenario}: ${result.stderr}`);
+      const log = await readFile(join(state, "watcher.log"), "utf8");
+      assert.deepEqual(JSON.parse(await readFile(eventsPath, "utf8")), expected, `${scenario}\n${log}`);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("macOS release packaging reads its version from quoted roots and names versioned archives", {
   skip: process.platform !== "darwin",
 }, async () => {
@@ -606,6 +783,7 @@ test("macOS discovery reuses only stable metadata while checking fresh candidate
           if (mdfindFailure === "null") return { status: 0, stdout: null, stderr: "" };
           return { status: 0, stdout: candidates.join("\\n"), stderr: "" };
         }
+        ${codesignMock}
         if (command === "/usr/bin/plutil") {
           plutil++;
           if (fail) { fail = false; return { status: 1, stdout: "", stderr: "temporary failure" }; }
@@ -681,6 +859,24 @@ test("macOS discovery reuses only stable metadata while checking fresh candidate
       assert.equal(afterInPlace.size, beforeInPlace.size);
       assert.equal(afterInPlace.mtimeMs, beforeInPlace.mtimeMs);
       assert.equal((await discover()).version, "6.1", "ctime invalidates equal-sized in-place replacement with restored mtime");
+
+      const forged = make("Codex", "9999");
+      fs.writeFileSync(join(forged, "forged"), "");
+      candidates.push(forged);
+      assert.equal((await discover()).appPath, first, "a bundle without the OpenAI signature loses to a signed one");
+      assert.equal((await discover()).appPath, first, "the cached rejection stays a rejection");
+      running = [forged];
+      assert.equal((await discover()).appPath, first, "running does not make a forged bundle trusted");
+      running = [];
+      candidates = [forged];
+      await assert.rejects(discover(), /No installed Codex app/);
+      // A bundle verified halfway through a copy keeps its Info.plist; the rejection must expire.
+      fs.unlinkSync(join(forged, "forged"));
+      const realNow = Date.now;
+      Date.now = () => realNow() + 61_000;
+      assert.equal((await discover()).version, "9999", "a completed copy is accepted later");
+      Date.now = realNow;
+      candidates = [first];
 
       const second = make("New Codex", "7.0");
       candidates.push(second);
@@ -848,6 +1044,7 @@ test("macOS launcher bounds discovery JSON and recovers after oversized replies"
         return { status: 0, stdout: "123 1 Tue Oct 13 10:00:00 2026 " + executable + " --remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}", stderr: "" };
       }
       if (command === "/usr/bin/mdfind") return { status: 0, stdout: "", stderr: "" };
+      ${codesignMock}
       if (command === "/usr/bin/plutil") {
         return { status: 0, stdout: JSON.parse(fs.readFileSync(args[5], "utf8"))[args[1]], stderr: "" };
       }
@@ -904,6 +1101,7 @@ test("macOS launcher never launches or terminates after an inconclusive process 
       mockPath,
       `
       import cp from "node:child_process";
+      import { EventEmitter } from "node:events";
       import fs from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
       import { join } from "node:path";
@@ -932,6 +1130,7 @@ test("macOS launcher never launches or terminates after an inconclusive process 
           if (process.env.OPTIONAL_MODE === "null") return { status: 0, stdout: null, stderr: "" };
           return { status: 0, stdout: "Fixture Mac", stderr: "" };
         }
+        ${codesignMock}
         if (command === "/usr/bin/plutil") {
           if (!Number.isFinite(options.timeout) || options.timeout <= 0) throw new Error("Missing finite timeout for plutil");
           const value = JSON.parse(fs.readFileSync(args[5], "utf8"))[args[1]];
@@ -939,7 +1138,7 @@ test("macOS launcher never launches or terminates after an inconclusive process 
         }
         throw new Error("Unexpected external command: " + command);
       };
-      cp.spawn = (command, args) => { events.spawns.push([command, ...args]); save(); return { unref() {} }; };
+      cp.spawn = (command, args) => { events.spawns.push([command, ...args]); save(); const child = new EventEmitter(); process.nextTick(() => child.emit("exit", Number(process.env.OPEN_STATUS ?? 0), null)); return child; };
       globalThis.fetch = async () =>
         new Response(JSON.stringify([{ type: "page", url: "app://index.html", webSocketDebuggerUrl: "ws://127.0.0.1:1/" }]), {
           status: 200,
@@ -974,6 +1173,10 @@ test("macOS launcher never launches or terminates after an inconclusive process 
       const ps = events.commands.filter((entry) => entry.command === "/bin/ps");
       assert.ok(ps.length > 0 && ps.every((entry) => Number.isFinite(entry.timeout) && entry.timeout! > 0));
     }
+
+    const refused = runLauncher({ OPEN_STATUS: "1" });
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /\/usr\/bin\/open failed to launch Codex \(exit 1\)/);
 
     for (const mode of ["etimedout", "null"]) {
       const result = runLauncher({ OPTIONAL_MODE: mode });
@@ -1105,11 +1308,38 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
         await writeFile(join(legacy, "watcher.lock/pid"), `${process.pid}\n`);
         await writeFile(join(legacy, "t3code.json"), '{"token":"stale-fixture"}\n', { mode: 0o600 });
       }
+      let connect: ReturnType<typeof spawn> | undefined;
+      if (scenario === "live") {
+        // A T3 connect command still pairing after both watchers stopped; it releases its lock when done.
+        connect = spawn(
+          process.execPath,
+          [
+            "-e",
+            `const fs = require("node:fs"), [calls, legacy, seen] = process.argv.slice(1);
+            const lock = legacy + "/t3code-connect.lock";
+            fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "a".repeat(32) }), { mode: 0o600 });
+            const timer = setInterval(() => {
+              let stopped = 0;
+              try { stopped = JSON.parse(fs.readFileSync(calls, "utf8")).length; } catch {}
+              if (stopped < 2) return;
+              clearInterval(timer);
+              setTimeout(() => { fs.writeFileSync(seen, String(fs.existsSync(legacy))); fs.rmSync(lock, { force: true }); }, 400);
+            }, 10);`,
+            callsPath,
+            legacy,
+            join(root, "legacy-during-connect"),
+          ],
+          { stdio: "ignore" },
+        );
+        while (!(await exists(join(legacy, "t3code-connect.lock"))))
+          await new Promise((resolve) => setTimeout(resolve, 10));
+      }
       const result = spawnSync(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
         env: { ...process.env, HOME: root, PREFLIGHT_FAIL: String(preflightFails), INSTALL_SCENARIO: scenario },
         encoding: "utf8",
         timeout: 35_000,
       });
+      connect?.kill();
       assert.equal(result.status, scenario === "live" || scenario === "both" ? 0 : 1, result.stderr);
       const calls = JSON.parse(await readFile(callsPath, "utf8")) as string[][];
       if (preflightFails || scenario === "busy") {
@@ -1135,6 +1365,11 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
       } else if (scenario === "live") {
         assert.match(result.stdout, /installed and watcher running/);
         assert.match(result.stdout, /Moved Agent Deck data/);
+        assert.equal(
+          await readFile(join(root, "legacy-during-connect"), "utf8"),
+          "true",
+          "the state root must not move while a T3 connect command holds its lock",
+        );
         assert.deepEqual(
           calls.slice(0, 2).map((args) => args[0]),
           ["bootout", "bootout"],
@@ -1218,6 +1453,7 @@ test("macOS launcher rejects discovery redirects and accepts a valid loopback fi
         return { status: 0, stdout: line + "\\n", stderr: "" };
       }
       if (command === "/usr/bin/mdfind") return { status: 0, stdout: appPath + "\\n", stderr: "" };
+      ${codesignMock}
       if (command === "/usr/bin/plutil") {
         const payload = JSON.parse(fs.readFileSync(args[5], "utf8"));
         return { status: 0, stdout: String(payload[args[1]]), stderr: "" };
@@ -1393,6 +1629,7 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
           return { status: 0, stdout: pid + " 1 Tue Oct 13 10:00:00 2026 " + executablePath + "\\n", stderr: "" };
         }
         if (command === "/usr/bin/mdfind") return { status: 0, stdout: newerApp ?? "", stderr: "" };
+        ${codesignMock}
         if (command === "/usr/bin/plutil") {
           const value = JSON.parse(readFileSync(args[5], "utf8"))[args[1]];
           return { status: 0, stdout: value, stderr: "" };

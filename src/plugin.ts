@@ -59,6 +59,9 @@ import {
   UsageOverview,
 } from "#stream-deck";
 
+const PARENT_CHECK_INTERVAL_MS = 5_000;
+const initialParentPid = process.ppid;
+
 const controller = new DeckController({
   codex: new CodexSource(
     (message) => streamDeck.logger.info(message),
@@ -135,9 +138,11 @@ void controller.start().catch((error) => streamDeck.logger.error(`Codex-Verbindu
 
 // A signal listener replaces Node's default termination, so the handler must exit itself.
 let shuttingDown = false;
+let parentWatch: NodeJS.Timeout | undefined;
 function shutdown(): void {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(parentWatch);
   const timeout = setTimeout(() => process.exit(0), 2_000);
   timeout.unref();
   void Promise.resolve(controller.stop())
@@ -149,3 +154,22 @@ function shutdown(): void {
 }
 process.once("SIGTERM", shutdown);
 process.once("SIGINT", shutdown);
+
+/** POSIX re-parents an orphan; Windows keeps the old parent PID, so the process itself must be probed. */
+function parentIsAlive(): boolean {
+  if (process.ppid !== initialParentPid) return false;
+  try {
+    process.kill(initialParentPid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+// A crashed Stream Deck sends no signal, which would leave this process polling forever.
+if (initialParentPid > 1) {
+  parentWatch = setInterval(() => {
+    if (!parentIsAlive()) shutdown();
+  }, PARENT_CHECK_INTERVAL_MS);
+  parentWatch.unref();
+}

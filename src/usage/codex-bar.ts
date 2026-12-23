@@ -118,10 +118,6 @@ function rememberProjection(path: string, entry: SnapshotCacheEntry): void {
   }
 }
 
-export function parseCodexBarUsage(value: unknown, now = Date.now()): UsageSnapshot | undefined {
-  return selectNewestEntry(projectCodexBarEntries(value), now);
-}
-
 function projectCodexBarEntries(value: unknown): SnapshotEntry[] {
   if (!record(value) || !Array.isArray(value.entries)) return [];
   return value.entries.flatMap((entry) => {

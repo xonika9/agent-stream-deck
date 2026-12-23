@@ -4,7 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parseCodexBarUsage, readCodexBarUsage, selectUsageWindow } from "#usage";
+import type { UsageSnapshot } from "#agents";
+import { readCodexBarUsage, selectUsageWindow } from "#usage";
 
 const NOW = Date.parse("2026-09-17T20:00:00Z");
 const POSIX_ONLY = { skip: process.platform === "win32" };
@@ -37,45 +38,53 @@ async function withDirectory(run: (root: string) => Promise<void>): Promise<void
   }
 }
 
-test("projects only bounded Codex quota windows", () => {
-  const usage = parseCodexBarUsage(
-    {
-      generatedAt: "2026-09-17T20:00:00Z",
-      entries: [
-        {
-          provider: "codex",
-          updatedAt: "2026-09-17T19:59:00Z",
-          creditsRemaining: 123,
-          tokenUsage: { sessionTokens: 999 },
-          dailyUsage: [{ costUSD: 99 }],
-          usageRows: [
-            {
-              id: "session",
-              title: "5 hours",
-              percentLeft: 75,
-              window: {
-                usedPercent: 99,
-                windowMinutes: 300,
-                resetsAt: "2026-09-17T22:00:00Z",
-                resetDescription: "private copy",
-              },
+/** Publishes `value` as a CodexBar snapshot file and reads it back at `NOW`. */
+async function readSnapshot(value: unknown): Promise<UsageSnapshot | undefined> {
+  let usage: UsageSnapshot | undefined;
+  await withDirectory(async (root) => {
+    const path = join(root, "widget-snapshot.json");
+    await writeFile(path, JSON.stringify(value), { mode: 0o600 });
+    usage = await readCodexBarUsage([path], NOW);
+  });
+  return usage;
+}
+
+test("projects only bounded Codex quota windows", POSIX_ONLY, async () => {
+  const usage = await readSnapshot({
+    generatedAt: "2026-09-17T20:00:00Z",
+    entries: [
+      {
+        provider: "codex",
+        updatedAt: "2026-09-17T19:59:00Z",
+        creditsRemaining: 123,
+        tokenUsage: { sessionTokens: 999 },
+        dailyUsage: [{ costUSD: 99 }],
+        usageRows: [
+          {
+            id: "session",
+            title: "5 hours",
+            percentLeft: 75,
+            window: {
+              usedPercent: 99,
+              windowMinutes: 300,
+              resetsAt: "2026-09-17T22:00:00Z",
+              resetDescription: "private copy",
             },
-            {
-              id: "weekly",
-              title: "Weekly",
-              percentLeft: 40,
-              window: {
-                usedPercent: 60,
-                windowMinutes: 10080,
-                resetsAt: "2026-09-21T20:00:00Z",
-              },
+          },
+          {
+            id: "weekly",
+            title: "Weekly",
+            percentLeft: 40,
+            window: {
+              usedPercent: 60,
+              windowMinutes: 10080,
+              resetsAt: "2026-09-21T20:00:00Z",
             },
-          ],
-        },
-      ],
-    },
-    NOW,
-  );
+          },
+        ],
+      },
+    ],
+  });
 
   assert.deepEqual(usage, {
     observedAt: Date.parse("2026-09-17T19:59:00Z"),
@@ -103,7 +112,7 @@ test("projects only bounded Codex quota windows", () => {
   assert.doesNotMatch(JSON.stringify(usage), /private copy|sessionTokens|costUSD|creditsRemaining/u);
 });
 
-test("recognizes standard windows within one minute of 300 and 10080 minutes", () => {
+test("recognizes standard windows within one minute of 300 and 10080 minutes", POSIX_ONLY, async () => {
   const cases = [
     [298, "other"],
     [299, "five-hour"],
@@ -117,44 +126,38 @@ test("recognizes standard windows within one minute of 300 and 10080 minutes", (
     [10_082, "other"],
   ] as const;
   for (const [windowMinutes, kind] of cases) {
-    const usage = parseCodexBarUsage(
-      {
-        entries: [
-          {
-            provider: "codex",
-            updatedAt: NOW,
-            usageRows: [{ id: "row", percentLeft: 50, window: { windowMinutes } }],
-          },
-        ],
-      },
-      NOW,
-    );
+    const usage = await readSnapshot({
+      entries: [
+        {
+          provider: "codex",
+          updatedAt: NOW,
+          usageRows: [{ id: "row", percentLeft: 50, window: { windowMinutes } }],
+        },
+      ],
+    });
     assert.equal(usage?.windows[0]?.kind, kind, `${windowMinutes} minutes`);
   }
 });
 
-test("keeps recognized windows when more than eight distinct rows exist", () => {
+test("keeps recognized windows when more than eight distinct rows exist", POSIX_ONLY, async () => {
   const extraRows = Array.from({ length: 8 }, (_, index) => ({
     id: `extra-${index}`,
     percentLeft: 50,
     window: { windowMinutes: 60 + index },
   }));
-  const usage = parseCodexBarUsage(
-    {
-      entries: [
-        {
-          provider: "codex",
-          updatedAt: NOW,
-          usageRows: [
-            ...extraRows,
-            { id: "five", percentLeft: 75, window: { windowMinutes: 300 } },
-            { id: "weekly", percentLeft: 40, window: { windowMinutes: 10_080 } },
-          ],
-        },
-      ],
-    },
-    NOW,
-  );
+  const usage = await readSnapshot({
+    entries: [
+      {
+        provider: "codex",
+        updatedAt: NOW,
+        usageRows: [
+          ...extraRows,
+          { id: "five", percentLeft: 75, window: { windowMinutes: 300 } },
+          { id: "weekly", percentLeft: 40, window: { windowMinutes: 10_080 } },
+        ],
+      },
+    ],
+  });
   assert.ok(usage);
   assert.equal(usage.windows.length, 8);
   assert.deepEqual(
@@ -165,46 +168,32 @@ test("keeps recognized windows when more than eight distinct rows exist", () => 
   assert.equal(selectUsageWindow(usage, "weekly")?.id, "weekly");
 });
 
-test("uses primary and secondary when rows are absent", () => {
-  const usage = parseCodexBarUsage(
-    {
-      entries: [
-        {
-          provider: { id: "codex" },
-          updatedAt: NOW,
-          primary: { usedPercent: 10, windowMinutes: 300 },
-          secondary: { usedPercent: 20, windowMinutes: 10080 },
-        },
-      ],
-    },
-    NOW,
-  );
+test("uses primary and secondary when rows are absent", POSIX_ONLY, async () => {
+  const usage = await readSnapshot({
+    entries: [
+      {
+        provider: { id: "codex" },
+        updatedAt: NOW,
+        primary: { usedPercent: 10, windowMinutes: 300 },
+        secondary: { usedPercent: 20, windowMinutes: 10080 },
+      },
+    ],
+  });
   assert.deepEqual(
     usage?.windows.map((window) => window.kind),
     ["five-hour", "weekly"],
   );
 });
 
-test("rejects stale, future, malformed, and non-Codex entries", () => {
-  assert.equal(
-    parseCodexBarUsage(
-      { entries: [{ provider: "codex", updatedAt: NOW - 300_001, usageRows: [{ percentLeft: 50 }] }] },
-      NOW,
-    ),
-    undefined,
-  );
-  assert.equal(
-    parseCodexBarUsage(
-      { entries: [{ provider: "codex", updatedAt: NOW + 60_001, usageRows: [{ percentLeft: 50 }] }] },
-      NOW,
-    ),
-    undefined,
-  );
-  assert.equal(
-    parseCodexBarUsage({ entries: [{ provider: "claude", updatedAt: NOW, usageRows: [{ percentLeft: 50 }] }] }, NOW),
-    undefined,
-  );
-  assert.equal(parseCodexBarUsage({ entries: "wrong" }, NOW), undefined);
+test("rejects stale, future, malformed, and non-Codex entries", POSIX_ONLY, async () => {
+  const entry = (provider: string, updatedAt: number) => ({
+    entries: [{ provider, updatedAt, usageRows: [{ percentLeft: 50 }] }],
+  });
+  assert.equal((await readSnapshot(entry("codex", NOW)))?.windows[0]?.remainingPercent, 50);
+  assert.equal(await readSnapshot(entry("codex", NOW - 300_001)), undefined);
+  assert.equal(await readSnapshot(entry("codex", NOW + 60_001)), undefined);
+  assert.equal(await readSnapshot(entry("claude", NOW)), undefined);
+  assert.equal(await readSnapshot({ entries: "wrong" }), undefined);
 });
 
 test("rechecks freshness against the current time for reused snapshots", POSIX_ONLY, async () => {

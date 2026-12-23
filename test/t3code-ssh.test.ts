@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdtemp, mkdir, readFile, stat, symlink, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rename, stat, symlink, writeFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -504,7 +504,7 @@ test("T3 SSH setup preserves unrelated configuration and rejects non-object root
     [
       'import childProcess from "node:child_process";',
       'import { EventEmitter } from "node:events";',
-      'import { appendFileSync } from "node:fs";',
+      'import { appendFileSync, renameSync } from "node:fs";',
       'import { syncBuiltinESMExports } from "node:module";',
       "childProcess.spawn = (command) => {",
       '  if (command !== "/usr/bin/ssh") throw new Error("Unexpected command");',
@@ -515,6 +515,7 @@ test("T3 SSH setup preserves unrelated configuration and rejects non-object root
       '  child.stdin.end = (chunk = "") => {',
       "    const request = JSON.parse(chunk);",
       '    appendFileSync(process.env.STUB_SSH_LOG, JSON.stringify(request) + "\\n");',
+      "    if (process.env.STUB_MIGRATE) renameSync(...JSON.parse(process.env.STUB_MIGRATE));",
       "    const response = request.pair",
       '      ? { environmentId: "paired-environment", token: "paired-fixture-token" }',
       "      : { schemaVersion: 2, threads: [] };",
@@ -528,14 +529,14 @@ test("T3 SSH setup preserves unrelated configuration and rejects non-object root
       "syncBuiltinESMExports();",
     ].join("\n"),
   );
-  const run = (args: string[]) =>
+  const run = (args: string[], env: Record<string, string> = {}) =>
     new Promise<{ code: number | null; output: string }>((resolve, reject) => {
       const child = childProcess.spawn(
         process.execPath,
         ["--import", import.meta.resolve("tsx"), "--import", pathToFileURL(stub).href, script, ...args],
         {
           cwd: projectRoot,
-          env: { ...process.env, HOME: home, STUB_SSH_LOG: sshLog },
+          env: { ...process.env, HOME: home, STUB_SSH_LOG: sshLog, ...env },
           stdio: "pipe",
         },
       );
@@ -595,6 +596,17 @@ test("T3 SSH setup preserves unrelated configuration and rejects non-object root
       reuseRequests.some((entry) => entry.pair === true),
       false,
     );
+
+    // The launcher moves the pre-rename state root while SSH pairing is still running.
+    const legacyRoot = join(home, "Library", "Application Support", "CodexDeck");
+    await rename(root, legacyRoot);
+    await writeFile(join(legacyRoot, "t3code.json"), JSON.stringify({ ...preserved, sshConnections: [remote] }));
+    const migrated = await run(["new-host"], { STUB_MIGRATE: JSON.stringify([legacyRoot, root]) });
+    assert.equal(migrated.code, 0, migrated.output);
+    assert.equal(await readFile(configPath, "utf8"), saved, "the pairing lands in the moved state root");
+    assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+    await assert.rejects(stat(legacyRoot), { code: "ENOENT" });
+    await assert.rejects(stat(join(root, "t3code-connect.lock")), { code: "ENOENT" });
 
     const damaged = { host: "damaged-host", environmentId: "damaged-environment", token: "private damaged token" };
     await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [damaged, remote] }));

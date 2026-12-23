@@ -351,6 +351,23 @@ export async function waitForLoopbackPort(port: number, timeoutMs: number, signa
   return false;
 }
 
+// The reserved port is free until ssh binds it, so whatever answers there may belong to another process.
+export async function verifyLoopbackListenerPid(pid: number, port: number, signal: AbortSignal): Promise<boolean> {
+  if (process.platform !== "darwin") return true;
+  const output = await new Promise<string>((resolve) => {
+    execFile(
+      "/usr/sbin/lsof",
+      ["-nP", "-a", "-p", String(pid), `-iTCP:${port}`, "-sTCP:LISTEN"],
+      { timeout: 3_000, signal, env: { PATH: "/usr/bin:/bin:/usr/sbin", LC_ALL: "C" } },
+      (error, stdout) => resolve(error ? "" : stdout),
+    );
+  });
+  return output.split("\n").some((line) => {
+    const match = /\sTCP (?:127\.0\.0\.1|\[::1\]|\*):(\d+) \(LISTEN\)$/u.exec(line.trimEnd());
+    return match !== null && Number(match[1]) === port && line.trim().split(/\s+/u)[1] === String(pid);
+  });
+}
+
 export async function terminateProcessGroup(child: OpenCodeProcess): Promise<void> {
   try {
     if (process.platform !== "win32") process.kill(-child.pid, "SIGTERM");

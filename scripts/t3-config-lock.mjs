@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 const LOCK_TIMEOUT_MS = 30000;
 const LOCK_RETRY_MS = 100;
+const LOCK_FILE_NAME = "t3code-connect.lock";
 const LOCK_FILE_LIMIT = 1024;
 const TOKEN_PATTERN = /^[0-9a-f]{32}$/u;
 
@@ -154,7 +155,7 @@ export async function withT3ConfigLock(update) {
   if (process.platform !== "darwin") throw new Error("T3 connection requires macOS");
   const root = t3StateRoot();
   await mkdir(root, { recursive: true, mode: 0o700 });
-  const path = join(root, "t3code-connect.lock");
+  const path = join(root, LOCK_FILE_NAME);
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   let lock;
   let owner;
@@ -185,5 +186,8 @@ export async function withT3ConfigLock(update) {
   } finally {
     await lock.close().catch(() => {});
     await removeIfUnchanged(path, info, owner.token);
+    // The launcher may have renamed CodexDeck to AgentDeck meanwhile, taking this lock file along.
+    const currentRoot = t3StateRoot();
+    if (currentRoot !== root) await removeIfUnchanged(join(currentRoot, LOCK_FILE_NAME), info, owner.token);
   }
 }

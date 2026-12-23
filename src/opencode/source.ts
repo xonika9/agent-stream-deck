@@ -1,5 +1,5 @@
-import type { CodexHost, HostHealth, RoutedAgentSlot, TaskSource, TaskSourceSet } from "#agents";
-import { shouldCollectOpenCode, toTaskSourceSet } from "#agents";
+import type { CodexHost, HostHealth, RoutedAgentSlot, TaskSourceSet } from "#agents";
+import { shouldCollectOpenCode } from "#agents";
 import { taskIdentity } from "./collection-utils.js";
 import { foregroundOpenCode } from "./open.js";
 import { getOrCreateOpenCodeIdentitySecret } from "./secret.js";
@@ -18,6 +18,7 @@ export class OpenCodeSource {
   private localHost?: CodexHost;
   private demanded = false;
   private hideT3Tasks = false;
+  private readonly loggedFailures = new Map<string, "unavailable" | "incompatible">();
   private readonly listeners = new Set<() => void>();
   private unsubscribeCollector?: () => void;
 
@@ -61,15 +62,11 @@ export class OpenCodeSource {
     return true;
   }
 
-  async syncDemand(
-    taskSource: TaskSourceSet | TaskSource,
-    host: CodexHost | undefined,
-    stopped: boolean,
-  ): Promise<void> {
-    const demanded = !stopped && shouldCollectOpenCode(toTaskSourceSet(taskSource), process.platform);
+  async syncDemand(taskSource: TaskSourceSet, host: CodexHost | undefined, stopped: boolean): Promise<void> {
+    const demanded = !stopped && shouldCollectOpenCode(taskSource, process.platform);
     const wasDemanded = this.demanded;
     this.demanded = demanded;
-    this.hideT3Tasks = toTaskSourceSet(taskSource).has("T3 Code");
+    this.hideT3Tasks = taskSource.has("T3 Code");
     this.localHost = host;
     if (demanded && this.preparation) return this.preparation;
     if (demanded && this.openCodeCollector) {
@@ -112,6 +109,7 @@ export class OpenCodeSource {
     this.unsubscribeCollector = undefined;
     const collector = this.openCodeCollector;
     this.openCodeCollector = undefined;
+    this.loggedFailures.clear();
     this.openCodeSlots = [];
     this.openCodeHealth = { state: "connecting", reason: "awaiting-snapshot", changedAt: Date.now() };
     this.notify();
@@ -170,9 +168,12 @@ export class OpenCodeSource {
 
   private applyOpenCodeSnapshot(snapshot: OpenCodeCollectorSnapshot): void {
     if (!this.localHost || snapshot.observedAt === 0) return;
-    const healthy = snapshot.connections.some(
-      (connection) => connection.health === "ready" || connection.health === "capacity-exceeded",
-    );
+    this.logConnectionChanges(snapshot);
+    const healthy =
+      snapshot.connections.length > 0 &&
+      snapshot.connections.every(
+        (connection) => connection.health === "ready" || connection.health === "capacity-exceeded",
+      );
     const observedAt = snapshot.observedAt || Date.now();
     this.openCodeHealth = healthy
       ? { state: "ready", changedAt: observedAt }
@@ -183,6 +184,19 @@ export class OpenCodeSource {
       .map(({ task, observedAt: connectionObservedAt }, sourceSlot) =>
         openCodeTaskSlot(task, sourceSlot, connectionObservedAt, this.localHost!),
       );
+  }
+
+  private logConnectionChanges(snapshot: OpenCodeCollectorSnapshot): void {
+    const present = new Set(snapshot.connections.map((connection) => connection.connectionId));
+    for (const connectionId of this.loggedFailures.keys())
+      if (!present.has(connectionId)) this.loggedFailures.delete(connectionId);
+    for (const { connectionId, health } of snapshot.connections) {
+      if (health === "unavailable" || health === "incompatible") {
+        if (this.loggedFailures.get(connectionId) === health) continue;
+        this.loggedFailures.set(connectionId, health);
+        this.log(`OpenCode connection ${health}.`);
+      } else if (this.loggedFailures.delete(connectionId)) this.log("OpenCode connection restored.");
+    }
   }
 }
 

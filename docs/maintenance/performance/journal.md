@@ -1475,3 +1475,12 @@ SQLite (`PRAGMA quick_check` — `ok`) и архив вложений. Отбо�
 | CodexBar повторные чтения | `src/usage/codex-bar.ts`, `test/codex-bar-usage.test.ts` | 29,65 → 3,51 мс (50×3×150 КиБ; holdout 1 МиБ: 113,05 → 3,38 мс) | −86,81% | `PLATEAU` (`DEGRADED, NOT_PROVEN`) |
 
 Оговорки: все попытки шли inline (`DEGRADED`); замеры локальные синтетические (`NOT_PROVEN` для живого приложения, Windows, Fedora и физического Stream Deck). Для `4ad413b` (минимальное экранирование `data:image/svg+xml`) перед релизом требуется проверка живым приложением Stream Deck.
+
+## 2026-12-23 — защитные ограничения повторов по итогам полного `ce-code-review`
+
+База: `86da403`. Без заявления измеренного выигрыша CPU/латентности (`NOT_PROVEN` на живых Windows и SSH-хостах; замеры «до/после» не проводились):
+
+- **Windows PowerShell discovery (`src/codex/bridge.ts`):** при закрытом Codex повторный скан `powershell.exe` в `discoverDebugPort` ограничен интервалом 15 с на экземпляр моста; проверка `codex-micro-bridge.json` выполняется на каждом опросе, прерванные сканы не кэшируются, кэш сбрасывается при успехе и `close()`.
+- **Отказы SSH в T3 и OpenCode (`src/t3code/source.ts`, `src/opencode/collector.ts`):** при подряд идущих ошибках SSH задержка следующей попытки растёт экспоненциально от 5 с до 5 мин и немедленно сбрасывается при успехе или изменении настроек/конфигурации.
+- **macOS `codesign` в `launcher/macos/agent-deck-macos.ts`:** добавлена проверка подписи OpenAI (`2DC432GLL2`) в `installationFromApp` с кэшированием по `plistFingerprint` (отрицательный результат на 60 с, таймаут 20 с не кэшируется). Наблюдённый локальный read-only замер на `/Applications/ChatGPT.app`: холодный вызов ~1,8 с, повторный из кэша ~0,24 с.
+

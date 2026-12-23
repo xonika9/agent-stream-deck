@@ -71,6 +71,10 @@ const REASONING_ENCODER_KEYS: Record<ReasoningAdjustment, "ENC_CW" | "ENC_CC"> =
 };
 
 const SOCKET_CLOSE_TIMEOUT_MS = 500;
+const WINDOWS_PROCESS_SCAN_INTERVAL_MS = 15_000;
+
+/** The last failed Windows process scan; each one costs a PowerShell launch. */
+type WindowsScanCache = { failure?: { at: number; error: Error } };
 
 export class CodexMicroRendererBridge {
   private socket?: WebSocket;
@@ -86,6 +90,7 @@ export class CodexMicroRendererBridge {
   private readonly agentPresses = new WeakMap<AbortSignal, AgentDispatchPlan>();
   private sessionOwnership = new CodexSessionOwnershipIndex();
   private readonly evaluationNamespace = randomUUID();
+  private readonly windowsScan: WindowsScanCache = {};
 
   constructor(private readonly log: (message: string) => void) {}
 
@@ -275,6 +280,7 @@ export class CodexMicroRendererBridge {
     this.connectionAbort = undefined;
     this.connecting = undefined;
     this.lastSnapshot = undefined;
+    this.windowsScan.failure = undefined;
     this.sessionOwnership = this.sessionOwnership.fork();
     this.disconnect();
   }
@@ -336,7 +342,7 @@ export class CodexMicroRendererBridge {
   }
 
   private async connect(generation: number, signal: AbortSignal): Promise<void> {
-    const port = await discoverDebugPort(signal);
+    const port = await discoverDebugPort(signal, this.windowsScan);
     this.checkGeneration(generation);
     const targets = await fetchDiscoveryJson<DebugTarget[]>(`http://127.0.0.1:${port}/json/list`, signal);
     this.checkGeneration(generation);
@@ -529,9 +535,12 @@ export function retainEvaluationPromise(expression: string, id: string | number)
   })()`;
 }
 
-async function discoverDebugPort(signal: AbortSignal): Promise<number> {
+async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCache): Promise<number> {
   const fromFile = await readPortFile();
-  if (fromFile && (await isDebugPort(fromFile, signal))) return fromFile;
+  if (fromFile && (await isDebugPort(fromFile, signal))) {
+    windowsScan.failure = undefined;
+    return fromFile;
+  }
   signal.throwIfAborted();
   if (process.platform === "darwin") {
     const executablePath = await readMacCodexExecutablePath();
@@ -551,6 +560,20 @@ async function discoverDebugPort(signal: AbortSignal): Promise<number> {
   if (process.platform !== "win32")
     throw new Error("Die native Codex-Micro-Brücke wird auf dieser Plattform nicht unterstützt.");
 
+  const recent = windowsScan.failure;
+  if (recent && Date.now() - recent.at < WINDOWS_PROCESS_SCAN_INTERVAL_MS) throw recent.error;
+  try {
+    const port = await scanWindowsDebugPort(signal);
+    windowsScan.failure = undefined;
+    return port;
+  } catch (error) {
+    signal.throwIfAborted();
+    windowsScan.failure = { at: Date.now(), error: error instanceof Error ? error : new Error(String(error)) };
+    throw error;
+  }
+}
+
+async function scanWindowsDebugPort(signal: AbortSignal): Promise<number> {
   const command =
     "$processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -notmatch '--type=' }); if ($processes.Count -eq 0) { '__CODEX_DECK_NOT_RUNNING__' } else { $processes | Where-Object { $_.CommandLine -match '--remote-debugging-port=(\\d+)' } | ForEach-Object { if ($_.CommandLine -match '--remote-debugging-port=(\\d+)') { $Matches[1] } } | Select-Object -Unique }";
   const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {

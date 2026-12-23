@@ -1,4 +1,3 @@
-import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { agentDeckStateRoot } from "../src/runtime/paths.js";
 import { readT3Config, writeT3Config } from "./t3-config-file.mjs";
@@ -12,13 +11,10 @@ function parseArgs(argv: string[]): { host: string; replace: boolean } {
   throw new Error("Expected one SSH alias and optional --replace flag");
 }
 
-async function connect() {
-  if (process.platform !== "darwin") throw new Error("T3 Code SSH connection is supported on macOS only");
-  const { host, replace } = parseArgs(process.argv.slice(2));
-  validateSshHost(host);
-  const root = agentDeckStateRoot("darwin");
-  const path = join(root, "t3code.json");
-  const config = await readT3Config(path);
+type SshConnection = ReturnType<typeof validateSshConnection>;
+
+async function readSaved(root: string, host: string) {
+  const config = await readT3Config(join(root, "t3code.json"));
   const saved = config.sshConnections ?? [];
   if (!Array.isArray(saved) || saved.length > 8) throw new Error("Invalid saved connections");
   let targetEntryInvalid = false;
@@ -30,24 +26,49 @@ async function connect() {
       return [];
     }
   });
-  const dropped = saved.length - connections.length;
-  if (targetEntryInvalid && !replace) {
+  return { config, connections, targetEntryInvalid, dropped: saved.length - connections.length };
+}
+
+function withConnection(connections: SshConnection[], paired: SshConnection): SshConnection[] {
+  const others = connections.filter((item) => item.host !== paired.host);
+  if (others.some((item) => item.environmentId === paired.environmentId)) throw new Error("Duplicate environment");
+  if (others.length === connections.length) {
+    if (connections.length >= 8) throw new Error("Connection limit");
+    return [...connections, paired];
+  }
+  return connections.map((item) => (item.host === paired.host ? paired : item));
+}
+
+async function connect() {
+  if (process.platform !== "darwin") throw new Error("T3 Code SSH connection is supported on macOS only");
+  const { host, replace } = parseArgs(process.argv.slice(2));
+  validateSshHost(host);
+  let root = agentDeckStateRoot("darwin");
+  let saved = await readSaved(root, host);
+  if (saved.targetEntryInvalid && !replace) {
     throw new Error("Saved SSH connection for this host is invalid; re-run with --replace.");
   }
-  const existingIndex = connections.findIndex((connection) => connection.host === host);
-  if (existingIndex >= 0 && !replace) {
-    await t3SshRequest(host, connections[existingIndex]!, new AbortController().signal);
+  const existing = saved.connections.find((connection) => connection.host === host);
+  let paired: SshConnection | undefined;
+  if (existing && !replace) {
+    await t3SshRequest(host, existing, new AbortController().signal);
   } else {
-    if (existingIndex < 0 && connections.length >= 8) throw new Error("Connection limit");
-    const paired = await t3SshRequest(host, { pair: true }, new AbortController().signal);
-    const connection = validateSshConnection({ ...(paired as object), host });
-    if (connections.some((item, index) => index !== existingIndex && item.environmentId === connection.environmentId))
-      throw new Error("Duplicate environment");
-    if (existingIndex >= 0) connections[existingIndex] = connection;
-    else connections.push(connection);
+    if (!existing && saved.connections.length >= 8) throw new Error("Connection limit");
+    const reply = await t3SshRequest(host, { pair: true }, new AbortController().signal);
+    paired = validateSshConnection({ ...(reply as object), host });
   }
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  await writeT3Config(path, { ...config, sshConnections: connections });
+  // Pairing can outlast the launcher's wait for this lock, so CodexDeck may have become AgentDeck by now.
+  // The lock already created the directory; creating it here could bring the old one back.
+  const currentRoot = agentDeckStateRoot("darwin");
+  if (currentRoot !== root) {
+    root = currentRoot;
+    saved = await readSaved(root, host);
+  }
+  const { config, connections, dropped } = saved;
+  await writeT3Config(join(root, "t3code.json"), {
+    ...config,
+    sshConnections: paired ? withConnection(connections, paired) : connections,
+  });
   if (dropped > 0)
     console.warn(`Removed ${dropped} invalid saved SSH connection(s) from the configuration; pair those hosts again.`);
   console.log("T3 Code SSH read-only connection ready; existing local connection preserved.");

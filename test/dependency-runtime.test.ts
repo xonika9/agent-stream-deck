@@ -591,6 +591,52 @@ test("bundled plugin registers every manifest action UUID exactly once", async (
   await verifyPluginManifest(repositoryRoot, join(directory, "plugin.mjs"));
 });
 
+test("bundled plugin exits by itself after its parent process disappears", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-deck-orphan-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await build({
+    ...buildOptions("plugin", true),
+    entryPoints: [join(repositoryRoot, "src/plugin.ts")],
+    outfile: join(directory, "plugin.mjs"),
+    plugins: [stubSdkPlugin],
+  });
+  await writeFile(
+    join(directory, "child.mjs"),
+    `
+    import { writeFileSync } from "node:fs";
+    // Deliver the multi-second parent check sooner.
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (callback, delay, ...rest) =>
+      realSetInterval(callback, delay >= 1_000 ? 50 : delay, ...rest);
+    process.on("exit", (code) => writeFileSync("exited", String(code)));
+    setTimeout(() => process.exit(9), 6_000);
+    await import("./plugin.mjs");
+    setTimeout(() => writeFileSync("ready", ""), 200);
+    `,
+  );
+  await writeFile(
+    join(directory, "parent.mjs"),
+    `
+    import { spawn } from "node:child_process";
+    import { existsSync } from "node:fs";
+    spawn(process.execPath, ["child.mjs"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+    while (!existsSync("ready") && !existsSync("exited")) await new Promise((resolve) => setTimeout(resolve, 10));
+    process.exit(existsSync("exited") ? 1 : 0);
+    `,
+  );
+  await promisify(execFile)(process.execPath, ["parent.mjs"], {
+    cwd: directory,
+    env: { ...process.env, HOME: directory, LOCALAPPDATA: directory },
+    timeout: 8_000,
+  });
+  let exitCode = "";
+  for (let attempt = 0; attempt < 800 && !exitCode; attempt++) {
+    exitCode = await readFile(join(directory, "exited"), "utf8").catch(() => "");
+    if (!exitCode) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(exitCode, "0", "the orphan stops cleanly; 9 marks the fixture deadline");
+});
+
 test("plugin action verification rejects missing registrations and duplicate UUIDs", async (context) => {
   const scenarios = [
     {

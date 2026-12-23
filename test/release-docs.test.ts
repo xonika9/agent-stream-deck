@@ -7,6 +7,7 @@ import { dirname, join, posix } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { crc32 } from "node:zlib";
 import { finalizeReleaseDirectory } from "../scripts/finalize-release.mjs";
 import { stageReleaseDirectory } from "../scripts/prepare-release.mjs";
 import { manifestVersionForPackage } from "../scripts/release-version.mjs";
@@ -32,39 +33,52 @@ async function fileHashes(directory: string): Promise<Record<string, string>> {
   return hashes;
 }
 
-function storedZip(name: string, value: string): Buffer {
-  const nameBytes = Buffer.from(name);
-  const contents = Buffer.from(value);
-  let crc = 0xffffffff;
-  for (const byte of contents) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+type ZipEntry = { name: string; value: string; mode?: number };
+
+function storedZip(...entries: ZipEntry[]): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let localOffset = 0;
+  for (const { name, value, mode = 0 } of entries) {
+    const nameBytes = Buffer.from(name);
+    const contents = Buffer.from(value);
+    const crc = crc32(contents);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(contents.length, 18);
+    local.writeUInt32LE(contents.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE((3 << 8) | 20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(contents.length, 20);
+    central.writeUInt32LE(contents.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE((mode << 16) >>> 0, 38);
+    central.writeUInt32LE(localOffset, 42);
+    locals.push(local, nameBytes, contents);
+    centrals.push(central, nameBytes);
+    localOffset += local.length + nameBytes.length + contents.length;
   }
-  crc = (crc ^ 0xffffffff) >>> 0;
-  const local = Buffer.alloc(30);
-  local.writeUInt32LE(0x04034b50, 0);
-  local.writeUInt16LE(20, 4);
-  local.writeUInt32LE(crc, 14);
-  local.writeUInt32LE(contents.length, 18);
-  local.writeUInt32LE(contents.length, 22);
-  local.writeUInt16LE(nameBytes.length, 26);
-  const central = Buffer.alloc(46);
-  central.writeUInt32LE(0x02014b50, 0);
-  central.writeUInt16LE(20, 4);
-  central.writeUInt16LE(20, 6);
-  central.writeUInt32LE(crc, 16);
-  central.writeUInt32LE(contents.length, 20);
-  central.writeUInt32LE(contents.length, 24);
-  central.writeUInt16LE(nameBytes.length, 28);
-  const localSize = local.length + nameBytes.length + contents.length;
-  const centralSize = central.length + nameBytes.length;
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(1, 8);
-  end.writeUInt16LE(1, 10);
-  end.writeUInt32LE(centralSize, 12);
-  end.writeUInt32LE(localSize, 16);
-  return Buffer.concat([local, nameBytes, contents, central, nameBytes, end]);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(Buffer.concat(centrals).length, 12);
+  end.writeUInt32LE(localOffset, 16);
+  return Buffer.concat([...locals, ...centrals, end]);
+}
+
+function macLauncherEntries(label: string): ZipEntry[] {
+  return [
+    { name: "agent-deck-launcher-macos/agent-deck-macos.mjs", value: `// ${label}\n`, mode: 0o100644 },
+    { name: "agent-deck-launcher-macos/start-agent-deck.sh", value: "#!/bin/zsh\n", mode: 0o100755 },
+    { name: "agent-deck-launcher-macos/Start Agent Deck.command", value: "#!/bin/zsh\n", mode: 0o100755 },
+  ];
 }
 
 async function createReleaseFixture() {
@@ -75,15 +89,21 @@ async function createReleaseFixture() {
   await mkdir(destination, { recursive: true });
   await mkdir(sourceDirectory, { recursive: true });
   const archives = {
-    plugin: storedZip("plugin/manifest.json", '{"Name":"New"}\n'),
-    windows: storedZip("windows/README.txt", "new windows\n"),
-    mac: storedZip("mac/README.txt", "new mac\n"),
-    suppliedMac: storedZip("mac/README.txt", "previous mac\n"),
+    plugin: storedZip({ name: "plugin/manifest.json", value: '{"Name":"New"}\n' }),
+    windows: storedZip({ name: "windows/README.txt", value: "new windows\n" }),
+    mac: storedZip(...macLauncherEntries("new mac")),
+    suppliedMac: storedZip(...macLauncherEntries("previous mac")),
   };
   const pluginSource = join(sourceDirectory, releasePluginName);
   await writeFile(pluginSource, archives.plugin);
-  await writeFile(join(destination, releasePluginName), storedZip("plugin/manifest.json", '{"Name":"Old"}\n'));
-  await writeFile(join(destination, releaseWindowsArchive), storedZip("windows/README.txt", "old windows\n"));
+  await writeFile(
+    join(destination, releasePluginName),
+    storedZip({ name: "plugin/manifest.json", value: '{"Name":"Old"}\n' }),
+  );
+  await writeFile(
+    join(destination, releaseWindowsArchive),
+    storedZip({ name: "windows/README.txt", value: "old windows\n" }),
+  );
   await writeFile(join(destination, releaseMacArchive), archives.suppliedMac);
   await writeFile(join(destination, "stale.txt"), "stale\n", "utf8");
   await writeFile(join(destination, "SHA256SUMS.txt"), "previous checksums\n", "utf8");
@@ -187,6 +207,40 @@ test("release staging keeps the previous release when the audit rejects the cand
       (error: { stderr?: Buffer }) =>
         /watcher-state\.json: private runtime state must not be packaged/.test(String(error.stderr)),
     );
+    assert.deepEqual(await fileHashes(destination), before);
+    assert.deepEqual(await readdir(outputs), ["release-v26.12.8.2"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("release staging rejects an unusable macOS launcher archive and keeps the previous release", async () => {
+  const { root, outputs, destination, options, archives } = await createReleaseFixture();
+  try {
+    const before = await fileHashes(destination);
+    const entries = macLauncherEntries("broken");
+    const withMode = (suffix: string, mode: number) =>
+      storedZip(...entries.map((entry) => (entry.name.endsWith(suffix) ? { ...entry, mode } : entry)));
+    const cases: Array<[Buffer, RegExp]> = [
+      [storedZip(...entries.slice(1)), /is missing agent-deck-macos\.mjs/],
+      [withMode("start-agent-deck.sh", 0o100644), /start-agent-deck\.sh is not executable/],
+      [withMode("Start Agent Deck.command", 0o100644), /Start Agent Deck\.command is not executable/],
+      [withMode("agent-deck-macos.mjs", 0o120755), /agent-deck-macos\.mjs is not a regular file/],
+      [Buffer.from("not a ZIP"), /is unreadable/],
+    ];
+    for (const [archive, expected] of cases) {
+      const supplied = join(root, "supplied.zip");
+      await writeFile(supplied, archive);
+      for (const source of [
+        { packageMac: macArchivePackager(archive) },
+        { suppliedMacArchive: supplied, packageMac: async () => false },
+      ]) {
+        await assert.rejects(
+          stageReleaseDirectory({ ...options, packageWindows: archivePackager(archives.windows), ...source }),
+          expected,
+        );
+      }
+    }
     assert.deepEqual(await fileHashes(destination), before);
     assert.deepEqual(await readdir(outputs), ["release-v26.12.8.2"]);
   } finally {

@@ -5,7 +5,7 @@ import { nodeOpenCodeFileAccess } from "./secure-files.js";
 import { AuthenticatedOpenCodeClient } from "./client.js";
 import { OpenCodeTaskState } from "./state.js";
 import type {
-  OpenCodeCollectorDependencies,
+  OpenCodeCollectorDependencies as BaseDependencies,
   OpenCodeProcess,
   OpenCodeCollectorSnapshot,
   OpenCodeConnectionSnapshot,
@@ -20,7 +20,6 @@ export type {
   OpenCodeConnectionSnapshot,
   OpenCodeCollectorSnapshot,
   OpenCodeProcess,
-  OpenCodeCollectorDependencies,
 } from "./contracts.js";
 import {
   REGISTRATION_LIMIT,
@@ -45,12 +44,23 @@ import {
   spawnProcess,
   reserveLoopbackPort,
   waitForLoopbackPort,
+  verifyLoopbackListenerPid,
   terminateProcessGroup,
   sshTunnelArgs,
   reapOrphanedTunnels,
   TUNNEL_FORWARD_PLACEHOLDER,
 } from "./ssh.js";
 import { mapConcurrent, unavailable } from "./collection-utils.js";
+
+export interface OpenCodeCollectorDependencies extends BaseDependencies {
+  verifyTunnelListener?(pid: number, port: number, signal: AbortSignal): Promise<boolean>;
+}
+
+type ResolvedDependencies = OpenCodeCollectorDependencies &
+  Required<Pick<OpenCodeCollectorDependencies, "verifyTunnelListener">>;
+
+const SSH_RETRY_BASE_MS = 5_000;
+const SSH_RETRY_MAX_MS = 300_000;
 
 type Environment = {
   connectionId: string;
@@ -62,6 +72,8 @@ type Environment = {
   client: AuthenticatedOpenCodeClient;
   pending?: Promise<void>;
   readiness?: AbortController;
+  sshFailures: number;
+  nextSshAttemptAt: number;
 };
 type Work = {
   environment: Environment;
@@ -75,7 +87,7 @@ type ConnectionCandidate = {
   complete: boolean;
 };
 
-function defaultDependencies(): OpenCodeCollectorDependencies {
+function defaultDependencies(): ResolvedDependencies {
   const home = homedir();
   return {
     homeDirectory: home,
@@ -90,6 +102,7 @@ function defaultDependencies(): OpenCodeCollectorDependencies {
     spawn: spawnProcess,
     reserveLoopbackPort,
     waitForLoopbackPort,
+    verifyTunnelListener: verifyLoopbackListenerPid,
     terminateProcessGroup,
     reapOrphanedTunnels,
   };
@@ -97,7 +110,7 @@ function defaultDependencies(): OpenCodeCollectorDependencies {
 
 export class OpenCodeCollector {
   private readonly secret: Buffer;
-  private readonly deps: OpenCodeCollectorDependencies;
+  private readonly deps: ResolvedDependencies;
   private readonly state = new OpenCodeTaskState();
   private readonly local = new Map<string, Environment>();
   private readonly remote = new Map<string, Environment>();
@@ -300,6 +313,8 @@ export class OpenCodeCollector {
               local: true,
               connection,
               client: new AuthenticatedOpenCodeClient(this.deps),
+              sshFailures: 0,
+              nextSshAttemptAt: 0,
             });
           }
         }
@@ -354,6 +369,8 @@ export class OpenCodeCollector {
             server,
             target,
             client: new AuthenticatedOpenCodeClient(this.deps),
+            sshFailures: 0,
+            nextSshAttemptAt: 0,
           });
         }
       }
@@ -429,6 +446,7 @@ export class OpenCodeCollector {
     if (environment.pending) return environment.pending;
     const pending = (async () => {
       if (!environment.connection && environment.server) {
+        if (this.deps.now() < environment.nextSshAttemptAt) return;
         await this.enqueue(environment, true, async () => {
           try {
             const connection = await this.openSsh(environment.server!, environment.connectionId, environment);
@@ -437,12 +455,18 @@ export class OpenCodeCollector {
               return;
             }
             environment.connection = connection;
+            environment.sshFailures = 0;
+            environment.nextSshAttemptAt = 0;
             const { tunnel } = connection;
             if (tunnel) void tunnel.exited.then(() => this.invalidateTunnel(environment, connection, tunnel));
           } catch {
             if (!this.active(environment)) return;
-            this.snapshots.set(environment.connectionId, unavailable(environment.connectionId, this.deps.now()));
-            this.publish(this.deps.now());
+            const now = this.deps.now();
+            environment.sshFailures++;
+            environment.nextSshAttemptAt =
+              now + Math.min(SSH_RETRY_MAX_MS, SSH_RETRY_BASE_MS * 2 ** Math.min(environment.sshFailures - 1, 6));
+            this.snapshots.set(environment.connectionId, unavailable(environment.connectionId, now));
+            this.publish(now);
           }
         });
       }
@@ -606,6 +630,9 @@ export class OpenCodeCollector {
     try {
       const ready = await this.deps.waitForLoopbackPort(localPort, FETCH_TIMEOUT_MS, readiness.signal);
       if (!ready || readiness.signal.aborted || !this.active(environment)) throw new Error("ssh-forward");
+      if (!(await this.deps.verifyTunnelListener(tunnel.pid, localPort, readiness.signal)))
+        throw new Error("ssh-tunnel-listener-mismatch");
+      if (readiness.signal.aborted || !this.active(environment)) throw new Error("stopped");
       const endpoint = `http://127.0.0.1:${localPort}`;
       const connection: Connection = {
         connectionId,

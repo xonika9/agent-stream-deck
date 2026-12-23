@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
-import type { CodexHost, HostHealth, RoutedAgentSlot, TaskSource, TaskSourceSet } from "#agents";
-import { toTaskSourceSet } from "#agents";
+import type { CodexHost, HostHealth, RoutedAgentSlot, TaskSourceSet } from "#agents";
 import {
   asRecord,
   defaultT3ConfigPath,
@@ -20,6 +19,7 @@ import { readSavedSshConnections, T3CredentialRejectedError, T3SshUnavailableErr
 const TERMINAL_WINDOW_MS = 5 * 60_000;
 const MAX_ACKNOWLEDGED = 1_000;
 const SSH_READ_INTERVAL_MS = 5_000;
+const SSH_RETRY_MAX_MS = 300_000;
 const REMOTE_NAMESPACE_PREFIX = "ssh:";
 const LOCAL_ESCAPE_PREFIX = "local:";
 
@@ -33,6 +33,7 @@ type Environment = {
   read: (request: AbortController) => Promise<RecordValue>;
   readInterval: number;
   nextReadAt?: number;
+  consecutiveFailures?: number;
   slots: RoutedAgentSlot[];
   delegations: Map<string, ThreadRef>;
   state: "connecting" | "ready" | "degraded";
@@ -70,8 +71,8 @@ export class T3CodeSource {
     return () => this.listeners.delete(listener);
   }
 
-  syncDemand(source: TaskSourceSet | TaskSource, host: CodexHost | undefined, stopped: boolean): void {
-    const demanded = !stopped && host?.platform === "darwin" && toTaskSourceSet(source).has("T3 Code");
+  syncDemand(source: TaskSourceSet, host: CodexHost | undefined, stopped: boolean): void {
+    const demanded = !stopped && host?.platform === "darwin" && source.has("T3 Code");
     const hostChanged = this.host?.hostId !== host?.hostId;
     this.host = host;
     if (demanded === this.demanded && !hostChanged) return;
@@ -227,11 +228,18 @@ export class T3CodeSource {
         );
         environment.delegations = delegations;
         environment.state = "ready";
+        environment.consecutiveFailures = 0;
         if (this.reportedFailures.delete(environment.identity))
           this.log(`T3 Code ${environment.logLabel} connection recovered.`);
         this.publish();
       } catch (error) {
         if (!current()) return;
+        if (environment.readInterval > 0) {
+          const failures = (environment.consecutiveFailures ?? 0) + 1;
+          environment.consecutiveFailures = failures;
+          environment.nextReadAt =
+            Date.now() + Math.min(SSH_RETRY_MAX_MS, environment.readInterval * 2 ** Math.min(failures - 1, 6));
+        }
         this.reportFailure(environment, failureReason(error));
         if (!(error instanceof Error && error.name === "TimeoutError" && environment.state === "ready"))
           environment.slots = [];

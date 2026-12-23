@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { WebSocketServer } from "ws";
 // @ts-expect-error Build options are shared with plain ESM release scripts.
 import { buildOptions } from "../scripts/build-options.mjs";
 import test from "node:test";
@@ -21,10 +25,11 @@ import {
   retainEvaluationPromise,
   selectCodexMainTarget,
 } from "#codex";
-import { ADDITIONAL_KEYCAPS, OFFICIAL_KEYCAP_IDS } from "#codex";
+import { OFFICIAL_KEYCAP_IDS } from "#codex";
 import { visualStatusFromMicro } from "#agents";
 import type { MicroSnapshot } from "#agents";
 import { SNAPSHOT_EXPRESSION } from "../src/codex/renderer-expressions.js";
+import { agentDeckStateRoot } from "../src/runtime/paths.js";
 
 test("official Micro statuses map to the Stream Deck color states and unknown states stay idle", () => {
   for (const [micro, visual] of [
@@ -68,6 +73,92 @@ test("macOS watcher state excludes CodexBar false positives before bridge discov
     ),
     true,
   );
+});
+
+test("Windows polls reuse a failed process scan for 15 seconds but follow a new port file at once", {
+  skip: process.platform === "win32" ? "a shell script stands in for powershell.exe" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-windows-scan-"));
+  const originalDirectory = process.cwd();
+  const originalPlatform = process.platform;
+  const originalPath = process.env.PATH;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  const server = createServer((request, response) => {
+    const { port } = server.address() as AddressInfo;
+    const target = { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main` };
+    response.end(JSON.stringify(request.url === "/json/list" ? [target] : {}));
+  });
+  const sockets = new WebSocketServer({ server });
+  let evaluations = 0;
+  sockets.on("connection", (socket) =>
+    socket.on("message", (raw) => {
+      evaluations++;
+      socket.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { result: { value: true } } }));
+    }),
+  );
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    process.chdir(originalDirectory);
+    process.env.PATH = originalPath;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+    server.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const scans = join(directory, "scans");
+  await writeFile(scans, "");
+  await writeFile(
+    join(directory, "powershell.exe"),
+    `#!/bin/sh\necho scan >> "${scans}"\necho __CODEX_DECK_NOT_RUNNING__\n`,
+    { mode: 0o755 },
+  );
+  const scanCount = async () => (await readFile(scans, "utf8")).split("\n").length - 1;
+  process.env.PATH = `${directory}${delimiter}${originalPath}`;
+  // Windows state paths use backslashes, which POSIX reads as one relative name; keep it inside the fixture.
+  process.chdir(directory);
+  process.env.LOCALAPPDATA = "state";
+  Object.defineProperty(process, "platform", { value: "win32" });
+  context.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+
+  const poll = () => bridge.sendEncoder(1);
+  await assert.rejects(poll(), CodexNotRunningError);
+  context.mock.timers.tick(14_999);
+  await assert.rejects(poll(), CodexNotRunningError);
+  assert.equal(await scanCount(), 1, "a poll within 15 seconds repeats the outcome without PowerShell");
+  context.mock.timers.tick(1);
+  await assert.rejects(poll(), CodexNotRunningError);
+  assert.equal(await scanCount(), 2, "the scan runs again after 15 seconds");
+  bridge.close();
+  await assert.rejects(poll(), CodexNotRunningError);
+  assert.equal(await scanCount(), 3, "closing the bridge forgets the outcome");
+
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  const portFile = join(stateRoot, "codex-micro-bridge.json");
+  await writeFile(portFile, JSON.stringify({ port: (server.address() as AddressInfo).port }));
+  await poll();
+  assert.equal(evaluations, 1, "the next poll connects through the new port file");
+  assert.equal(await scanCount(), 3);
+
+  const connection = [...sockets.clients][0]!;
+  const closed = once(connection, "close");
+  connection.terminate();
+  await closed;
+  await rm(portFile);
+  // Until the bridge notices the lost socket, a poll may still use it or fail with the disconnect.
+  let outcome: unknown;
+  for (let attempt = 0; attempt < 200 && !(outcome instanceof CodexNotRunningError); attempt++) {
+    outcome = await poll().catch((error: unknown) => error);
+  }
+  assert.ok(outcome instanceof CodexNotRunningError);
+  assert.equal(await scanCount(), 4, "a successful connection clears the earlier outcome");
 });
 
 test("renderer bridge discovers hashed modules at runtime and keeps Codex field names no harness executes", async () => {
@@ -777,16 +868,48 @@ test("manifest exposes both dedicated reasoning adjustment buttons", async () =>
   assert.deepEqual(manifest.OS.map(({ Platform }) => Platform).sort(), ["mac", "windows"]);
 });
 
+const STANDALONE_KEYCAPS: ReadonlyArray<{ id: string; slug: string }> = [
+  { id: "FAST", slug: "fast" },
+  { id: "APPR", slug: "approve" },
+  { id: "REJ", slug: "reject" },
+  { id: "SPLIT", slug: "split" },
+  { id: "NEW", slug: "new-task" },
+  { id: "MIND+", slug: "reasoning-up" },
+  { id: "MIND-", slug: "reasoning-down" },
+  { id: "CODEX", slug: "codex" },
+  { id: "BUG", slug: "bug" },
+  { id: "OAI", slug: "openai-docs" },
+  { id: "TERM", slug: "terminal" },
+  { id: "DWN", slug: "download" },
+  { id: "DEL", slug: "archive" },
+  { id: "NAV", slug: "browser" },
+  { id: "MAGIC", slug: "pin" },
+  { id: "DIFF", slug: "diff" },
+  { id: "PLAY", slug: "play" },
+  { id: "GIT", slug: "git-commit" },
+  { id: "BRCH", slug: "branch" },
+  { id: "MRG", slug: "merge" },
+  { id: "PR", slug: "pull-request" },
+  { id: "PAINT", slug: "add-photos" },
+  { id: "LAB", slug: "lab" },
+  { id: "PARTY", slug: "side-chat" },
+  { id: "TIME", slug: "tasks" },
+  { id: "SETUP", slug: "settings" },
+  { id: "FOLD", slug: "open-folder" },
+  { id: "UPL", slug: "add-files" },
+  { id: "APPS", slug: "skills" },
+];
+
 test("all official keycaps are covered by standalone or native actions", async () => {
   const manifest = JSON.parse(await readFile(new URL("../static/manifest.json", import.meta.url), "utf8")) as {
     Actions: Array<{ UUID: string }>;
   };
   const actions = new Set(manifest.Actions.map((action) => action.UUID));
-  for (const keycap of ADDITIONAL_KEYCAPS) {
+  for (const keycap of STANDALONE_KEYCAPS) {
     assert.equal(actions.has(`com.xonika9.codex-deck.keycap-${keycap.slug}`), true, `missing ${keycap.id}`);
   }
   assert.deepEqual(
-    OFFICIAL_KEYCAP_IDS.filter((id) => id !== "MIC" && !ADDITIONAL_KEYCAPS.some((keycap) => keycap.id === id)),
+    OFFICIAL_KEYCAP_IDS.filter((id) => id !== "MIC" && !STANDALONE_KEYCAPS.some((keycap) => keycap.id === id)),
     [],
     "every official keycap except MIC needs a standalone action",
   );

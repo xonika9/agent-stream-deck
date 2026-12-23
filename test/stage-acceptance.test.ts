@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -173,5 +173,63 @@ test("a HEAD change during the run is rejected", async () => {
   } finally {
     await rm(repo, { recursive: true, force: true });
     await rm(join(output, ".."), { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("a report path that exists or lies inside the repository is refused before any check runs", async () => {
+  const repo = await initRepo();
+  const outside = await mkdtemp(join(tmpdir(), "deck-acceptance-out-"));
+  let calls = 0;
+  const run = (outputPath: string) =>
+    runStageAcceptance({
+      repoRoot: repo,
+      outputPath,
+      runCheck: async () => {
+        calls += 1;
+        return { exitCode: 0 };
+      },
+    });
+  try {
+    const existing = join(outside, "existing.json");
+    await writeFile(existing, "keep me\n", "utf8");
+    await assert.rejects(run(existing), /already exists/);
+    assert.equal(await readFile(existing, "utf8"), "keep me\n");
+
+    await assert.rejects(run(join(repo, "note.txt")), /outside the repository/);
+    assert.equal(await readFile(join(repo, "note.txt"), "utf8"), "v1\n");
+    await assert.rejects(run(join(repo, "..report.json")), /outside the repository/);
+    // Both spellings of a symlinked parent name the same repository.
+    await assert.rejects(run(join(await realpath(repo), "report.json")), /outside the repository/);
+    const link = join(outside, "link");
+    await symlink(repo, link, "junction");
+    await assert.rejects(run(join(link, "report.json")), /outside the repository/);
+    assert.equal(calls, 0);
+    assert.equal(git(repo, "status", "--porcelain"), "");
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("a file that appears at the report path during the run is not overwritten", async () => {
+  const repo = await initRepo();
+  const outside = await mkdtemp(join(tmpdir(), "deck-acceptance-out-"));
+  const outputPath = join(outside, "report.json");
+  try {
+    await assert.rejects(
+      runStageAcceptance({
+        repoRoot: repo,
+        outputPath,
+        runCheck: async () => {
+          await writeFile(outputPath, "late file\n", "utf8");
+          return { exitCode: 0 };
+        },
+      }),
+      { code: "EEXIST" },
+    );
+    assert.equal(await readFile(outputPath, "utf8"), "late file\n");
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
   }
 });

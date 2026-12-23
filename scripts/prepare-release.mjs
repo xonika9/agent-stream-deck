@@ -99,6 +99,56 @@ async function removeBestEffort(path, label, warn) {
   }
 }
 
+// The audit that follows checks sizes, checksums and local headers; this reads only names and UNIX modes.
+function zipEntryModes(archive) {
+  let end = -1;
+  for (let offset = archive.length - 22; offset >= Math.max(0, archive.length - 22 - 0xffff); offset -= 1) {
+    if (archive.readUInt32LE(offset) !== 0x06054b50) continue;
+    if (offset + 22 + archive.readUInt16LE(offset + 20) !== archive.length) continue;
+    end = offset;
+    break;
+  }
+  if (end < 0) throw new Error("ZIP end-of-central-directory record not found");
+  const entryCount = archive.readUInt16LE(end + 10);
+  const centralSize = archive.readUInt32LE(end + 12);
+  let offset = archive.readUInt32LE(end + 16);
+  if (offset + centralSize !== end) throw new Error("invalid ZIP central directory bounds");
+  const modes = new Map();
+  for (let index = 0; index < entryCount; index += 1) {
+    if (offset + 46 > end || archive.readUInt32LE(offset) !== 0x02014b50)
+      throw new Error("invalid ZIP central directory entry");
+    const nameEnd = offset + 46 + archive.readUInt16LE(offset + 28);
+    const next = nameEnd + archive.readUInt16LE(offset + 30) + archive.readUInt16LE(offset + 32);
+    if (next > end) throw new Error("invalid ZIP entry bounds");
+    const name = archive.toString("utf8", offset + 46, nameEnd);
+    if (modes.has(name)) throw new Error(`duplicate ZIP entry ${name}`);
+    modes.set(name, archive.readUInt32LE(offset + 38) >>> 16);
+    offset = next;
+  }
+  if (offset !== end) throw new Error("ZIP central directory size mismatch");
+  return modes;
+}
+
+async function validateMacLauncherArchive(archivePath) {
+  const label = `macOS launcher archive ${basename(archivePath)}`;
+  let modes;
+  try {
+    modes = zipEntryModes(await readFile(archivePath));
+  } catch (error) {
+    throw new Error(`${label} is unreadable: ${String(error)}`);
+  }
+  for (const { name, executable } of [
+    { name: "agent-deck-macos.mjs", executable: false },
+    { name: "start-agent-deck.sh", executable: true },
+    { name: "Start Agent Deck.command", executable: true },
+  ]) {
+    const mode = modes.get(`agent-deck-launcher-macos/${name}`);
+    if (mode === undefined) throw new Error(`${label} is missing ${name}.`);
+    if ((mode & 0o170000) !== 0o100000) throw new Error(`${label}: ${name} is not a regular file.`);
+    if (executable && (mode & 0o111) === 0) throw new Error(`${label}: ${name} is not executable.`);
+  }
+}
+
 export async function stageReleaseDirectory(options) {
   const {
     destination,
@@ -120,9 +170,11 @@ export async function stageReleaseDirectory(options) {
   try {
     await copyFile(pluginSource, join(staging, pluginName));
     await packageWindows(join(staging, windowsArchiveName));
-    if (suppliedMacArchive) {
-      await copyFile(suppliedMacArchive, join(staging, macArchiveName));
-    } else if (!(await packageMac(join(staging, macArchiveName)))) {
+    const macArchive = join(staging, macArchiveName);
+    if (suppliedMacArchive) await copyFile(suppliedMacArchive, macArchive);
+    if (suppliedMacArchive || (await packageMac(macArchive))) {
+      await validateMacLauncherArchive(macArchive);
+    } else {
       warn(
         "macOS ZIP omitted. Create it on macOS with scripts/package-macos-release.sh, then rerun with --mac-archive.",
       );

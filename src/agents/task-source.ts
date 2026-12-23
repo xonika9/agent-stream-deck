@@ -34,41 +34,31 @@ export function parseTaskSources(settings: unknown, platform?: NodeJS.Platform):
   return platform !== undefined && platform !== "darwin" ? new Set<TaskSourceName>(["Codex"]) : selected;
 }
 
-export function toTaskSourceSet(sources: TaskSourceSet | TaskSource): TaskSourceSet {
-  if (typeof sources === "string") return parseTaskSources({ taskSource: sources });
-  return sources;
+export function taskSourceNames(sources: TaskSourceSet): TaskSourceName[] {
+  return TASK_SOURCE_NAMES.filter((name) => sources.has(name));
 }
 
-export function taskSourceNames(sources: TaskSourceSet | TaskSource): TaskSourceName[] {
-  const set = toTaskSourceSet(sources);
-  return TASK_SOURCE_NAMES.filter((name) => set.has(name));
+export function taskSourcesEqual(a: TaskSourceSet, b: TaskSourceSet): boolean {
+  return a.size === b.size && TASK_SOURCE_NAMES.every((name) => a.has(name) === b.has(name));
 }
 
-export function taskSourcesEqual(a: TaskSourceSet | TaskSource, b: TaskSourceSet | TaskSource): boolean {
-  const first = toTaskSourceSet(a);
-  const second = toTaskSourceSet(b);
-  return first.size === second.size && TASK_SOURCE_NAMES.every((name) => first.has(name) === second.has(name));
+export function usesActiveQueue(sources: TaskSourceSet, codexPreference: boolean): boolean {
+  return sources.has("OpenCode") || sources.has("T3 Code") || codexPreference;
 }
 
-export function usesActiveQueue(source: TaskSourceSet | TaskSource, codexPreference: boolean): boolean {
-  const set = toTaskSourceSet(source);
-  return set.has("OpenCode") || set.has("T3 Code") || codexPreference;
-}
-
-export function shouldCollectOpenCode(source: TaskSourceSet | TaskSource, platform: NodeJS.Platform): boolean {
-  return platform === "darwin" && toTaskSourceSet(source).has("OpenCode");
+export function shouldCollectOpenCode(sources: TaskSourceSet, platform: NodeJS.Platform): boolean {
+  return platform === "darwin" && sources.has("OpenCode");
 }
 
 export function selectTaskCandidates<T>(
-  source: TaskSourceSet | TaskSource,
+  sources: TaskSourceSet,
   codex: readonly T[],
   openCode: readonly T[],
   t3Code: readonly T[] = [],
 ): T[] {
-  const set = toTaskSourceSet(source);
   return [
-    ...(set.has("Codex") ? codex : []),
-    ...(set.has("OpenCode") ? openCode : []),
-    ...(set.has("T3 Code") ? t3Code : []),
+    ...(sources.has("Codex") ? codex : []),
+    ...(sources.has("OpenCode") ? openCode : []),
+    ...(sources.has("T3 Code") ? t3Code : []),
   ];
 }
