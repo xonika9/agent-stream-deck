@@ -1,5 +1,5 @@
 export const ACTIVE_CATALOG_MAX_CANDIDATES = 256;
-export const ACTIVE_CATALOG_RETRY_DELAY_MS = 15_000;
+const ACTIVE_CATALOG_RETRY_DELAY_MS = 15_000;
 export const SNAPSHOT_MAX_PAYLOAD_BYTES = 64 * 1024;
 
 export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "(url) => import(url)"): string {

@@ -437,6 +437,8 @@ export class OpenCodeCollector {
               return;
             }
             environment.connection = connection;
+            const { tunnel } = connection;
+            if (tunnel) void tunnel.exited.then(() => this.invalidateTunnel(environment, connection, tunnel));
           } catch {
             if (!this.active(environment)) return;
             this.snapshots.set(environment.connectionId, unavailable(environment.connectionId, this.deps.now()));
@@ -447,6 +449,8 @@ export class OpenCodeCollector {
       const connection = environment.connection;
       if (!connection || !this.active(environment) || !this.admitted().includes(environment)) return;
       await this.enqueue(environment, false, async () => {
+        // The tunnel can exit while this work waits in the queue.
+        if (environment.connection !== connection) return;
         let candidate: ConnectionCandidate | undefined;
         let health: "unavailable" | "incompatible" = "unavailable";
         try {
@@ -483,6 +487,18 @@ export class OpenCodeCollector {
     });
     environment.pending = pending;
     return pending;
+  }
+
+  // Another process can bind the freed loopback port, so credentials must never follow a dead tunnel.
+  private invalidateTunnel(environment: Environment, connection: Connection, tunnel: OpenCodeProcess): void {
+    if (environment.connection !== connection) return;
+    environment.connection = undefined;
+    environment.client.stop();
+    void this.terminateChild(tunnel).catch(() => undefined);
+    if (!this.active(environment)) return;
+    const now = this.deps.now();
+    this.snapshots.set(environment.connectionId, unavailable(environment.connectionId, now));
+    this.publish(now);
   }
 
   private async discoverLocal(): Promise<Connection[]> {

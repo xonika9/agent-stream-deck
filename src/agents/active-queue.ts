@@ -1,4 +1,5 @@
 import { threadIdentity, validTimestamp, type HostSnapshot } from "./local-state.js";
+import { isAttentionStatus, isCompletionStatus, isWorkingStatus } from "./status.js";
 import type { RoutedAgentSlot } from "./types.js";
 
 type QueueCandidate = {
@@ -26,9 +27,6 @@ type RankRecord = WorkingRank & {
 type QueueGroup = "attention" | "completion" | "working";
 type QueueState = "idle" | "other" | QueueGroup;
 
-const ATTENTION_STATUSES = new Set(["attention", "approval", "awaiting-approval", "awaiting-response", "error"]);
-const COMPLETION_STATUSES = new Set(["unread", "complete", "completed", "done"]);
-const WORKING_STATUSES = new Set(["working", "thinking"]);
 const GROUP_ORDER: Record<QueueGroup, number> = { attention: 0, completion: 1, working: 2 };
 const RANK_RETENTION_MS = 24 * 60 * 60 * 1_000;
 
@@ -196,9 +194,9 @@ export function projectActiveQueue(
 }
 
 function queueGroup(status: string): QueueGroup | null {
-  if (ATTENTION_STATUSES.has(status)) return "attention";
-  if (COMPLETION_STATUSES.has(status)) return "completion";
-  if (WORKING_STATUSES.has(status)) return "working";
+  if (isAttentionStatus(status) || status === "error") return "attention";
+  if (isCompletionStatus(status)) return "completion";
+  if (isWorkingStatus(status)) return "working";
   return null;
 }
 

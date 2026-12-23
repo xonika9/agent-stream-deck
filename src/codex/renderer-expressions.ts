@@ -25,10 +25,6 @@ export function selectPreferredDebugTarget<T extends { url?: string }>(candidate
   );
 }
 
-export function buildMicroSnapshotExpression(): string {
-  return SNAPSHOT_EXPRESSION;
-}
-
 export const SNAPSHOT_EXPRESSION = `(async () => {
   const urls = await ${buildModuleDiscoveryExpression()};
   const slotSignalsUrl = urls.find((url) => url.includes('/assets/codex-micro-slot-signals-'));

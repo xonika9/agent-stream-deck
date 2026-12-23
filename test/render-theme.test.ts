@@ -173,6 +173,35 @@ test("user-local monochrome SVGs normalize to an off-white dark glyph", () => {
   assert.doesNotMatch(output, /#000(?:000)?\b/i);
 });
 
+const importedGlyph = (attributes: string, theme: "light" | "dark") => {
+  const icon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"${attributes}><path d="M2 2h20v20H2z"/></svg>`;
+  const output = decodeURIComponent(
+    renderImportedKeycap(icon, theme).replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
+  );
+  return output.match(/<g data-icon-source="local-user-file"[^>]*>/)?.[0] ?? "";
+};
+
+test("imported SVGs without a root fill keep the SVG default of a filled glyph", () => {
+  assert.match(importedGlyph("", "light"), / fill="#24292D"/);
+  assert.match(importedGlyph("", "dark"), / fill="#F2F2EE"/);
+  assert.match(importedGlyph(' fill="none"', "dark"), / fill="none"/);
+  assert.match(importedGlyph(' style="fill:none;stroke:#000"', "dark"), / fill="none" stroke="#F2F2EE"/);
+  assert.doesNotMatch(importedGlyph("", "dark"), / stroke/);
+});
+
+test("imported outline SVGs keep the stroke presentation of their root element", () => {
+  assert.match(
+    importedGlyph(
+      ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="bevel"',
+      "dark",
+    ),
+    / fill="none" stroke="#F2F2EE" stroke-width="2" stroke-linecap="round" stroke-linejoin="bevel" /,
+  );
+  const quoted = importedGlyph(` fill="none" stroke="#f00" stroke-width='1"&lt;'`, "light");
+  assert.match(quoted, / stroke="#f00"/, "a colored stroke is not recolored");
+  assert.match(quoted, / stroke-width="1&quot;/, "a quote cannot end the attribute early");
+});
+
 test("imported SVGs reject nested SVG content and use only the root viewBox", () => {
   const nested =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg><path d="M2 2h20v20H2z"/></svg>';

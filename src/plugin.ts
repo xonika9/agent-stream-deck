@@ -133,5 +133,16 @@ for (const pluginAction of [
 void streamDeck.connect().catch(() => streamDeck.logger.error("Stream Deck connection failed."));
 void controller.start().catch((error) => streamDeck.logger.error(`Codex-Verbindung fehlgeschlagen: ${String(error)}`));
 
-process.once("SIGTERM", () => controller.stop());
-process.once("SIGINT", () => controller.stop());
+// A signal listener replaces Node's default termination, so the handler must exit itself.
+let shuttingDown = false;
+function shutdown(): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    controller.stop();
+  } finally {
+    process.exit(0);
+  }
+}
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);

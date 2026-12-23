@@ -1326,13 +1326,15 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
       `
       import childProcess from "node:child_process";
       import { syncBuiltinESMExports } from "node:module";
-      import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+      import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
       import fsp from "node:fs/promises";
       import { join } from "node:path";
       const root = ${JSON.stringify(root)};
-      const app = join(root, "app");
+      const app = process.env.CODEX_DECK_APP_PATH;
+      const newerApp = process.env.NEWER_APP_PATH;
       const executablePath = join(app, "Contents/MacOS/Codex");
       const pid = 4242;
+      let terminated = false;
       const scenario = process.env.SIGNAL_SCENARIO;
       const signalsPath = join(root, "signals-" + scenario + ".log");
       const launchedPath = join(root, "launched-" + scenario + ".json");
@@ -1362,6 +1364,11 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
           throw new Error("Unexpected liveness probe in " + scenario);
         }
         if (signal === "SIGTERM") {
+          if (scenario.startsWith("relaunch-")) {
+            terminated = true;
+            if (scenario === "relaunch-removed") rmSync(app, { recursive: true });
+            throw signalError("ESRCH");
+          }
           if (scenario === "immediate-esrch") throw signalError("ESRCH");
           if (scenario === "initial-eperm") throw signalError("EPERM");
           return true;
@@ -1373,18 +1380,19 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
         if (path === "/Applications" || path === join(root, "Applications")) return Promise.resolve([]);
         throw new Error("Unexpected directory read " + path);
       };
-      childProcess.spawn = (command) => {
+      childProcess.spawn = (command, args) => {
         if (command === "/usr/bin/open") {
-          writeFileSync(launchedPath, "replacement launch attempted\\n");
+          writeFileSync(launchedPath, JSON.stringify(args));
           throw new Error("fixture launch intercepted");
         }
         throw new Error("Unexpected child process " + command);
       };
       childProcess.spawnSync = (command, args) => {
         if (command === "/bin/ps") {
+          if (terminated) return { status: 0, stdout: "1 0 Tue Oct 13 10:00:00 2026 /sbin/launchd\\n", stderr: "" };
           return { status: 0, stdout: pid + " 1 Tue Oct 13 10:00:00 2026 " + executablePath + "\\n", stderr: "" };
         }
-        if (command === "/usr/bin/mdfind") return { status: 0, stdout: "", stderr: "" };
+        if (command === "/usr/bin/mdfind") return { status: 0, stdout: newerApp ?? "", stderr: "" };
         if (command === "/usr/bin/plutil") {
           const value = JSON.parse(readFileSync(args[5], "utf8"))[args[1]];
           return { status: 0, stdout: value, stderr: "" };
@@ -1395,13 +1403,14 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
       syncBuiltinESMExports();
       `,
     );
-    const runScenario = (scenario: string) =>
+    const runScenario = (scenario: string, env: Record<string, string> = {}) =>
       spawnSync(process.execPath, ["--import", mockPath, runtime, "start", "--restart"], {
         env: {
           ...process.env,
           HOME: root,
           CODEX_DECK_APP_PATH: app,
           SIGNAL_SCENARIO: scenario,
+          ...env,
         },
         encoding: "utf8",
         timeout: 20_000,
@@ -1444,6 +1453,35 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
       stillRunningSignals.slice(1).every((line) => line === "4242 0"),
       "only liveness probes follow SIGTERM",
     );
+
+    // A newer installation ranks first once nothing is running; only a vanished bundle may fall back to it.
+    const runningApp = join(root, "Running.app");
+    const newerApp = join(root, "Newer.app");
+    for (const [path, version] of [
+      [runningApp, "1.0"],
+      [newerApp, "9.0"],
+    ] as const) {
+      await mkdir(join(path, "Contents/MacOS"), { recursive: true });
+      await writeFile(
+        join(path, "Contents/Info.plist"),
+        JSON.stringify({
+          CFBundleIdentifier: "com.openai.codex",
+          CFBundleExecutable: "Codex",
+          CFBundleShortVersionString: version,
+          CFBundleVersion: "100",
+        }),
+      );
+      await writeFile(join(path, "Contents/MacOS/Codex"), "fixture executable");
+    }
+    for (const [scenario, expected] of [
+      ["relaunch-same", runningApp],
+      ["relaunch-removed", newerApp],
+    ] as const) {
+      const result = runScenario(scenario, { CODEX_DECK_APP_PATH: runningApp, NEWER_APP_PATH: newerApp });
+      assert.match(result.stderr, /fixture launch intercepted/, scenario);
+      const args = JSON.parse(await readFile(join(root, `launched-${scenario}.json`), "utf8")) as string[];
+      assert.equal(args[args.indexOf("-a") + 1], expected, scenario);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

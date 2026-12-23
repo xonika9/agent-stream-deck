@@ -20,6 +20,11 @@ function run(command, args, options = {}) {
   execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
 }
 
+// Node refuses to spawn .cmd files on Windows without a shell.
+function runNpm(args) {
+  run(npm, args, { shell: process.platform === "win32" });
+}
+
 function parseArguments(argv) {
   const options = {
     version: process.env.CODEX_DECK_RELEASE_VERSION?.trim() || null,
@@ -188,12 +193,12 @@ async function main() {
   }
   const version = await validateReleaseVersions(root, options.version);
 
-  run(npm, ["run", "lint"]);
-  run(npm, ["run", "check:boundaries"]);
-  run(npm, ["run", "check"]);
-  run(npm, ["test"]);
-  run(npm, ["run", "validate"]);
-  run(npm, ["run", "pack"]);
+  runNpm(["run", "lint"]);
+  runNpm(["run", "check:boundaries"]);
+  runNpm(["run", "check"]);
+  runNpm(["test"]);
+  runNpm(["run", "validate"]);
+  runNpm(["run", "pack"]);
 
   const output = join(outputsRoot, `release-v${version}`);
   if (dirname(output) !== outputsRoot) throw new Error("Release output escaped the outputs directory.");

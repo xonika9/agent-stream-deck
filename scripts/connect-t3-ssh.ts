@@ -21,7 +21,14 @@ async function connect() {
   const config = await readT3Config(path);
   const saved = config.sshConnections ?? [];
   if (!Array.isArray(saved) || saved.length > 8) throw new Error("Invalid saved connections");
-  const connections = saved.map(validateSshConnection);
+  const connections = saved.flatMap((entry) => {
+    try {
+      return [validateSshConnection(entry)];
+    } catch {
+      return [];
+    }
+  });
+  const dropped = saved.length - connections.length;
   const existingIndex = connections.findIndex((connection) => connection.host === host);
   if (existingIndex >= 0 && !replace) {
     await t3SshRequest(host, connections[existingIndex]!, new AbortController().signal);
@@ -36,6 +43,8 @@ async function connect() {
   }
   await mkdir(root, { recursive: true, mode: 0o700 });
   await writeT3Config(path, { ...config, sshConnections: connections });
+  if (dropped > 0)
+    console.warn(`Removed ${dropped} invalid saved SSH connection(s) from the configuration; pair those hosts again.`);
   console.log("T3 Code SSH read-only connection ready; existing local connection preserved.");
 }
 

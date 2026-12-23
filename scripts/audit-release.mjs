@@ -33,6 +33,12 @@ const forbiddenFiles = new Set([
   "opencode.settings",
   "server-runtime.json",
 ]);
+// Interrupted atomic writes and rotated logs hold the same private data under derived names.
+const forbiddenFilePatterns = [
+  /^\.?(?:codex-micro-bridge|host|watcher-state|t3code)\.json\..+\.tmp$/iu,
+  /^\.tmp-.+-opencode-identity\.key$/iu,
+  /^watcher\.log\.previous$/iu,
+];
 const protectedKeycaps = new Set(
   "FAST APPR REJ SPLIT MIC CODEX BUG OAI TERM DWN DEL NEW NAV MAGIC DIFF PLAY GIT BRCH MRG PR PAINT LAB PARTY TIME MIND+ MIND- SETUP FOLD UPL APPS".split(
     " ",
@@ -71,7 +77,8 @@ const failures = [];
 function auditContents(path, contents) {
   const name = basename(path);
   if (name === ".DS_Store" || name.startsWith("._")) failures.push(`${path}: platform metadata must not be packaged`);
-  if (forbiddenFiles.has(name.toLowerCase())) failures.push(`${path}: private runtime state must not be packaged`);
+  if (forbiddenFiles.has(name.toLowerCase()) || forbiddenFilePatterns.some((pattern) => pattern.test(name)))
+    failures.push(`${path}: private runtime state must not be packaged`);
   if (extname(name).toLowerCase() === ".svg" && protectedKeycaps.has(name.slice(0, -4).toUpperCase())) {
     failures.push(`${path}: protected Codex keycap SVG must not be packaged`);
   }
@@ -183,6 +190,10 @@ function auditArchive(path, archive) {
     }
     const safeName = safeArchivePath(name);
     offset = nextOffset;
+    const mode = archive.readUInt32LE(entryOffset + 38) >>> 16;
+    if ((mode & 0o170000) === 0o120000) failures.push(`${path}!/${safeName}: symbolic links must not be packaged`);
+    if (!safeName.endsWith("/") && archiveExtensions.has(extname(safeName).toLowerCase()))
+      failures.push(`${path}!/${safeName}: nested archive must not be packaged`);
     if ((flags & 1) !== 0) throw new Error(`${safeName}: encrypted ZIP entries are not supported`);
     if (compressedSize > maxArchiveBytes || uncompressedSize > maxEntryBytes)
       throw new Error(`${safeName}: ZIP entry is too large to audit safely`);

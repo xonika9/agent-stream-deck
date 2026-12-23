@@ -7,7 +7,7 @@ import type { UsageSnapshot, UsageWindow } from "#agents";
 import { usageWindowKind } from "./usage.js";
 
 const MAX_SNAPSHOT_BYTES = 1024 * 1024;
-export const CODEX_BAR_FRESH_MS = 5 * 60 * 1_000;
+const CODEX_BAR_FRESH_MS = 5 * 60 * 1_000;
 const FUTURE_SKEW_MS = 60_000;
 const CACHE_LIMIT = 8;
 

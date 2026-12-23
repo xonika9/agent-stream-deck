@@ -10,7 +10,6 @@ import { agentDeckStateRoot } from "../runtime/paths.js";
 import { OFFICIAL_KEYCAP_IDS, type OfficialKeycapId } from "./keycaps.js";
 import {
   buildEnsureThreadActivatedExpression,
-  buildMicroSnapshotExpression,
   CODEX_DEVICE_STATE,
   SNAPSHOT_EXPRESSION,
   selectPreferredDebugTarget,
@@ -18,7 +17,7 @@ import {
 import { CodexSessionOwnershipIndex } from "./session-ownership.js";
 import type { MicroActionSlot, MicroDirection, MicroSnapshot, ReasoningAdjustment } from "#agents";
 
-export { buildEnsureThreadActivatedExpression, buildMicroSnapshotExpression };
+export { buildEnsureThreadActivatedExpression };
 
 type DebugTarget = {
   type: string;

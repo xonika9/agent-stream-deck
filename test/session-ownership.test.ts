@@ -655,6 +655,32 @@ test("owned rollout lifecycle clears stale native working and unread colors", as
   }
 });
 
+test("an unterminated rollout older than 15 minutes yields to the native status", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-unterminated-"));
+  try {
+    const threadId = "10000000-0000-4000-8000-000000000020";
+    await writeFile(
+      join(root, `rollout-now-${threadId}.jsonl`),
+      '{"timestamp":"2026-07-21T20:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}\n',
+    );
+    const index = new CodexSessionOwnershipIndex([root], 0);
+    for (const [at, native, slotStatus, sessionStatus] of [
+      ["2026-07-21T20:15:00.000Z", "idle", "working", "working"],
+      ["2026-07-21T20:15:00.001Z", "idle", "idle", "idle"],
+      ["2026-07-21T20:15:00.001Z", "working", "working", "idle"],
+    ] as const) {
+      const value = snapshotFor(threadId, false);
+      value.slots[0]!.status = native;
+      const annotated = await index.annotate(value, Date.parse(at));
+      assert.equal(annotated.slots[0]!.ownedByHost, true);
+      assert.equal(annotated.slots[0]!.status, slotStatus, `native ${native} at ${at}`);
+      assert.equal(annotated.hostSessions?.find((item) => item.threadId === threadId)?.status, sessionStatus);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("an owned idle session preserves native attention as input", async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-deck-owned-attention-"));
   try {
@@ -792,19 +818,16 @@ test("temporary aliases share a UUID suffix without owning or acknowledging the 
   }
 });
 
-test("a missing tracked catalog identity is negatively cached until the planned refresh", async () => {
+test("a missing tracked catalog identity is negatively cached until the planned refresh", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "codex-deck-negative-cache-"));
   try {
     const index = new CodexSessionOwnershipIndex([root], 60_000);
-    const internal = index as unknown as {
-      refresh: (now: number, tracked: Set<string>) => Promise<void>;
-    };
-    const originalRefresh = internal.refresh.bind(index);
-    let scans = 0;
-    internal.refresh = async (now, tracked) => {
-      scans += 1;
-      await originalRefresh(now, tracked);
-    };
+    const scan = context.mock.method(fs, "readdir");
+    syncBuiltinESMExports();
+    context.after(() => {
+      scan.mock.restore();
+      syncBuiltinESMExports();
+    });
     const value = snapshot();
     value.activeCatalog = {
       complete: true,
@@ -822,7 +845,9 @@ test("a missing tracked catalog identity is negatively cached until the planned 
 
     await index.annotate(value, 1_000);
     await index.annotate(value, 1_001);
-    assert.equal(scans, 1);
+    assert.equal(scan.mock.callCount(), 1);
+    await index.annotate(value, 61_000);
+    assert.equal(scan.mock.callCount(), 2, "the planned refresh scans again");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

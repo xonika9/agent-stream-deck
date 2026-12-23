@@ -596,6 +596,21 @@ test("T3 SSH setup preserves unrelated configuration and rejects non-object root
       false,
     );
 
+    const damaged = { host: "damaged-host", environmentId: "damaged-environment", token: "private damaged token" };
+    await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [damaged, remote] }));
+    const repaired = await run(["new-host"]);
+    assert.equal(repaired.code, 0, repaired.output);
+    assert.match(repaired.output, /Removed 1 invalid saved SSH connection/u);
+    assert.doesNotMatch(repaired.output, /damaged|remote-fixture|paired-fixture-token/u);
+    assert.equal(await readFile(configPath, "utf8"), saved, "valid entries survive next to the new host");
+
+    for (const sshConnections of [{ marker: "not-an-array" }, Array.from({ length: 9 }, () => damaged)]) {
+      const original = JSON.stringify({ ...preserved, sshConnections });
+      await writeFile(configPath, original);
+      assert.equal((await run(["new-host"])).code, 1);
+      assert.equal(await readFile(configPath, "utf8"), original);
+    }
+
     for (const original of ["null", '[{"marker":"private-root-fixture"}]', '"private-root-fixture"']) {
       await writeFile(configPath, original, { mode: 0o600 });
       const invalid = await run(["new-host"]);

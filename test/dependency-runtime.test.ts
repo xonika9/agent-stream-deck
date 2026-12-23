@@ -366,8 +366,15 @@ test("bundled plugin and actions contain rejected SDK connect, command, and aler
     const failures = [];
     process.on("unhandledRejection", (error) => failures.push(String(error)));
     await import("./plugin.mjs");
-    await new Promise((resolve) => setTimeout(resolve, 100));
     const events = globalThis.__sdkEvents;
+    const settled = () =>
+      events.some(([kind, message]) => kind === "error" && /Stream Deck connection failed/.test(message)) &&
+      events.some(([kind]) => kind === "get-global-settings");
+    for (let attempt = 0; attempt < 500 && !settled(); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(events.some(([kind]) => kind === "get-global-settings"), "controller startup reads its settings");
     const kinds = events.map(([kind]) => kind);
     const connect = kinds.indexOf("connect");
     const lastRegistration = kinds.lastIndexOf("register-action");

@@ -1,12 +1,13 @@
 import { watch } from "node:fs";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { relative, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 
 const PLUGIN_UUID = "com.xonika9.codex-deck";
 const WATCH_ROOTS = ["src", "static"];
 const GENERATED_FILES = new Set(["static/imgs/plugin-icon.png", "static/imgs/plugin-icon@2x.png"]);
-const streamDeckCli = resolve("node_modules", ".bin", process.platform === "win32" ? "streamdeck.cmd" : "streamdeck");
+// Relative, so a checkout path with spaces never reaches the Windows shell unquoted.
+const streamDeckCli = join("node_modules", ".bin", process.platform === "win32" ? "streamdeck.cmd" : "streamdeck");
 
 let building = false;
 let queued = false;
@@ -21,12 +22,12 @@ export function shouldRebuildWatchEvent(root, filename, cwd = process.cwd()) {
   return !GENERATED_FILES.has(normalizeWatchEventPath(root, filename, cwd));
 }
 
-function run(command, args) {
+function run(command, args, { shell = false } = {}) {
   return new Promise((resolveRun, rejectRun) => {
     const child = spawn(command, args, {
       cwd: process.cwd(),
       stdio: "inherit",
-      shell: process.platform === "win32",
+      shell,
     });
     child.once("error", rejectRun);
     child.once("exit", (code, signal) => {
@@ -45,7 +46,7 @@ async function rebuild(reason) {
   console.log(`\n[dev] Rebuilding plugin (${reason})...`);
   try {
     await run(process.execPath, [resolve("scripts/build.mjs")]);
-    await run(streamDeckCli, ["restart", PLUGIN_UUID]);
+    await run(streamDeckCli, ["restart", PLUGIN_UUID], { shell: process.platform === "win32" });
     console.log("[dev] Plugin rebuilt and restarted. Watching for changes...");
   } catch (error) {
     console.error(`[dev] ${String(error)}`);

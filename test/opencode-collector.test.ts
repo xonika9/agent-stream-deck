@@ -17,10 +17,12 @@ import {
 import { AuthenticatedOpenCodeClient } from "../src/opencode/client.js";
 import {
   findOrphanedTunnels,
+  reapOrphanedTunnels,
   spawnProcess,
   sshCommonArgs,
   sshTunnelArgs,
   TUNNEL_FORWARD_PLACEHOLDER,
+  terminateProcessGroup,
   waitForLoopbackPort,
 } from "../src/opencode/ssh.js";
 
@@ -1543,6 +1545,81 @@ test("keeps the full startup budget for a living tunnel and authenticates after 
   }
 });
 
+test("an established tunnel that exits between polls never receives credentials on its freed port", async () => {
+  const now = 3_000_000;
+  const idle = now - 1_000;
+  const routes = basicRoutes(now);
+  routes["/api/session?parentID=null&order=desc&limit=100"] = response({
+    data: [session("ses_done", idle, { outcome: "succeeded", idle })],
+    cursor: {},
+  });
+  routes["/api/info"] = ({ authorization }) =>
+    authorization ? response({ version: "2.0.5", pid: 77 }) : response({}, 401);
+  const processes = sshProcesses(7401, 7402);
+  let exitTunnel!: (code: number) => void;
+  processes[1]!.exited = new Promise((resolve) => {
+    exitTunnel = resolve;
+  });
+  const setup = fixture({
+    now,
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes,
+    processes: [...processes, ...sshProcesses(7403, 7404)],
+  });
+  const ports = [43123, 43124];
+  setup.dependencies.reserveLoopbackPort = async () => ports.shift()!;
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const ready = await startAndRefresh(collector);
+    const task = ready.connections[0]!.tasks[0]!;
+    assert.equal(collector.acknowledgeTask(task.connectionId, task.sessionId, task.terminalAt!), true);
+    const before = setup.requests.length;
+    assert.ok(setup.requests.some((request) => request.authorization && new URL(request.url).port === "43123"));
+
+    const published: string[] = [];
+    collector.subscribe(() => published.push(collector.snapshot().connections[0]!.health));
+    exitTunnel(255);
+    await yieldIO();
+    assert.deepEqual(published, ["unavailable"]);
+    assert.deepEqual(setup.terminated, [7402], "helpers left in the tunnel's process group are cleaned up");
+    assert.equal(await collector.publishTaskViewed(task.connectionId, task.sessionId), false);
+    assert.equal(setup.requests.length, before, "a viewed mark must not reach the freed port");
+
+    const recovered = await collector.refresh();
+    assert.equal(recovered.connections[0]!.health, "ready");
+    const later = setup.requests.slice(before);
+    assert.ok(later.length > 0);
+    assert.ok(later.every((request) => new URL(request.url).port === "43124"));
+  } finally {
+    await collector.stop();
+  }
+});
+
+test("terminating a process group kills members that ignore SIGTERM", async () => {
+  // The grandchild holds the inherited stdout open, so the exit settles only once the whole group is gone.
+  const stubborn = 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1_000);';
+  const grandchild = `${stubborn} console.log("ready");`;
+  const child = await spawnProcess(
+    process.execPath,
+    [
+      "-e",
+      `${stubborn} require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(grandchild)}], { stdio: ["ignore", "inherit", "inherit"] });`,
+    ],
+    { env: { PATH: process.env.PATH }, detached: true },
+  );
+  try {
+    const stdout = child.stdout as Readable;
+    const ready = new Promise<string>((resolve) => stdout.once("data", (chunk) => resolve(String(chunk))));
+    assert.equal(await beforeDeadline(ready, 10_000), "ready\n");
+    await terminateProcessGroup(child);
+    assert.equal(await beforeDeadline(child.exited, 10_000), null, "SIGKILL leaves no exit code");
+  } finally {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {}
+  }
+});
+
 test("stop tears down every SSH process group", async () => {
   let tunnelKilled = false;
   const discovery: OpenCodeProcess = {
@@ -2021,6 +2098,55 @@ test("orphan detection accepts only reparented loopback tunnels of the current u
   assert.deepEqual(findOrphanedTunnels(ps, [template], 501), [101, 102]);
   assert.deepEqual(findOrphanedTunnels(ps, [], 501), []);
 });
+
+void nodeTest(
+  "orphan reaping signals only matching process groups and falls back to the single PID",
+  {
+    skip: process.platform === "darwin" ? false : "orphaned tunnels are reaped only on macOS",
+  },
+  async (context) => {
+    const args = (forward: string, host = "x9-fedora") =>
+      ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), forward, host)].join(" ");
+    const uid = process.getuid!();
+    const listing = [
+      `  401     1   ${uid} ${args("127.0.0.1:50401:127.0.0.1:4096")}`,
+      `  402     1   ${uid} ${args("127.0.0.1:50402:127.0.0.1:4096")}`,
+      `  403     1   ${uid} ${args("127.0.0.1:50403:127.0.0.1:4096", "other-host")}`,
+      `  404   401   ${uid} ${args("127.0.0.1:50404:127.0.0.1:4096")}`,
+      `  405     1   ${uid + 1} ${args("127.0.0.1:50405:127.0.0.1:4096")}`,
+      `  406     1   ${uid} /usr/bin/ssh x9-fedora`,
+    ].join("\n");
+    const commands: string[] = [];
+    context.mock.method(childProcess, "execFile", ((
+      command: string,
+      _args: string[],
+      _options: unknown,
+      callback: (error: Error | null, stdout: string) => void,
+    ) => {
+      commands.push(command);
+      callback(null, listing);
+    }) as never);
+    const signals: Array<[number, string | number | undefined]> = [];
+    context.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+      signals.push([pid, signal]);
+      if (pid === -402) throw Object.assign(new Error("fixture ESRCH"), { code: "ESRCH" });
+      return true;
+    });
+    syncBuiltinESMExports();
+    try {
+      await reapOrphanedTunnels([args(TUNNEL_FORWARD_PLACEHOLDER)]);
+    } finally {
+      context.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(commands, ["/bin/ps"]);
+    assert.deepEqual(signals, [
+      [-401, "SIGTERM"],
+      [-402, "SIGTERM"],
+      [402, "SIGTERM"],
+    ]);
+  },
+);
 
 test("orphan detection rejects reserved, self, overflowing, and out-of-range records", () => {
   const template = ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), TUNNEL_FORWARD_PLACEHOLDER, "x9-fedora")].join(

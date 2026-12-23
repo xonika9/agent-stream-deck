@@ -100,10 +100,15 @@ type BridgeState = HostState & {
   codexVersion: string;
 };
 
-function run(command: string, args: string[], options: { allowFailure?: boolean; timeoutMs?: number } = {}): string {
+function run(
+  command: string,
+  args: string[],
+  options: { allowFailure?: boolean; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
+): string {
   const result = spawnSync(command, args, {
     encoding: "utf8",
     ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
+    ...(options.env === undefined ? {} : { env: options.env }),
   });
   const failed = result.error != null || result.status !== 0;
   if (failed) {
@@ -263,6 +268,11 @@ async function discoverCodexInstallationWithProcesses(): Promise<{
 
 export async function discoverCodexInstallation(): Promise<CodexInstallation> {
   return (await discoverCodexInstallationWithProcesses()).installation;
+}
+
+// Relaunch the bundle that was just stopped; rediscovery could rank a different installation first.
+async function installationAfterStop(stopped: CodexInstallation): Promise<CodexInstallation> {
+  return (await installationFromApp(stopped.appPath)) ?? (await discoverCodexInstallation());
 }
 
 function findMainProcess(installation: CodexInstallation, rows = processRows()): MainProcess | null {
@@ -505,6 +515,7 @@ function safeLog(message: string): void {
 }
 
 const LOCK_INITIALIZATION_GRACE_MS = 5_000;
+const LOCK_OWNER_START_TOLERANCE_MS = 2_000;
 const MAX_PROCESS_ID = 0x7fffffff;
 
 type LockIdentity = { token: string; dev: number; ino: number };
@@ -530,6 +541,19 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+// A process that started after the lock was created cannot be its owner: the PID was reused.
+// Missing or unparseable output keeps the owner live.
+function startedAfterLock(pid: number, lockMtimeMs: number): boolean {
+  const startedMs = Date.parse(
+    run("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+      allowFailure: true,
+      timeoutMs: PROCESS_LISTING_TIMEOUT_MS,
+      env: { ...process.env, LC_ALL: "C" },
+    }),
+  );
+  return Number.isFinite(startedMs) && startedMs > lockMtimeMs + LOCK_OWNER_START_TOLERANCE_MS;
+}
+
 async function removeLockIfOwned(lockPath: string, identity: LockIdentity, allowIncomplete: boolean): Promise<void> {
   const current = await stat(lockPath).catch(() => null);
   if (!current || current.dev !== identity.dev || current.ino !== identity.ino) return;
@@ -550,7 +574,7 @@ export async function acquirePidLock(lockPath = statePaths.watcherLock): Promise
     const owner = await readLockPid(lockPath);
     if (owner === null) {
       if (Date.now() - observed.mtimeMs < LOCK_INITIALIZATION_GRACE_MS) return null;
-    } else if (isProcessAlive(owner)) {
+    } else if (isProcessAlive(owner) && !startedAfterLock(owner, observed.mtimeMs)) {
       return null;
     }
     const stale = `${lockPath}.stale.${process.pid}.${Date.now()}.${randomUUID()}`;
@@ -640,7 +664,7 @@ async function runWatcher(): Promise<number> {
           if (decision.action.type === "restart-for-recovery" && main) {
             await log(`Recovering Codex bridge once for generation ${main.generation} (${decision.action.reason}).`);
             await terminateCodex(main);
-            const refreshed = await discoverCodexInstallation();
+            const refreshed = await installationAfterStop(installation);
             await launchCodex(refreshed, await chooseLoopbackPort());
           }
         }
@@ -899,7 +923,7 @@ async function startOnce(allowRestart: boolean): Promise<number> {
   }
   if (main && !port) {
     await terminateCodex(main);
-    installation = await discoverCodexInstallation();
+    installation = await installationAfterStop(installation);
   }
   if (!port) {
     port = await chooseLoopbackPort();

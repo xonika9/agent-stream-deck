@@ -10,11 +10,11 @@ import { OFFICIAL_KEYCAP_IDS } from "#codex";
 
 const auditScript = fileURLToPath(new URL("../scripts/audit-release.mjs", import.meta.url));
 
-function buildZip(entries: Array<[string, string]>, comment = Buffer.alloc(0), method = 0): Buffer {
+function buildZip(entries: Array<[string, string, number?]>, comment = Buffer.alloc(0), method = 0): Buffer {
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];
   let localOffset = 0;
-  for (const [name, value] of entries) {
+  for (const [name, value, mode = 0] of entries) {
     const nameBytes = Buffer.from(name);
     const contents = Buffer.from(value);
     const compressed = method === 8 ? deflateRawSync(contents) : contents;
@@ -36,6 +36,7 @@ function buildZip(entries: Array<[string, string]>, comment = Buffer.alloc(0), m
     central.writeUInt32LE(compressed.length, 20);
     central.writeUInt32LE(contents.length, 24);
     central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE((mode << 16) >>> 0, 38);
     central.writeUInt32LE(localOffset, 42);
     centralParts.push(central, nameBytes);
     localOffset += local.length + nameBytes.length + compressed.length;
@@ -149,6 +150,14 @@ test("release audit rejects current private state by basename in trees, ZIPs, an
       "Watcher.Stderr.LOG",
       "OpenCode.Settings",
       "Server-Runtime.Json",
+      "t3code.json.4242.tmp",
+      ".tmp-4242-0123456789abcdef-opencode-identity.key",
+      "Watcher.log.previous",
+      ".codex-micro-bridge.json.4242.fixture.tmp",
+      ".host.json.4242.fixture.tmp",
+      "host.json.4242.fixture.tmp",
+      ".watcher-state.json.4242.fixture.tmp",
+      ".t3code.json.4242.fixture.tmp",
     ];
     for (const [index, name] of names.entries()) {
       const dir = join(root, `tree-${index}`);
@@ -184,6 +193,37 @@ test("release audit rejects current private state by basename in trees, ZIPs, an
     await writeFile(join(publicRoot, "provider-mark.svg"), "<svg/>\n", "utf8");
     const publicResult = spawnSync(process.execPath, [auditScript, publicRoot], { encoding: "utf8" });
     assert.equal(publicResult.status, 0, publicResult.stderr);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("release audit rejects symlinks and nested archives inside ZIPs and plugins", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-entry-type-audit-"));
+  try {
+    for (const extension of [".zip", ".streamDeckPlugin"]) {
+      const archive = join(root, `release${extension}`);
+      const audit = async (entries: Array<[string, string, number?]>) => {
+        await writeFile(archive, buildZip(entries));
+        return spawnSync(process.execPath, [auditScript, archive], { encoding: "utf8" });
+      };
+
+      const link = await audit([["bundle/linked.txt", "../../outside", 0o120777]]);
+      assert.equal(link.status, 1);
+      assert.ok(link.stderr.includes("!/bundle/linked.txt: symbolic links must not be packaged"), link.stderr);
+
+      for (const nested of ["bundle/inner.zip", "bundle/Inner.streamDeckPlugin"]) {
+        const result = await audit([[nested, "opaque", 0o100644]]);
+        assert.equal(result.status, 1, nested);
+        assert.ok(result.stderr.includes(`!/${nested}: nested archive must not be packaged`), result.stderr);
+      }
+
+      const regular = await audit([
+        ["bundle/", "", 0o040755],
+        ["bundle/run.sh", "exit 0\n", 0o100755],
+      ]);
+      assert.equal(regular.status, 0, regular.stderr);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

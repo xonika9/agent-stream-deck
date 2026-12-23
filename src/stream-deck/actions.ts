@@ -37,6 +37,28 @@ async function runReported(
   }
 }
 
+/** Sends one release for each held key, whether the key is let go or its page disappears first. */
+class HeldInput {
+  private readonly held = new Map<string, KeyDownEvent["action"]>();
+
+  constructor(
+    private readonly failureMessage: string,
+    private readonly send: (act: 0 | 1) => Promise<void>,
+  ) {}
+
+  press(action: KeyDownEvent["action"]): Promise<void> {
+    this.held.set(action.id, action);
+    return runReported(action, this.failureMessage, () => this.send(1));
+  }
+
+  release(id: string): Promise<void> {
+    const action = this.held.get(id);
+    if (!action) return Promise.resolve();
+    this.held.delete(id);
+    return runReported(action, this.failureMessage, () => this.send(0));
+  }
+}
+
 abstract class FixedKeyAction extends SingletonAction {
   constructor(
     protected readonly controller: DeckController,
@@ -121,11 +143,14 @@ export class Agent6 extends AgentAction {
 }
 
 abstract class MicroKeyAction extends SingletonAction {
+  private readonly input: HeldInput;
+
   constructor(
     private readonly controller: DeckController,
     private readonly slot: MicroActionSlot,
   ) {
     super();
+    this.input = new HeldInput(`Micro action ${slot} failed`, (act) => controller.sendMicroAction(slot, act));
   }
 
   override onWillAppear(ev: WillAppearEvent): void {
@@ -133,60 +158,67 @@ abstract class MicroKeyAction extends SingletonAction {
   }
 
   override onWillDisappear(ev: WillDisappearEvent): void {
+    void this.input.release(ev.action.id);
     this.controller.unregisterMicroAction(ev.action);
   }
 
   override onKeyDown(ev: KeyDownEvent): Promise<void> {
-    return runReported(ev.action, `Micro action ${this.slot} failed`, () =>
-      this.controller.sendMicroAction(this.slot, 1),
-    );
+    return this.input.press(ev.action);
   }
 
   override onKeyUp(ev: KeyUpEvent): Promise<void> {
-    return runReported(ev.action, `Micro action ${this.slot} failed`, () =>
-      this.controller.sendMicroAction(this.slot, 0),
-    );
+    return this.input.release(ev.action.id);
   }
 }
 
-abstract class JoystickAction extends FixedKeyAction {
+abstract class HeldFixedKeyAction extends FixedKeyAction {
   constructor(
     controller: DeckController,
-    private readonly direction: MicroDirection,
     icon: FixedIconSource,
+    private readonly input: HeldInput,
   ) {
     super(controller, icon);
   }
 
+  override onWillDisappear(ev: WillDisappearEvent): void {
+    void this.input.release(ev.action.id);
+    super.onWillDisappear(ev);
+  }
+
   override onKeyDown(ev: KeyDownEvent): Promise<void> {
-    return runReported(ev.action, `Joystick ${this.direction} failed`, () =>
-      this.controller.sendJoystick(this.direction, 1),
-    );
+    return this.input.press(ev.action);
   }
 
   override onKeyUp(ev: KeyUpEvent): Promise<void> {
-    return runReported(ev.action, `Joystick ${this.direction} failed`, () =>
-      this.controller.sendJoystick(this.direction, 0),
+    return this.input.release(ev.action.id);
+  }
+}
+
+abstract class JoystickAction extends HeldFixedKeyAction {
+  constructor(controller: DeckController, direction: MicroDirection, icon: FixedIconSource) {
+    super(
+      controller,
+      icon,
+      new HeldInput(`Joystick ${direction} failed`, (distance) => controller.sendJoystick(direction, distance)),
     );
   }
 }
 
-class EncoderAction extends FixedKeyAction {
+class EncoderAction extends HeldFixedKeyAction {
   constructor(controller: DeckController) {
-    super(controller, { kind: "local", keycapId: "MIND-" });
-  }
-
-  override onKeyDown(ev: KeyDownEvent): Promise<void> {
-    return runReported(ev.action, "Reasoning encoder failed", () => this.controller.sendEncoder(1));
-  }
-
-  override onKeyUp(ev: KeyUpEvent): Promise<void> {
-    return runReported(ev.action, "Reasoning encoder failed", () => this.controller.sendEncoder(0));
+    super(
+      controller,
+      { kind: "local", keycapId: "MIND-" },
+      new HeldInput("Reasoning encoder failed", (act) => controller.sendEncoder(act)),
+    );
   }
 }
+
+/** `cancelled` marks a vanished key or a stopped controller; an ordinary release still reports its failure. */
+type ReasoningHold = { timer?: NodeJS.Timeout; cancelled: boolean };
 
 abstract class ReasoningAdjustmentAction extends FixedKeyAction {
-  private readonly holds = new Map<string, { timer?: NodeJS.Timeout }>();
+  private readonly holds = new Map<string, ReasoningHold>();
 
   constructor(
     controller: DeckController,
@@ -198,7 +230,7 @@ abstract class ReasoningAdjustmentAction extends FixedKeyAction {
 
   override async onKeyDown(ev: KeyDownEvent): Promise<void> {
     if (this.holds.has(ev.action.id)) return;
-    const hold = {};
+    const hold: ReasoningHold = { cancelled: false };
     this.holds.set(ev.action.id, hold);
     await this.repeat(ev, hold, 500);
   }
@@ -207,17 +239,19 @@ abstract class ReasoningAdjustmentAction extends FixedKeyAction {
     this.stop(ev.action.id);
   }
   override onWillDisappear(ev: WillDisappearEvent): void {
+    const hold = this.holds.get(ev.action.id);
+    if (hold) hold.cancelled = true;
     this.stop(ev.action.id);
     super.onWillDisappear(ev);
   }
 
-  private async repeat(ev: KeyDownEvent, hold: { timer?: NodeJS.Timeout }, delay: number): Promise<void> {
+  private async repeat(ev: KeyDownEvent, hold: ReasoningHold, delay: number): Promise<void> {
     if (this.holds.get(ev.action.id) !== hold) return;
     try {
       await this.controller.adjustReasoning(this.direction);
     } catch (error) {
-      if (this.holds.get(ev.action.id) !== hold) return;
-      this.stop(ev.action.id);
+      if (hold.cancelled) return;
+      if (this.holds.get(ev.action.id) === hold) this.stop(ev.action.id);
       await reportActionFailure(ev.action, `Reasoning ${this.direction} failed`, error);
       return;
     }
@@ -233,7 +267,10 @@ abstract class ReasoningAdjustmentAction extends FixedKeyAction {
   }
 
   private stopAll(): void {
-    for (const hold of this.holds.values()) if (hold.timer) clearTimeout(hold.timer);
+    for (const hold of this.holds.values()) {
+      hold.cancelled = true;
+      if (hold.timer) clearTimeout(hold.timer);
+    }
     this.holds.clear();
   }
 }

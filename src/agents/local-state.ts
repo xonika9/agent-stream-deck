@@ -1,10 +1,11 @@
+import { isAttentionStatus, isCompletionStatus, isWorkingStatus } from "./status.js";
 import type { CodexHost, HostSessionPresence, MicroAgentCandidate, MicroSnapshot, RoutedAgentSlot } from "./types.js";
 
 export type HostSnapshot = { host: CodexHost; snapshot: MicroSnapshot; observedAt: number };
 type ActivityRecord = { activityAt: number; signature: string; explicit: number | null; lastSeenAt: number };
 const SESSION_COMPLETION_FALLBACK_MS = 5 * 60_000;
-const ATTENTION_STATUSES = ["attention", "approval", "awaiting-approval", "awaiting-response", "error"] as const;
-const COMPLETION_STATUSES = ["complete", "completed", "done"] as const;
+/** Ordered by priority: the first status present on any mirror wins. */
+const ATTENTION_PRIORITY = ["attention", "approval", "awaiting-approval", "awaiting-response", "error"] as const;
 
 export class LocalActivityIndex {
   private readonly activity = new Map<string, ActivityRecord>();
@@ -147,17 +148,14 @@ function resolveMirrorStatus(
   completionIsRecent: boolean,
   completionAcknowledged: boolean,
 ): string {
-  const attentionStatus = ATTENTION_STATUSES.find((status) =>
+  const attentionStatus = ATTENTION_PRIORITY.find((status) =>
     candidates.some((candidate) => candidate.status === status),
   );
   if (attentionStatus) return attentionStatus;
   if (strongestIsWorking) return strongestStatus;
   if (sessionStatus === "working") return "working";
   if (sessionStatus === "complete" && completionIsRecent && !completionAcknowledged) {
-    return COMPLETION_STATUSES.includes(strongestStatus as (typeof COMPLETION_STATUSES)[number]) ||
-      strongestStatus === "unread"
-      ? strongestStatus
-      : "complete";
+    return isCompletionStatus(strongestStatus) ? strongestStatus : "complete";
   }
   if (completionAcknowledged) return "idle";
   return strongestStatus;
@@ -189,7 +187,7 @@ function mergeMirrors(
   const sessionStatus = session?.status;
   const completionRevision = session?.completionRevision;
   const completionKey = session ? `${owner.host.hostId}:${identity}` : identity;
-  const strongestIsWorking = ["working", "thinking"].includes(strongest.status);
+  const strongestIsWorking = isWorkingStatus(strongest.status);
   if (sessionStatus === "complete" && completionRevision != null && activeLocally && !strongestIsWorking) {
     acknowledgedCompletions.set(completionKey, completionRevision);
   }
@@ -248,18 +246,16 @@ function sessionOwnerIndex(input: HostSnapshot): Map<string, HostSessionPresence
 }
 
 function hostStatusPriority(status: string): number {
-  if (["working", "thinking", "attention", "approval", "awaiting-approval", "awaiting-response"].includes(status))
-    return 3;
-  if (["unread", "error", "complete", "completed", "done"].includes(status)) return 2;
+  if (isWorkingStatus(status) || isAttentionStatus(status)) return 3;
+  if (isCompletionStatus(status) || status === "error") return 2;
   if (status === "idle") return 1;
   return 0;
 }
 
 function mirrorStatusPriority(status: string): number {
-  if (["working", "thinking", "attention", "approval", "awaiting-approval", "awaiting-response"].includes(status))
-    return 4;
-  if (["unread", "error"].includes(status)) return 3;
-  if (["complete", "completed", "done"].includes(status)) return 2;
+  if (isWorkingStatus(status) || isAttentionStatus(status)) return 4;
+  if (status === "unread" || status === "error") return 3;
+  if (isCompletionStatus(status)) return 2;
   if (status === "idle") return 1;
   return 0;
 }

@@ -2,12 +2,13 @@ import type { Stats } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { HostSessionPresence, MicroSnapshot } from "#agents";
+import { isAttentionStatus, isCompletionStatus, type HostSessionPresence, type MicroSnapshot } from "#agents";
 
 const SESSION_FILENAME = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 const THREAD_KEY = /(?:^|:)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const TEMPORARY_THREAD_MARKER = "client-new-thread";
 const COMPLETION_FRESHNESS_MS = 5 * 60_000;
+const SESSION_ACTIVITY_WINDOW_MS = 15 * 60_000;
 const WORK_START_RETENTION_MS = 24 * 60 * 60_000;
 const MAX_RETAINED_WORK_STARTS = 512;
 const MAX_CACHED_SESSION_STATUSES = 512;
@@ -105,14 +106,20 @@ export class CodexSessionOwnershipIndex {
           const sessionId = candidate.conversationId?.toLowerCase();
           const session = sessionId ? allVisibleSessions.get(sessionId) : undefined;
           const ownedByHost = sessionId != null && this.sessionIds.has(sessionId);
-          return { ...candidate, ...ownedSessionFields(candidate.status, session, ownedByHost) };
+          return {
+            ...candidate,
+            ...ownedSessionFields(candidate.status, session, ownedByHost, this.workingIsStale(sessionId, now)),
+          };
         }),
       },
       slots: snapshot.slots.map((slot) => {
         const sessionId = sessionIdFromThreadKey(slot.threadKey);
         const session = sessionId ? allVisibleSessions.get(sessionId) : undefined;
         const ownedByHost = sessionId != null && this.sessionIds.has(sessionId);
-        return { ...slot, ...ownedSessionFields(slot.status, session, ownedByHost) };
+        return {
+          ...slot,
+          ...ownedSessionFields(slot.status, session, ownedByHost, this.workingIsStale(sessionId, now)),
+        };
       }),
     };
   }
@@ -201,7 +208,7 @@ export class CodexSessionOwnershipIndex {
     const retainedWorkStarts = new Map(this.retainedWorkStarts);
     const presence = await Promise.all(
       filesToRead.map(async ({ threadId, path, activityAt: fileActivityAt, signature }) => {
-        const shouldRead = now - fileActivityAt <= 15 * 60_000 || trackedSessions.has(threadId);
+        const shouldRead = now - fileActivityAt <= SESSION_ACTIVITY_WINDOW_MS || trackedSessions.has(threadId);
         let recentStatus: SessionStatus = { status: "idle" };
         if (shouldRead) {
           const cached = this.parsedSessionStatuses.get(path);
@@ -257,8 +264,17 @@ export class CodexSessionOwnershipIndex {
     const completionIsStale = session.status === "complete" && now - session.activityAt > COMPLETION_FRESHNESS_MS;
     return {
       ...session,
-      status: completionIsAcknowledged || completionIsStale ? "idle" : session.status,
+      status:
+        completionIsAcknowledged || completionIsStale || this.workingIsStale(session.threadId, now)
+          ? "idle"
+          : session.status,
     };
+  }
+
+  /** A crashed or killed turn never writes its end record, so old unfinished work is no longer evidence. */
+  private workingIsStale(sessionId: string | null | undefined, now: number): boolean {
+    const session = sessionId ? this.trackedSessionPresence.get(sessionId) : undefined;
+    return session?.status === "working" && now - session.activityAt > SESSION_ACTIVITY_WINDOW_MS;
   }
 }
 
@@ -484,6 +500,7 @@ function ownedSessionFields(
   status: string,
   session: HostSessionPresence | undefined,
   ownedByHost: boolean,
+  workingIsStale: boolean,
 ): {
   ownedByHost: boolean;
   status: string;
@@ -493,7 +510,7 @@ function ownedSessionFields(
 } {
   return {
     ownedByHost,
-    status: ownedByHost && session ? reconcileOwnedStatus(status, session.status) : status,
+    status: ownedByHost && session && !workingIsStale ? reconcileOwnedStatus(status, session.status) : status,
     workStartedAt: undefined,
     workStartRevision: undefined,
     ...(session?.contextUsedPercent != null ? { contextUsedPercent: session.contextUsedPercent } : {}),
@@ -502,11 +519,9 @@ function ownedSessionFields(
 }
 
 function reconcileOwnedStatus(nativeStatus: string, sessionStatus: HostSessionPresence["status"]): string {
-  if (["attention", "approval", "awaiting-approval", "awaiting-response", "error"].includes(nativeStatus))
-    return nativeStatus;
+  if (isAttentionStatus(nativeStatus) || nativeStatus === "error") return nativeStatus;
   if (sessionStatus === "working") return "working";
-  if (sessionStatus === "complete")
-    return ["unread", "complete", "completed", "done"].includes(nativeStatus) ? nativeStatus : "complete";
+  if (sessionStatus === "complete") return isCompletionStatus(nativeStatus) ? nativeStatus : "complete";
   return "idle";
 }
 

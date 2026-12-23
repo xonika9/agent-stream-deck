@@ -49,7 +49,12 @@ const OUTPUT_TAIL_CHARS = 4000;
 
 async function defaultRunCheck(check, { cwd }) {
   try {
-    await execFileAsync(check.command[0], check.command.slice(1), { cwd, maxBuffer: CHECK_OUTPUT_BUFFER });
+    await execFileAsync(check.command[0], check.command.slice(1), {
+      cwd,
+      maxBuffer: CHECK_OUTPUT_BUFFER,
+      // npm is npm.cmd on Windows, which Node only runs through a shell.
+      shell: process.platform === "win32" && check.command[0] === "npm",
+    });
     return { exitCode: 0 };
   } catch (error) {
     const output = `${error.stdout ?? ""}${error.stderr ?? ""}`;

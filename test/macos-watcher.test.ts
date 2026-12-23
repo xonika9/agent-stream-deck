@@ -253,6 +253,29 @@ test("recorded watcher owners are reclaimed only when probing reports ESRCH", as
   }
 });
 
+test("a live PID that started after the lock was created is a reused PID and loses the lock", {
+  skip: process.platform === "win32" ? "process start times come from the POSIX ps command" : false,
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-lock-reused-"));
+  try {
+    const lockPath = join(root, "watcher.lock");
+    await mkdir(lockPath, { mode: 0o700 });
+    await writeFile(join(lockPath, "pid"), `${process.pid}\n`);
+    assert.equal(await acquirePidLock(lockPath), null, "an owner older than its lock keeps it");
+    await assert.rejects(readFile(join(lockPath, "owner"), "utf8"), /ENOENT/);
+
+    const old = new Date(performance.timeOrigin - 60_000);
+    await utimes(lockPath, old, old);
+    const release = await acquirePidLock(lockPath);
+    assert.ok(release, "a lock older than the process holding its PID is stale");
+    assert.equal(await acquirePidLock(lockPath), null, "the reclaimed lock is live again");
+    await release();
+    await assert.rejects(stat(lockPath), /ENOENT/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("two competing watcher acquisitions yield one owner", async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-deck-lock-race-"));
   try {

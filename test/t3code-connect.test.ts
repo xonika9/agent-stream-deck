@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile, stat, rm, symlink } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, writeFile, stat, rm, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -412,6 +412,133 @@ if (process.env.T3_FAKE_UID) process.getuid = () => Number(process.env.T3_FAKE_U
     assert.deepEqual(await probes(), [[process.pid, 0]]);
     assert.equal(requests, beforeRequests + 2);
     assert.doesNotMatch(valid.output, /pairing-fixture|access-fixture/u);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("T3 connector refuses unprotected, oversized, or unwritable configuration and keeps the original", {
+  skip: process.platform !== "darwin",
+  timeout: 30_000,
+}, async () => {
+  const home = await mkdtemp(join(tmpdir(), "deck-t3-config-guards-"));
+  const preloadPath = join(home, "preload.mjs");
+  // The foreign owner applies only to the first ownership check after t3code.json is opened,
+  // so the runtime file and the connector lock keep their real owner.
+  await writeFile(
+    preloadPath,
+    `import { appendFileSync } from "node:fs";
+import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+const fault = process.env.T3_CONFIG_FAULT;
+const hit = () => appendFileSync(process.env.T3_FAULT_MARKER, fault + "\\n");
+const { open, rename } = fsp;
+const getuid = process.getuid.bind(process);
+let foreign = false;
+fsp.open = async (path, ...rest) => {
+  const file = await open(path, ...rest);
+  if (fault === "uid" && String(path).endsWith("/t3code.json")) foreign = true;
+  return file;
+};
+process.getuid = () => {
+  if (!foreign) return getuid();
+  foreign = false;
+  hit();
+  return getuid() + 1;
+};
+fsp.rename = async (from, to) => {
+  if (fault === "rename" && String(to).endsWith("/t3code.json")) {
+    hit();
+    throw Object.assign(new Error("fixture EIO"), { code: "EIO" });
+  }
+  return rename(from, to);
+};
+syncBuiltinESMExports();
+`,
+  );
+  let shellRequests = 0;
+  const server = createServer(async (request, response) => {
+    await request.toArray();
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/oauth/token") {
+      response.end(
+        JSON.stringify({ token_type: "Bearer", scope: "orchestration:read", access_token: "access-fixture" }),
+      );
+    } else {
+      shellRequests++;
+      response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const markerPath = join(home, "faults.log");
+  const run = (fault = "") =>
+    new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, ["--import", pathToFileURL(preloadPath).href, connector.pathname], {
+        env: { ...process.env, HOME: home, T3_CONFIG_FAULT: fault, T3_FAULT_MARKER: markerPath },
+        stdio: "pipe",
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, output }));
+      child.stdin.end(JSON.stringify({ credential: "pairing-fixture" }));
+    });
+  try {
+    await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+    await writeFile(
+      join(home, ".t3", "userdata", "server-runtime.json"),
+      JSON.stringify({ version: 1, origin, pid: process.pid }),
+    );
+    const root = join(home, "Library", "Application Support", "AgentDeck");
+    await mkdir(root, { recursive: true });
+    const configPath = join(root, "t3code.json");
+    const original = JSON.stringify({ sibling: "private-config-fixture" });
+    const rejects = async (name: string, expected: string, fault?: string) => {
+      const before = shellRequests;
+      const result = await run(fault);
+      assert.equal(result.code, 1, `${name}: ${result.output}`);
+      assert.equal(shellRequests, before + 1, `${name} must fail at the configuration, not before it`);
+      assert.doesNotMatch(result.output, /private-config-fixture|access-fixture|pairing-fixture/u);
+      assert.equal(await readFile(configPath, "utf8"), expected, name);
+      assert.deepEqual(await readdir(root), ["t3code.json"], `${name} must leave no temporary or lock file`);
+    };
+
+    await writeFile(configPath, original);
+    await chmod(configPath, 0o644);
+    await rejects("group- and world-readable", original);
+    assert.equal((await stat(configPath)).mode & 0o777, 0o644);
+    await rm(configPath);
+
+    const target = join(home, "linked-config.json");
+    await writeFile(target, original, { mode: 0o600 });
+    await symlink(target, configPath);
+    await rejects("symlinked", original);
+    await rm(configPath);
+
+    await writeFile(configPath, original, { mode: 0o600 });
+    await rejects("foreign owner", original, "uid");
+    await rejects("failed rename", original, "rename");
+    assert.equal(await readFile(markerPath, "utf8"), "uid\nrename\n", "each injected fault must be reached");
+
+    // Within the read limit alone, over the write limit once the origin and token are merged in.
+    const nearLimit = JSON.stringify({ sibling: "x".repeat(16_350) });
+    assert.ok(Buffer.byteLength(nearLimit) <= 16_384);
+    await writeFile(configPath, nearLimit);
+    await rejects("oversized after merge", nearLimit);
+
+    await writeFile(configPath, original);
+    const accepted = await run();
+    assert.equal(accepted.code, 0, accepted.output);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));

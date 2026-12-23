@@ -16,13 +16,15 @@ import {
   Agent1,
   type AgentDisplaySettings,
   DeckController,
+  Fast,
+  Plan,
   RateLimitReset,
+  Reasoning,
   ReasoningUp,
   UsageLimit,
   UsageOverview,
 } from "#stream-deck";
 import type { T3CodeSource } from "#t3code";
-import { CODEX_BAR_FRESH_MS } from "#usage";
 import { agentDeckStateRoot } from "../src/runtime/paths.js";
 import { createMicroSnapshot, host } from "./support/micro-snapshot.js";
 
@@ -39,6 +41,9 @@ type CodexStub = {
   reasoning: string[];
   microBridge: {
     sendAgent: CodexMicroRendererBridge["sendAgent"];
+    sendAction: CodexMicroRendererBridge["sendAction"];
+    sendJoystick: CodexMicroRendererBridge["sendJoystick"];
+    sendEncoder: CodexMicroRendererBridge["sendEncoder"];
     adjustReasoning: CodexMicroRendererBridge["adjustReasoning"];
   };
   start(): Promise<void>;
@@ -57,6 +62,15 @@ function createCodexStub(): CodexStub {
     microBridge: {
       sendAgent: async (...args) => {
         stub.sends.push(args.slice(0, 3));
+      },
+      sendAction: async (...args) => {
+        stub.sends.push(args);
+      },
+      sendJoystick: async (...args) => {
+        stub.sends.push(args);
+      },
+      sendEncoder: async (...args) => {
+        stub.sends.push(["ENC", ...args]);
       },
       adjustReasoning: async (direction) => {
         stub.reasoning.push(direction);
@@ -1276,7 +1290,7 @@ test("a delayed OpenCode foreground receipt uses the saved revision and does not
 
 for (const [name, platform, barAge, expected] of [
   ["missing CodexBar snapshot", "darwin", undefined, 73],
-  ["stale CodexBar window", "darwin", CODEX_BAR_FRESH_MS + 1, 73],
+  ["stale CodexBar window", "darwin", 300_001, 73],
   ["fresh CodexBar window", "darwin", 0, 41],
   ["Windows renderer usage ignoring CodexBar", "win32", 0, 73],
 ] as const) {
@@ -1333,13 +1347,13 @@ for (const [name, platform, barAge, expected] of [
     });
     await settle();
 
-    // A controller clock tick may redraw a key under load; the latest image is the contract.
-    assert.ok(key.images.length >= 1 && overview.images.length >= 1);
-    for (const image of [key.images.at(-1)!, overview.images.at(-1)!]) {
-      if (expected === undefined) assert.doesNotMatch(image, /data-usage-used=/);
-      else assert.match(image, new RegExp(`data-usage-used="${expected}"`));
-      assert.match(image, /data-theme="dark"/);
-    }
+    // The CodexBar file read finishes on its own schedule; the latest image is the contract.
+    await eventually(() => {
+      for (const image of [key.images.at(-1) ?? "", overview.images.at(-1) ?? ""]) {
+        assert.match(image, new RegExp(`data-usage-used="${expected}"`));
+        assert.match(image, /data-theme="dark"/);
+      }
+    });
   });
 }
 
@@ -1890,6 +1904,47 @@ test("T3 usage warns only for stale providers and clears the warning on recovery
   assert.doesNotMatch(claudeKey.images.at(-1)!, /#FF7A1A/);
 });
 
+test("a T3 usage key shown again after five minutes without polling waits for fresh limits", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const deck = createDeck();
+  // The T3 server can report limits it checked long ago; only the age of our own poll expires them.
+  deck.t3Usage.snapshots = { "t3-opencode": { ...t3UsageSnapshot(monthlyNine), observedAt: 400_000 } };
+  deck.t3Usage.health = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck);
+  const show = (id: string) => {
+    const key = fakeKey(id);
+    deck.controller.registerUsageLimit(key.action, {
+      source: "t3-opencode",
+      mode: "monthly",
+      topWindow: "five-hour",
+      bottomWindow: "monthly",
+      showRemaining: false,
+      overviewLayout: "bars",
+    });
+    return key;
+  };
+  const first = show("t3-first");
+  await drain();
+  assert.match(first.images.at(-1)!, /data-usage-used="9"/);
+  deck.controller.unregisterUsageLimit(first.action);
+
+  context.mock.timers.tick(300_001);
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 1, "a hidden key creates no polls");
+  let answer!: () => void;
+  deck.t3Usage.refreshGate = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const returned = show("t3-returned");
+  await drain();
+  assert.doesNotMatch(returned.images.at(-1)!, /data-usage-used=/, "limits of unknown age are not shown as current");
+  assert.match(returned.images.at(-1)!, />—<\/text>/);
+
+  answer();
+  await drain();
+  assert.match(returned.images.at(-1)!, /data-usage-used="9"/, "the finished poll restores the limits");
+});
+
 function forbidBridgeCalls(): CodexStub["microBridge"] {
   return new Proxy({} as CodexStub["microBridge"], {
     get(_target, property) {
@@ -1963,6 +2018,95 @@ for (const outcome of ["release", "disappear", "error", "activation-error"] as c
     assert.deepEqual(phases, outcome === "release" || outcome === "activation-error" ? [1, 0] : []);
   });
 }
+
+for (const [name, createAction, input] of [
+  ["Micro", (controller: DeckController) => new Fast(controller), "ACT06"],
+  ["Joystick", (controller: DeckController) => new Plan(controller), "up"],
+  ["Encoder", (controller: DeckController) => new Reasoning(controller), "ENC"],
+] as const) {
+  const bridgeMethod = { Micro: "sendAction", Joystick: "sendJoystick", Encoder: "sendEncoder" } as const;
+
+  for (const outcome of ["accepted", "rejected"] as const) {
+    test(`a ${name} release waits for its delayed press that is ${outcome}`, async (context) => {
+      const deck = createDeck();
+      const gate = defer();
+      const phases: unknown[] = [];
+      context.mock.method(deck.codex.microBridge, bridgeMethod[name], async (...args: unknown[]) => {
+        phases.push(args.at(-1));
+        if (args.at(-1) !== 1) return;
+        await gate.promise;
+        if (outcome === "rejected") throw new Error("fixture press failed");
+      });
+      const key = fakeKey(`${name}-delayed`);
+      const action = createAction(deck.controller);
+      const down = action.onKeyDown(key.event);
+      const up = action.onKeyUp(key.event);
+      await drain();
+      assert.deepEqual(phases, [1], "the release is held back while the press is pending");
+      gate.resolve();
+      await Promise.all([down, up]);
+      assert.deepEqual(phases, [1, 0]);
+      assert.equal(key.alerts(), outcome === "rejected" ? 1 : 0);
+    });
+  }
+
+  test(`a held ${name} key that disappears is released once`, async () => {
+    const deck = createDeck();
+    const key = fakeKey(`${name}-held`, { onAlert: () => assert.fail("unexpected alert") });
+    const action = createAction(deck.controller);
+    action.onWillAppear(key.event);
+    await action.onKeyDown(key.event);
+    action.onWillDisappear(key.event);
+    await drain();
+    const pressAndRelease = [
+      [input, 1],
+      [input, 0],
+    ];
+    assert.deepEqual(deck.codex.sends, pressAndRelease, "disappearance itself releases the key");
+    await action.onKeyUp(key.event);
+    assert.deepEqual(deck.codex.sends, pressAndRelease, "a late key-up sends no second release");
+    action.onWillAppear(key.event);
+    action.onWillDisappear(key.event);
+    await drain();
+    assert.equal(deck.codex.sends.length, 2, "a key that is not held sends nothing when it disappears");
+  });
+}
+
+test("stopping the controller drops a queued release", async (context) => {
+  const deck = createDeck();
+  await startDeck(context, deck);
+  const gate = defer();
+  const phases: number[] = [];
+  deck.codex.microBridge.sendAction = async (_slot, act) => {
+    phases.push(act);
+    await gate.promise;
+  };
+  const down = deck.controller.sendMicroAction("ACT06", 1);
+  const up = deck.controller.sendMicroAction("ACT06", 0);
+  deck.controller.stop();
+  gate.resolve();
+  await Promise.all([down, up]);
+  assert.deepEqual(phases, [1]);
+});
+
+test("a quick reasoning tap reports an adjustment that fails after the release", async () => {
+  for (const outcome of ["release", "disappearance"] as const) {
+    const deck = createDeck();
+    const gate = defer();
+    deck.codex.microBridge.adjustReasoning = async () => {
+      await gate.promise;
+      throw new Error("fixture adjustment failed");
+    };
+    const action = new ReasoningUp(deck.controller);
+    const key = fakeKey(`reasoning-${outcome}`);
+    const down = action.onKeyDown(key.event);
+    if (outcome === "release") action.onKeyUp(key.event);
+    else action.onWillDisappear(key.event);
+    gate.resolve();
+    await down;
+    assert.equal(key.alerts(), outcome === "release" ? 1 : 0, outcome);
+  }
+});
 
 test("reasoning holds isolate button contexts and discard late generations", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
@@ -3546,6 +3690,30 @@ test("nested SVG user icons render the labeled fallback instead of a truncated b
   assert.match(image, />nested-icon<\/text>/);
   assert.doesNotMatch(image, /local-user-file/);
 });
+
+for (const kind of ["fixed", "Micro"] as const) {
+  test(`a ${kind} key that appears again loads an icon added after its fallback was drawn`, async (context) => {
+    const deck = createDeck();
+    const input = createMicroSnapshot();
+    input.layout.slots.ACT06 = { keycapId: "late-icon" };
+    deck.codex.localSnapshot = { host, snapshot: input, observedAt: Date.now() };
+    const home = await startDeck(context, deck, { mockTimers: true });
+    const appear = async () => {
+      const key = fakeKey("late-icon-key");
+      if (kind === "fixed") deck.controller.registerFixedAction(key.action, { kind: "local", keycapId: "late-icon" });
+      else deck.controller.registerMicroAction("ACT06", key.action);
+      const image = await renderedKeyImage(key);
+      if (kind === "fixed") deck.controller.unregisterFixedAction(key.action);
+      else deck.controller.unregisterMicroAction(key.action);
+      return image;
+    };
+    assert.match(await appear(), /data-icon-source="fallback-label"/);
+    const iconRoot = join(agentDeckStateRoot(process.platform, home, home), "icons");
+    await mkdir(iconRoot, { recursive: true });
+    await writeFile(join(iconRoot, "late-icon.svg"), keycapMarkerSvg("LATE_MARKER"));
+    assert.match(await appear(), /LATE_MARKER/);
+  });
+}
 
 for (const outcome of ["disappearance", "replacement", "stop"] as const) {
   test(`a delayed fixed-key image cannot restore the title context after ${outcome}`, async (context) => {

@@ -1,9 +1,5 @@
 import { cancelResponseBody, readBoundedJson, validateDebuggerSocketUrl } from "./discovery-response.js";
-import {
-  buildMicroSnapshotExpression,
-  CODEX_DEVICE_STATE,
-  selectPreferredDebugTarget,
-} from "./renderer-expressions.js";
+import { CODEX_DEVICE_STATE, SNAPSHOT_EXPRESSION, selectPreferredDebugTarget } from "./renderer-expressions.js";
 import WebSocket from "ws";
 
 const MICRO_GATE = "3207467860";
@@ -308,7 +304,7 @@ export async function applyRuntimeOverride(port: number, timeout = 20_000): Prom
       result = await client.evaluate(buildRuntimeOverrideExpression());
       if ((result as { ready?: boolean } | null)?.ready) {
         try {
-          const snapshot = (await client.evaluate(buildMicroSnapshotExpression())) as { slots?: unknown[] };
+          const snapshot = (await client.evaluate(SNAPSHOT_EXPRESSION)) as { slots?: unknown[] };
           if (!Array.isArray(snapshot?.slots) || snapshot.slots.length !== 6)
             throw new Error("Codex Micro slot verification failed.");
           return { ...(result as object), slotsReady: true, slotCount: snapshot.slots.length };

@@ -240,6 +240,17 @@ function keycapSheen(surface: SurfacePalette, theme: ThemeMode): string {
   return `<path d="M16 18C45 8 101 8 128 20" fill="none" stroke="${surface.sheen}" stroke-width="6" stroke-linecap="round" opacity="${theme === "dark" ? "0" : ".72"}"/>`;
 }
 
+/** An inline style declaration overrides the matching presentation attribute, as in a browser. */
+function rootPresentation(attributes: string, name: string): string | undefined {
+  const attribute = (key: string) =>
+    new RegExp(`(?:^|\\s)${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i")
+      .exec(attributes)
+      ?.slice(1)
+      .find((v) => v !== undefined);
+  const declared = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;!]+)`, "i").exec(attribute("style") ?? "")?.[1];
+  return (declared ?? attribute(name))?.trim();
+}
+
 export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): string {
   const rootOpen = /<svg\b/i.exec(svg);
   const rootTagEnd = rootOpen ? findMarkupTagEnd(svg, rootOpen.index + rootOpen[0].length) : -1;
@@ -264,15 +275,24 @@ export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): s
   const x = 18 + (size - width * scale) / 2 - minX * scale;
   const y = 18 + (size - height * scale) / 2 - minY * scale;
   const glyph = recolorPaintMarkup(body, glyphColor);
-  const rootFill = rootAttributes.match(/\bfill\s*=\s*["']([^"']*)["']/i)?.[1];
-  const inheritedFill = rootFill && MONOCHROME_PAINT.test(rootFill.trim()) ? glyphColor : "none";
+  // SVG paints an unspecified fill black, which is a monochrome glyph.
+  const rootFill = rootPresentation(rootAttributes, "fill") ?? "black";
+  const inheritedFill = MONOCHROME_PAINT.test(rootFill) ? glyphColor : "none";
+  const inheritedStroke = ["stroke", "stroke-width", "stroke-linecap", "stroke-linejoin"]
+    .map((name) => {
+      const value = rootPresentation(rootAttributes, name);
+      if (value === undefined) return "";
+      const painted = name === "stroke" && MONOCHROME_PAINT.test(value) ? glyphColor : value;
+      return ` ${name}="${escapeXml(painted)}"`;
+    })
+    .join("");
 
   return toDataUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
     <defs>${keycapGradient(surface)}</defs>
     ${keycapFrame(surface, theme)}
     ${keycapInnerBorder(surface)}
     ${keycapSheen(surface, theme)}
-    <g data-icon-source="local-user-file" transform="translate(${x.toFixed(3)} ${y.toFixed(3)}) scale(${scale.toFixed(5)})" fill="${inheritedFill}" color="${glyphColor}">${glyph}</g>
+    <g data-icon-source="local-user-file" transform="translate(${x.toFixed(3)} ${y.toFixed(3)}) scale(${scale.toFixed(5)})" fill="${inheritedFill}"${inheritedStroke} color="${glyphColor}">${glyph}</g>
   </svg>`);
 }
 

@@ -7,12 +7,8 @@ import { build } from "esbuild";
 // @ts-expect-error Build options are shared with plain ESM release scripts.
 import { buildOptions } from "../scripts/build-options.mjs";
 import test from "node:test";
-import { createContext, runInContext, runInNewContext, type Context } from "node:vm";
-import {
-  ACTIVE_CATALOG_RETRY_DELAY_MS,
-  buildActiveCatalogDiscoveryExpression,
-  buildSnapshotPayloadExpression,
-} from "#codex";
+import { constants, createContext, runInContext, runInNewContext, type Context } from "node:vm";
+import { buildActiveCatalogDiscoveryExpression, buildSnapshotPayloadExpression } from "#codex";
 import {
   buildEnsureThreadActivatedExpression,
   CodexMicroRendererBridge,
@@ -28,6 +24,7 @@ import {
 import { ADDITIONAL_KEYCAPS, OFFICIAL_KEYCAP_IDS } from "#codex";
 import { visualStatusFromMicro } from "#agents";
 import type { MicroSnapshot } from "#agents";
+import { SNAPSHOT_EXPRESSION } from "../src/codex/renderer-expressions.js";
 
 test("official Micro statuses map to the Stream Deck color states and unknown states stay idle", () => {
   for (const [micro, visual] of [
@@ -329,7 +326,7 @@ test("resolver failure retries after the deadline and success clears the failure
   harness.setNamespace({ incompatible: true });
   await harness.poll();
 
-  harness.context.now = 1_000 + ACTIVE_CATALOG_RETRY_DELAY_MS;
+  harness.context.now = 16_000;
   harness.useValidNamespace();
   const result = (await harness.poll()) as { activeCatalog?: unknown };
 
@@ -371,6 +368,112 @@ test("64 KiB snapshot budget omits the optional catalog without truncating the b
   assert.equal(result.activeCatalog, undefined);
   assert.equal(result.marker, "base-six");
   assert.equal(result.slots.length, 6);
+});
+
+/** Runs the real snapshot expression against a fake renderer whose React tree exposes one rate-limit query. */
+function createUsageHarness(dataUpdatedAt: number, fetch: () => Promise<unknown>) {
+  const clock = { now: 1_000_000_000 };
+  // The expression imports its modules by asset URL; a data URL carries both the code and that asset name.
+  const moduleUrl = `data:text/javascript,${encodeURIComponent(`
+    export const definitions = {
+      layout: { key: "codex-micro-layout", default: { version: 1, slots: {} } },
+      agentSource: { key: "codex-micro-agent-source", default: "recent" },
+    };
+    export const bus = { handlers: new Map([["codex-micro-hid-event", new Set([1])]]), dispatchHostMessage() {} };
+    export const resolver = { resolve: () => "slots", createSubscriberAtom() {} };
+  `)}///assets/codex-micro-slot-signals-fixture.js`;
+  const query = {
+    queryKey: ["rate-limit-status"],
+    fetch,
+    state: {
+      dataUpdatedAt,
+      data: {
+        rate_limit: {
+          primary_window: { used_percent: 26, limit_window_seconds: 18_000, reset_at: 1_800_000_000 },
+          secondary_window: { used_percent: 88, limit_window_seconds: 604_800, reset_at: 1_800_500_000 },
+        },
+        rate_limit_reset_credits: { available_count: 2, applicable_available_count: 1 },
+      },
+    },
+  };
+  const client = {
+    getQueryCache: () => ({ getAll: () => [{ queryKey: ["other"] }, query] }),
+    getQueryData: () => undefined,
+  };
+  const slots = Array.from({ length: 6 }, (_, id) => ({ id, threadKey: null, title: null, status: "off" }));
+  const fiber = {
+    memoizedProps: { value: new Map([["scope", { store: { get: () => slots } }]]) },
+    dependencies: { firstContext: { memoizedValue: client, next: null } },
+  };
+  const root = { __reactContainer$fixture: fiber };
+  const context = createContext({
+    Map,
+    TextEncoder,
+    Date: { now: () => clock.now, parse: Date.parse },
+    performance: { getEntriesByType: () => [] },
+    getComputedStyle: () => ({ colorScheme: "dark", backgroundColor: "" }),
+    document: {
+      documentElement: { dataset: {}, className: "" },
+      getElementById: () => root,
+      querySelector: () => null,
+      querySelectorAll: (selector: string) => (selector.includes("script[src]") ? [{ src: moduleUrl }] : []),
+    },
+  });
+  return {
+    clock,
+    snapshot: async () => {
+      const result: unknown = await runInContext(SNAPSHOT_EXPRESSION, context, {
+        importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+      });
+      return JSON.parse(JSON.stringify(result)) as MicroSnapshot;
+    },
+  };
+}
+
+test("the renderer snapshot extracts account limits and refreshes stale ones without waiting", async () => {
+  let fetches = 0;
+  const harness = createUsageHarness(999_985_000, () => {
+    fetches += 1;
+    return new Promise(() => {});
+  });
+
+  // Resolving at all proves the snapshot does not await the hanging fetch.
+  assert.deepEqual((await harness.snapshot()).usage, {
+    windows: [
+      {
+        id: "five-hour",
+        kind: "five-hour",
+        usedPercent: 26,
+        remainingPercent: 74,
+        windowDurationMins: 300,
+        resetsAt: 1_800_000_000_000,
+      },
+      {
+        id: "weekly",
+        kind: "weekly",
+        usedPercent: 88,
+        remainingPercent: 12,
+        windowDurationMins: 10_080,
+        resetsAt: 1_800_500_000_000,
+      },
+    ],
+    observedAt: 999_985_000,
+    resetCreditsAvailable: 2,
+    resetCreditsApplicable: 1,
+  });
+  assert.equal(fetches, 1, "data that is 15 seconds old starts one refresh");
+
+  harness.clock.now += 14_999;
+  await harness.snapshot();
+  assert.equal(fetches, 1, "an unanswered refresh is not repeated within 15 seconds");
+  harness.clock.now += 1;
+  await harness.snapshot();
+  assert.equal(fetches, 2);
+});
+
+test("the renderer snapshot does not refresh account limits younger than 15 seconds", async () => {
+  const harness = createUsageHarness(999_985_001, async () => assert.fail("fresh limits must not be fetched"));
+  assert.equal((await harness.snapshot()).usage?.windows.length, 2);
 });
 
 test("renderer bridge prefers the main index document over macOS avatar surfaces", () => {

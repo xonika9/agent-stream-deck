@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CODEX_BAR_FRESH_MS, parseCodexBarUsage, readCodexBarUsage, selectUsageWindow } from "#usage";
+import { parseCodexBarUsage, readCodexBarUsage, selectUsageWindow } from "#usage";
 
 const NOW = Date.parse("2026-09-17T20:00:00Z");
 const POSIX_ONLY = { skip: process.platform === "win32" };
@@ -188,7 +188,7 @@ test("uses primary and secondary when rows are absent", () => {
 test("rejects stale, future, malformed, and non-Codex entries", () => {
   assert.equal(
     parseCodexBarUsage(
-      { entries: [{ provider: "codex", updatedAt: NOW - CODEX_BAR_FRESH_MS - 1, usageRows: [{ percentLeft: 50 }] }] },
+      { entries: [{ provider: "codex", updatedAt: NOW - 300_001, usageRows: [{ percentLeft: 50 }] }] },
       NOW,
     ),
     undefined,
@@ -212,8 +212,8 @@ test("rechecks freshness against the current time for reused snapshots", POSIX_O
     const path = join(root, "widget-snapshot.json");
     await writeFile(path, snapshotText(NOW, 75), { mode: 0o600 });
     assert.equal((await readCodexBarUsage([path], NOW))?.windows[0]?.remainingPercent, 75);
-    assert.equal((await readCodexBarUsage([path], NOW + CODEX_BAR_FRESH_MS))?.windows[0]?.remainingPercent, 75);
-    assert.equal(await readCodexBarUsage([path], NOW + CODEX_BAR_FRESH_MS + 1), undefined);
+    assert.equal((await readCodexBarUsage([path], NOW + 300_000))?.windows[0]?.remainingPercent, 75);
+    assert.equal(await readCodexBarUsage([path], NOW + 300_001), undefined);
     assert.equal((await readCodexBarUsage([path], NOW + 1_000))?.windows[0]?.remainingPercent, 75);
   });
 });
@@ -366,7 +366,7 @@ test("reuses the projection for unchanged files and still expires stale entries"
       assert.equal(reads, 1);
       assert.equal((await readCodexBarUsage([path], NOW + 1_000))?.windows[0]?.remainingPercent, 75);
       assert.equal(reads, 1);
-      assert.equal(await readCodexBarUsage([path], NOW + CODEX_BAR_FRESH_MS + 1), undefined);
+      assert.equal(await readCodexBarUsage([path], NOW + 300_001), undefined);
       assert.equal(reads, 1);
     } finally {
       mockedOpen.mock.restore();

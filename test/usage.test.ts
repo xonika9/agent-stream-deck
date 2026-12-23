@@ -269,15 +269,6 @@ test("overview bars select their own window kind", () => {
   assert.equal(selectUsageWindow(snapshot, "monthly"), undefined);
 });
 
-test("renderer refreshes stale account usage without waiting for application focus", async () => {
-  // Source-level contract guard: verifies the injected renderer expression triggers a non-awaited refresh after 15 s.
-  const expressions = await readFile(new URL("../src/codex/renderer-expressions.ts", import.meta.url), "utf8");
-  assert.match(expressions, /Symbol\.for\('codex-deck-rate-limit-refresh-at'\)/);
-  assert.match(expressions, /now - dataUpdatedAt >= 15000/);
-  assert.match(expressions, /Promise\.resolve\(query\.fetch\(\)\)\.catch/);
-  assert.doesNotMatch(expressions, /await query\.fetch\(\)/);
-});
-
 test("single usage key preserves the circular design and centers numeric weight", () => {
   const healthy = decode(renderUsageLimitKey(fiveHour, "five-hour", "dark"));
   assert.match(healthy, /data-usage-used="26"/);

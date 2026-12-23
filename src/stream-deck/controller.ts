@@ -49,6 +49,8 @@ import {
 
 export type FixedIconSource = { kind: "local"; keycapId: string } | { kind: "builtin"; name: BuiltinIconName };
 
+const T3_USAGE_RETENTION_MS = 5 * 60_000;
+
 const UNAVAILABLE_TITLES: Record<HostHealthState, string> = {
   ready: "Not assigned",
   degraded: "Signals uncertain",
@@ -114,6 +116,7 @@ export class DeckController {
   private readonly activityIndex = new LocalActivityIndex();
   private readonly activeQueueRankIndex = new ActiveQueueRankIndex();
   private readonly agentButtons = new Map<string, AgentButton>();
+  private readonly inputTails = new Map<string, Promise<void>>();
   private codexBarUsage?: UsageSnapshot;
   private routedSlots: RoutedAgentSlot[] = [];
   private poll?: NodeJS.Timeout;
@@ -122,6 +125,7 @@ export class DeckController {
   private quotaInFlight?: Promise<void>;
   private t3UsageInFlight?: Promise<void>;
   private lastT3UsagePoll = 0;
+  private t3UsageRefreshedAt?: number;
   private sourceUnsubscribes: (() => void)[] = [];
   private readonly stopListeners = new Set<() => void>();
   private projectionQueued = false;
@@ -170,6 +174,7 @@ export class DeckController {
     this.codexStartInFlight = undefined;
     this.codexStartRetryAt = 0;
     this.displayStates.clear();
+    this.inputTails.clear();
     for (const unsubscribe of this.sourceUnsubscribes) unsubscribe();
     this.sourceUnsubscribes = [];
     this.titleListener?.dispose();
@@ -281,6 +286,8 @@ export class DeckController {
   registerMicroAction(slot: MicroActionSlot, action: KeyAction<{}>): void {
     this.resetDisplayState(action);
     this.microActions.set(action.id, { action, slot });
+    const keycapId = this.localSnapshot()?.layout.slots[slot]?.keycapId;
+    if (keycapId) this.forgetKeycapImage(keycapId);
     this.requestRender();
   }
 
@@ -291,6 +298,7 @@ export class DeckController {
   registerFixedAction(action: KeyAction<{}>, source: FixedIconSource): void {
     this.resetDisplayState(action);
     this.fixedActions.set(action.id, { action, source });
+    if (source.kind === "local") this.forgetKeycapImage(source.keycapId);
     this.requestRender();
   }
 
@@ -444,16 +452,33 @@ export class DeckController {
     return pending;
   }
 
-  async sendMicroAction(slot: MicroActionSlot, act: 0 | 1): Promise<void> {
-    await this.codex.microBridge.sendAction(slot, act);
+  sendMicroAction(slot: MicroActionSlot, act: 0 | 1): Promise<void> {
+    return this.enqueueInput(`micro:${slot}`, () => this.codex.microBridge.sendAction(slot, act));
   }
 
-  async sendJoystick(direction: MicroDirection, distance: 0 | 1): Promise<void> {
-    await this.codex.microBridge.sendJoystick(direction, distance);
+  sendJoystick(direction: MicroDirection, distance: 0 | 1): Promise<void> {
+    return this.enqueueInput(`joystick:${direction}`, () => this.codex.microBridge.sendJoystick(direction, distance));
   }
 
-  async sendEncoder(act: 0 | 1): Promise<void> {
-    await this.codex.microBridge.sendEncoder(act);
+  sendEncoder(act: 0 | 1): Promise<void> {
+    return this.enqueueInput("encoder", () => this.codex.microBridge.sendEncoder(act));
+  }
+
+  /** Keeps a release behind its press, even a failed one: the renderer may already have received that press. */
+  private enqueueInput(key: string, send: () => Promise<void>): Promise<void> {
+    const generation = this.displayGeneration;
+    const operation = async () => {
+      if (generation === this.displayGeneration) await send();
+    };
+    const previous = this.inputTails.get(key);
+    const pending = previous ? previous.catch(() => undefined).then(operation) : operation();
+    this.inputTails.set(key, pending);
+    void pending
+      .finally(() => {
+        if (this.inputTails.get(key) === pending) this.inputTails.delete(key);
+      })
+      .catch(() => undefined);
+    return pending;
   }
 
   async adjustReasoning(direction: ReasoningAdjustment): Promise<void> {
@@ -579,7 +604,9 @@ export class DeckController {
     const pending = this.t3Usage
       .refresh()
       .then(() => {
-        if (this.isCurrentGeneration(generation)) this.requestProjection();
+        if (!this.isCurrentGeneration(generation)) return;
+        this.t3UsageRefreshedAt = Date.now();
+        this.requestProjection();
       })
       .catch((error) => {
         if (this.isCurrentGeneration(generation)) streamDeck.logger.error(`T3 usage refresh failed: ${String(error)}`);
@@ -891,12 +918,16 @@ export class DeckController {
   private accountUsageSource(source: UsageSource): AccountUsageSource {
     if (isT3UsageSource(source)) {
       const health = this.t3Usage?.health ?? { state: "offline", changedAt: Date.now() };
+      // The reader ages its data only while polling, and polling stops when no key shows T3 usage. The
+      // snapshot's observedAt is the T3 server's own check time and can be older than this on a healthy server.
+      const expired =
+        this.t3UsageRefreshedAt !== undefined && Date.now() - this.t3UsageRefreshedAt > T3_USAGE_RETENTION_MS;
       return {
         health:
-          this.t3Usage?.stale?.[source] === true
+          this.t3Usage?.stale?.[source] === true || (expired && health.state === "ready")
             ? { state: "degraded", reason: "snapshot-stale", changedAt: health.changedAt }
             : health,
-        usage: this.t3Usage?.snapshots[source],
+        usage: expired ? undefined : this.t3Usage?.snapshots[source],
         theme: this.codex.localSnapshot?.snapshot.theme,
       };
     }
@@ -1000,6 +1031,12 @@ export class DeckController {
       );
       this.scheduleAnimation(generation);
     }, 500);
+  }
+
+  /** A key that appears again picks up an icon file added or replaced since the last read. */
+  private forgetKeycapImage(keycapId: string): void {
+    this.keycapImages.delete(`light:${keycapId}`);
+    this.keycapImages.delete(`dark:${keycapId}`);
   }
 
   private keycapImage(keycapId: string, theme: "light" | "dark"): Promise<string | null> {
