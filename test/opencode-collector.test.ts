@@ -1605,17 +1605,20 @@ test("OpenCode source logs each connection failure once, its recovery, and repor
   });
   const logs: string[] = [];
   const source = new OpenCodeSource((message) => logs.push(message));
-  const publish = (remote: OpenCodeConnectionHealth) => {
+  const publish = (remote: OpenCodeConnectionHealth, local: OpenCodeConnectionHealth = "ready") => {
     current = {
       version: 1,
       observedAt: 1,
       connections: [
         {
           connectionId: "local",
-          health: "ready",
-          complete: true,
+          health: local,
+          complete: local === "ready",
           observedAt: 1,
-          tasks: [{ source: "opencode", connectionId: "local", sessionId: "task", label: "Task", status: "working" }],
+          tasks:
+            local === "ready"
+              ? [{ source: "opencode", connectionId: "local", sessionId: "task", label: "Task", status: "working" }]
+              : [],
         },
         { connectionId: "private-remote", health: remote, complete: false, observedAt: 1, tasks: [] },
       ],
@@ -1626,7 +1629,7 @@ test("OpenCode source logs each connection failure once, its recovery, and repor
   try {
     publish("unavailable");
     await sync();
-    assert.equal(source.openCodeHealth.state, "degraded");
+    assert.equal(source.openCodeHealth.state, "ready", "a healthy local connection keeps its normal key status");
     assert.equal(source.openCodeSlots.length, 1, "the healthy connection keeps its tasks");
     changed();
     await sync();
@@ -1645,9 +1648,14 @@ test("OpenCode source logs each connection failure once, its recovery, and repor
       "OpenCode connection restored.",
       "OpenCode connection unavailable.",
     ]);
+    publish("unavailable", "unavailable");
+    changed();
+    assert.equal(source.openCodeHealth.state, "degraded", "all connections failing degrades OpenCode health");
+    publish("unavailable", "ready");
+    changed();
     await source.stop();
     await sync();
-    assert.equal(logs.length, 5, "a restarted source reports a failure that is still there");
+    assert.equal(logs.length, 7, "a restarted source reports a failure that is still there");
   } finally {
     await source.stop();
     if (previousHome === undefined) delete process.env.HOME;

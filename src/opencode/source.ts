@@ -169,11 +169,9 @@ export class OpenCodeSource {
   private applyOpenCodeSnapshot(snapshot: OpenCodeCollectorSnapshot): void {
     if (!this.localHost || snapshot.observedAt === 0) return;
     this.logConnectionChanges(snapshot);
-    const healthy =
-      snapshot.connections.length > 0 &&
-      snapshot.connections.every(
-        (connection) => connection.health === "ready" || connection.health === "capacity-exceeded",
-      );
+    const healthy = snapshot.connections.some(
+      (connection) => connection.health === "ready" || connection.health === "capacity-exceeded",
+    );
     const observedAt = snapshot.observedAt || Date.now();
     this.openCodeHealth = healthy
       ? { state: "ready", changedAt: observedAt }

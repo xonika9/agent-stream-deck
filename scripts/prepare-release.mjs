@@ -145,7 +145,8 @@ async function validateMacLauncherArchive(archivePath) {
     const mode = modes.get(`agent-deck-launcher-macos/${name}`);
     if (mode === undefined) throw new Error(`${label} is missing ${name}.`);
     if ((mode & 0o170000) !== 0o100000) throw new Error(`${label}: ${name} is not a regular file.`);
-    if (executable && (mode & 0o111) === 0) throw new Error(`${label}: ${name} is not executable.`);
+    if ((mode & 0o400) !== 0o400) throw new Error(`${label}: ${name} is not readable.`);
+    if (executable && (mode & 0o100) !== 0o100) throw new Error(`${label}: ${name} is not executable.`);
   }
 }
 

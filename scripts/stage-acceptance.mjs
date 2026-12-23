@@ -24,13 +24,18 @@ function defaultRepoRoot() {
 }
 
 // Compares real paths, because a symlinked parent (/tmp, /var on macOS) would hide a path inside the repository.
-async function assertSafeOutputPath(repoRoot, outputPath) {
+async function assertOutsideRepo(repoRoot, targetPath, displayPath = targetPath) {
   const realRepoRoot = await realpath(repoRoot).catch(() => resolve(repoRoot));
-  const absolute = resolve(outputPath);
-  const realOutput = join(await realpath(dirname(absolute)), basename(absolute));
-  const fromRepo = relative(realRepoRoot, realOutput);
+  const absolute = resolve(targetPath);
+  const realTarget = join(await realpath(dirname(absolute)), basename(absolute));
+  const fromRepo = relative(realRepoRoot, realTarget);
   if (fromRepo !== ".." && !fromRepo.startsWith(`..${sep}`) && !isAbsolute(fromRepo))
-    throw new Error(`The acceptance report must be written outside the repository: ${outputPath}`);
+    throw new Error(`The acceptance report must be written outside the repository: ${displayPath}`);
+  return realTarget;
+}
+
+async function assertSafeOutputPath(repoRoot, outputPath) {
+  const realOutput = await assertOutsideRepo(repoRoot, outputPath);
   const existing = await lstat(realOutput).catch((error) => {
     if (error?.code === "ENOENT") return null;
     throw error;
@@ -93,14 +98,19 @@ export async function runStageAcceptance(options = {}) {
   const checks = options.checks ?? ACCEPTANCE_CHECKS;
   const runCheck = options.runCheck ?? defaultRunCheck;
   const exportTree = options.exportTree ?? defaultExportTree;
-  // Checked before the long run as well as by the exclusive write at its end.
-  if (options.outputPath !== undefined) await assertSafeOutputPath(repoRoot, options.outputPath);
+  // Checked before the long run (including default TMPDIR) as well as right before the exclusive write.
+  let outputPath = options.outputPath;
+  if (outputPath === undefined) {
+    await assertOutsideRepo(repoRoot, join(tmpdir(), "acceptance.json"), tmpdir());
+    outputPath = join(await mkdtemp(join(tmpdir(), "stage-acceptance-")), "acceptance.json");
+  }
+  await assertSafeOutputPath(repoRoot, outputPath);
   const startedAt = new Date().toISOString();
   const revision = await gitHead(repoRoot);
   const startStatus = await gitStatus(repoRoot);
-  const outputPath = options.outputPath ?? join(await mkdtemp(join(tmpdir(), "stage-acceptance-")), "acceptance.json");
 
   async function writeReport(report) {
+    await assertOutsideRepo(repoRoot, outputPath);
     await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
     return { outputPath, report };
   }

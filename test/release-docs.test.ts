@@ -224,7 +224,10 @@ test("release staging rejects an unusable macOS launcher archive and keeps the p
     const cases: Array<[Buffer, RegExp]> = [
       [storedZip(...entries.slice(1)), /is missing agent-deck-macos\.mjs/],
       [withMode("start-agent-deck.sh", 0o100644), /start-agent-deck\.sh is not executable/],
+      [withMode("start-agent-deck.sh", 0o100645), /start-agent-deck\.sh is not executable/],
+      [withMode("start-agent-deck.sh", 0o100111), /start-agent-deck\.sh is not readable/],
       [withMode("Start Agent Deck.command", 0o100644), /Start Agent Deck\.command is not executable/],
+      [withMode("agent-deck-macos.mjs", 0o100044), /agent-deck-macos\.mjs is not readable/],
       [withMode("agent-deck-macos.mjs", 0o120755), /agent-deck-macos\.mjs is not a regular file/],
       [Buffer.from("not a ZIP"), /is unreadable/],
     ];

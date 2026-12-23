@@ -597,6 +597,25 @@ test("T3 SSH setup preserves unrelated configuration and rejects non-object root
       false,
     );
 
+    // Replacing a host when two entries share that alias replaces only the first and preserves the second environment.
+    const secondOnSameHost = {
+      host: "fixture-host",
+      environmentId: "second-environment",
+      token: "second-remote-fixture",
+    };
+    await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [remote, secondOnSameHost] }), {
+      mode: 0o600,
+    });
+    const replacedOne = await run(["--replace", "fixture-host"]);
+    assert.equal(replacedOne.code, 0, replacedOne.output);
+    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), {
+      ...preserved,
+      sshConnections: [
+        { host: "fixture-host", environmentId: "paired-environment", token: "paired-fixture-token" },
+        secondOnSameHost,
+      ],
+    });
+
     // The launcher moves the pre-rename state root while SSH pairing is still running.
     const legacyRoot = join(home, "Library", "Application Support", "CodexDeck");
     await rename(root, legacyRoot);

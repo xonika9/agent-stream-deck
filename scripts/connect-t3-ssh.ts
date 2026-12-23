@@ -30,13 +30,14 @@ async function readSaved(root: string, host: string) {
 }
 
 function withConnection(connections: SshConnection[], paired: SshConnection): SshConnection[] {
-  const others = connections.filter((item) => item.host !== paired.host);
-  if (others.some((item) => item.environmentId === paired.environmentId)) throw new Error("Duplicate environment");
-  if (others.length === connections.length) {
+  const existingIndex = connections.findIndex((item) => item.host === paired.host);
+  if (connections.some((item, index) => index !== existingIndex && item.environmentId === paired.environmentId))
+    throw new Error("Duplicate environment");
+  if (existingIndex < 0) {
     if (connections.length >= 8) throw new Error("Connection limit");
     return [...connections, paired];
   }
-  return connections.map((item) => (item.host === paired.host ? paired : item));
+  return connections.map((item, index) => (index === existingIndex ? paired : item));
 }
 
 async function connect() {

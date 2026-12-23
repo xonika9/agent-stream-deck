@@ -587,8 +587,14 @@ test("macOS watcher finishes the restart it began and never launches a Codex the
       process.kill = (pid, signal) => {
         if (pid !== 4242) throw new Error("Unexpected signal target " + pid);
         if (signal === "SIGTERM") {
+          if (scenario === "eperm-then-closed") {
+            events.push("terminate-eperm");
+            terminatedAt = clock;
+            throw Object.assign(new Error("denied"), { code: "EPERM" });
+          }
           events.push("terminate");
           terminatedAt = clock;
+          if (scenario === "forged-after-stop") fs.writeFileSync(app + "/forged", "forged");
           if (scenario !== "slow-exit") alive = false;
           return true;
         }
@@ -609,7 +615,8 @@ test("macOS watcher finishes the restart it began and never launches a Codex the
       cp.spawnSync = (command, args) => {
         if (command === "/bin/ps") {
           // The slow process quits after the watcher stopped waiting for it.
-          if (scenario === "slow-exit" && terminatedAt && clock - terminatedAt > 20_000) alive = false;
+          if ((scenario === "slow-exit" || scenario === "eperm-then-closed") && terminatedAt && clock - terminatedAt > 20_000)
+            alive = false;
           if (scenario === "user-closed" && clock - startedAt > 20_000) alive = false;
           if (clock - startedAt > 180_000) {
             fs.writeFileSync(process.env.EVENTS_PATH, JSON.stringify(events));
@@ -632,8 +639,11 @@ test("macOS watcher finishes the restart it began and never launches a Codex the
       ["open-fails-once", ["terminate", "open 1", "open 0"]],
       ["open-always-fails", ["terminate", "open 1", "open 1", "open 1"]],
       ["slow-exit", ["terminate", "open 0"]],
+      ["forged-after-stop", ["terminate"]],
+      ["eperm-then-closed", ["terminate-eperm"]],
       ["user-closed", []],
     ] as const) {
+      await rm(join(app, "forged"), { force: true });
       const home = join(root, scenario);
       const state = join(home, "Library/Application Support/AgentDeck");
       await mkdir(state, { recursive: true });
@@ -1605,7 +1615,7 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
             if (scenario === "relaunch-removed") rmSync(app, { recursive: true });
             throw signalError("ESRCH");
           }
-          if (scenario === "immediate-esrch") throw signalError("ESRCH");
+          if (scenario === "immediate-esrch" || scenario === "forged-at-launch") throw signalError("ESRCH");
           if (scenario === "initial-eperm") throw signalError("EPERM");
           return true;
         }
@@ -1623,12 +1633,16 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
         }
         throw new Error("Unexpected child process " + command);
       };
+      let codesignCalls = 0;
       childProcess.spawnSync = (command, args) => {
         if (command === "/bin/ps") {
           if (terminated) return { status: 0, stdout: "1 0 Tue Oct 13 10:00:00 2026 /sbin/launchd\\n", stderr: "" };
           return { status: 0, stdout: pid + " 1 Tue Oct 13 10:00:00 2026 " + executablePath + "\\n", stderr: "" };
         }
         if (command === "/usr/bin/mdfind") return { status: 0, stdout: newerApp ?? "", stderr: "" };
+        if (command === "/usr/bin/codesign" && scenario === "forged-at-launch" && ++codesignCalls >= 3) {
+          return { status: 3, stdout: "", stderr: "forged before launch" };
+        }
         ${codesignMock}
         if (command === "/usr/bin/plutil") {
           const value = JSON.parse(readFileSync(args[5], "utf8"))[args[1]];
@@ -1669,6 +1683,11 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
       if (scenario === "immediate-esrch") assert.deepEqual(signals, ["4242 SIGTERM"]);
       else assert.ok(signals.filter((line) => line === "4242 0").length >= 3, "delayed probe detects exit");
     }
+
+    const forgedAtLaunch = runScenario("forged-at-launch");
+    assert.equal(forgedAtLaunch.status, 1, forgedAtLaunch.stderr);
+    assert.match(forgedAtLaunch.stderr, /failed OpenAI signature verification/);
+    assert.equal(await launched("forged-at-launch"), false, "tampered bundle must not launch");
 
     for (const scenario of ["initial-eperm", "probe-eperm"]) {
       const result = runScenario(scenario);

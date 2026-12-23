@@ -297,6 +297,8 @@ export async function discoverCodexInstallation(): Promise<CodexInstallation> {
 
 // Relaunch the bundle that was just stopped; rediscovery could rank a different installation first.
 async function installationAfterStop(stopped: CodexInstallation): Promise<CodexInstallation> {
+  // Drop any cached metadata verdict so a bundle modified or mid-update during recovery is checked fresh.
+  installationMetadata.delete(stopped.appPath);
   return (await installationFromApp(stopped.appPath)) ?? (await discoverCodexInstallation());
 }
 
@@ -460,6 +462,11 @@ export function buildCodexLaunchSpec(
 }
 
 async function launchCodex(installation: CodexInstallation, port: number): Promise<void> {
+  // Always re-verify the full bundle signature immediately before launch, independent of Info.plist caching.
+  if (!hasOpenAiSignature(installation.appPath)) {
+    installationMetadata.delete(installation.appPath);
+    throw new Error(`Codex app at ${installation.appPath} failed OpenAI signature verification.`);
+  }
   // Launch through LaunchServices so macOS associates TCC/Input Monitoring
   // state with the signed app bundle, while still passing Electron's CDP flags.
   const spec = buildCodexLaunchSpec(installation, port);
@@ -486,13 +493,14 @@ function isNoSuchProcess(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === "ESRCH";
 }
 
-async function terminateCodex(main: MainProcess): Promise<void> {
+async function terminateCodex(main: MainProcess, onSignalSent?: () => void): Promise<void> {
   try {
     process.kill(main.pid, "SIGTERM");
   } catch (error) {
     if (isNoSuchProcess(error)) return;
     throw error;
   }
+  onSignalSent?.();
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     try {
@@ -664,7 +672,7 @@ async function continueRelaunch(pending: PendingRelaunch): Promise<PendingRelaun
   }
   const attempts = pending.attempts + 1;
   try {
-    const installation = await installationAfterStop(pending.installation).catch(() => pending.installation);
+    const installation = await installationAfterStop(pending.installation);
     await launchCodex(installation, await chooseLoopbackPort());
     // `open` succeeded; a second launch before the new process is listed would start a duplicate instance.
     return null;
@@ -732,14 +740,16 @@ async function runWatcher(): Promise<number> {
           if (await removeStaleBridgeStateFile(statePaths.bridge, null)) await log("Removed stale bridge state.");
           if (decision.action.type === "restart-for-recovery" && main) {
             await log(`Recovering Codex bridge once for generation ${main.generation} (${decision.action.reason}).`);
-            pendingRelaunch = {
+            const nextRelaunch: PendingRelaunch = {
               installation,
               generation: main.generation,
               attempts: 0,
               deadline: Date.now() + RELAUNCH_WINDOW_MS,
             };
-            await terminateCodex(main);
-            pendingRelaunch = await continueRelaunch(pendingRelaunch);
+            await terminateCodex(main, () => {
+              pendingRelaunch = nextRelaunch;
+            });
+            if (pendingRelaunch) pendingRelaunch = await continueRelaunch(pendingRelaunch);
           } else if (!main && pendingRelaunch) {
             pendingRelaunch = await continueRelaunch(pendingRelaunch);
           }

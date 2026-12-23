@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -229,6 +229,57 @@ test("a file that appears at the report path during the run is not overwritten",
     );
     assert.equal(await readFile(outputPath, "utf8"), "late file\n");
   } finally {
+    await rm(repo, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("default TMPDIR inside the repository and mid-run parent symlink swaps are refused", async () => {
+  const repo = await initRepo();
+  const outside = await mkdtemp(join(tmpdir(), "deck-acceptance-out-"));
+  const previousTmpdir = process.env.TMPDIR;
+  try {
+    process.env.TMPDIR = repo;
+    let calls = 0;
+    await assert.rejects(
+      runStageAcceptance({
+        repoRoot: repo,
+        runCheck: async () => {
+          calls += 1;
+          return { exitCode: 0 };
+        },
+      }),
+      /outside the repository/,
+    );
+    assert.equal(calls, 0);
+    assert.equal(git(repo, "status", "--porcelain"), "");
+
+    if (previousTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpdir;
+
+    const parent = join(outside, "dir");
+    await mkdir(parent);
+    const outputPath = join(parent, "report.json");
+    let swapped = false;
+    await assert.rejects(
+      runStageAcceptance({
+        repoRoot: repo,
+        outputPath,
+        runCheck: async () => {
+          if (!swapped) {
+            swapped = true;
+            await rm(parent, { recursive: true, force: true });
+            await symlink(repo, parent, "junction");
+          }
+          return { exitCode: 0 };
+        },
+      }),
+      /outside the repository/,
+    );
+    assert.equal(git(repo, "status", "--porcelain"), "");
+  } finally {
+    if (previousTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpdir;
     await rm(repo, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
   }
