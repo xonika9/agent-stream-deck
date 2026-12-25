@@ -1,4 +1,4 @@
-// Releases use calendar versions YY.M.D.N dated in Europe/Moscow, with a
+// Releases use calendar versions YY.M.D.N dated in UTC, with a
 // positive daily sequence. Stream Deck rejects leading zeros in manifest
 // versions, so month and day are not zero-padded and the same string serves
 // package.json, the manifest, tags, and artifact names.
@@ -24,18 +24,11 @@ export function isCalendarVersion(version) {
   }
 }
 
-export function moscowDate(now = new Date()) {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Europe/Moscow",
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-  }).formatToParts(now);
-  const value = (type) => Number(parts.find((part) => part.type === type)?.value);
-  return { year: value("year"), month: value("month"), day: value("day") };
+export function utcDate(now = new Date()) {
+  return { year: now.getUTCFullYear(), month: now.getUTCMonth() + 1, day: now.getUTCDate() };
 }
 
-export function nextReleaseVersion(tags, day = moscowDate()) {
+export function nextReleaseVersion(tags, day = utcDate()) {
   if (day.year < 2010 || day.year > 2099) throw new Error("Two-digit release years cover 2010 through 2099.");
   const today = day.year * 10_000 + day.month * 100 + day.day;
   let highest = 0;

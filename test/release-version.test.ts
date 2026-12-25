@@ -10,8 +10,8 @@ import {
   assertLockfileMatchesPackage,
   assertManifestMatchesPackage,
   isCalendarVersion,
-  moscowDate,
   nextReleaseVersion,
+  utcDate,
 } from "../scripts/release-version.mjs";
 
 const scriptsDir = fileURLToPath(new URL("../scripts/", import.meta.url));
@@ -49,9 +49,9 @@ test("the next version continues today's daily sequence and ignores historical S
   assert.throws(() => nextReleaseVersion(["v26.11.4.1"], day), /after the proposed release day/u);
 });
 
-test("release days follow the Moscow calendar", () => {
-  assert.deepEqual(moscowDate(new Date("2026-11-13T21:30:00Z")), { year: 2026, month: 11, day: 14 });
-  assert.deepEqual(moscowDate(new Date("2026-11-13T20:59:00Z")), { year: 2026, month: 11, day: 13 });
+test("release days follow the UTC calendar", () => {
+  assert.deepEqual(utcDate(new Date("2026-11-13T23:59:00Z")), { year: 2026, month: 11, day: 13 });
+  assert.deepEqual(utcDate(new Date("2026-11-14T00:00:00Z")), { year: 2026, month: 11, day: 14 });
 });
 
 test("the manifest uses the calendar version unchanged and still reads historical SemVer", () => {

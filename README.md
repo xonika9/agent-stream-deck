@@ -218,7 +218,7 @@ The release plugin's JavaScript is compacted without renaming identifiers; keep 
 node --input-type=module -e "import { readFileSync } from 'node:fs'; import { SourceMap } from 'node:module'; const [map, line, column] = process.argv.slice(1); const entry = new SourceMap(JSON.parse(readFileSync(map, 'utf8'))).findEntry(Number(line) - 1, Number(column) - 1); console.log(entry.originalSource, entry.originalLine + 1, entry.originalColumn + 1);" bin/plugin.mjs.map LINE COLUMN
 ```
 
-Releases use calendar versions `YY.M.D.N`: the release date in `Europe/Moscow`
+Releases use calendar versions `YY.M.D.N`: the release date in UTC
 without leading zeros (Stream Deck rejects them), followed by that day's release
 number starting at 1. The same string is used in `package.json`,
 `static/manifest.json`, the `v` tag, and artifact names; earlier SemVer releases

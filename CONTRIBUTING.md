@@ -45,7 +45,7 @@ release/agent-deck-launcher-macos/start-agent-deck.sh install
 
 ## Versioning
 
-Releases use calendar versions `YY.M.D.N`: the date in `Europe/Moscow` without leading zeros, followed by a release number starting at 1 each day, for example `26.11.3.1`. Compatibility changes do not determine the number; describe them in `CHANGELOG.md`. `npm run release:prepare -- --next-version` prints the next number after fetching tags. The same string goes into `package.json`, `package-lock.json`, `static/manifest.json`, and the `v` tag; `npm run check:version` checks that they agree. Historical SemVer releases keep their numbers.
+Releases use calendar versions `YY.M.D.N`: the date in UTC without leading zeros, followed by a release number starting at 1 each day, for example `26.11.3.1`. Compatibility changes do not determine the number; describe them in `CHANGELOG.md`. `npm run release:prepare -- --next-version` prints the next number after fetching tags. The same string goes into `package.json`, `package-lock.json`, `static/manifest.json`, and the `v` tag; `npm run check:version` checks that they agree. Historical SemVer releases keep their numbers.
 
 ## Before opening a pull request
 

@@ -218,7 +218,7 @@ JavaScript выпускного плагина уплотнён без пере�
 node --input-type=module -e "import { readFileSync } from 'node:fs'; import { SourceMap } from 'node:module'; const [map, line, column] = process.argv.slice(1); const entry = new SourceMap(JSON.parse(readFileSync(map, 'utf8'))).findEntry(Number(line) - 1, Number(column) - 1); console.log(entry.originalSource, entry.originalLine + 1, entry.originalColumn + 1);" bin/plugin.mjs.map LINE COLUMN
 ```
 
-Выпуски нумеруются по календарю: `YY.M.D.N` — дата выпуска по московскому времени без ведущих нулей (Stream Deck их не принимает) и номер выпуска за этот день, начиная с 1. Одна и та же строка записывается в `package.json`, `static/manifest.json`, тег `v` и имена архивов; прежние выпуски по SemVer сохраняют свои номера. Команда `npm run release:prepare -- --next-version` выводит следующий номер по загруженным тегам.
+Выпуски нумеруются по календарю: `YY.M.D.N` — дата выпуска по UTC без ведущих нулей (Stream Deck их не принимает) и номер выпуска за этот день, начиная с 1. Одна и та же строка записывается в `package.json`, `static/manifest.json`, тег `v` и имена архивов; прежние выпуски по SemVer сохраняют свои номера. Команда `npm run release:prepare -- --next-version` выводит следующий номер по загруженным тегам.
 
 Ничего не публикуется автоматически. См. [CONTRIBUTING.md](CONTRIBUTING.md).
 
