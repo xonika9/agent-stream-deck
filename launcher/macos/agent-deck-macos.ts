@@ -174,6 +174,7 @@ function parseProcessRows(output: string): Array<{ pid: number; ppid: number; st
 function processRows(): ReturnType<typeof parseProcessRows> {
   const output = run("/bin/ps", ["-axo", "pid=,ppid=,lstart=,command="], {
     timeoutMs: PROCESS_LISTING_TIMEOUT_MS,
+    env: { ...process.env, LC_ALL: "C" },
   });
   const rows = parseProcessRows(output);
   if (rows.length === 0) throw new Error("The process listing was empty or unreadable.");
@@ -876,10 +877,13 @@ async function waitForLegacyWatcherExit(lockPath: string): Promise<void> {
 // A T3 connect command holds this lock while it pairs and writes t3code.json into the directory about to move.
 async function waitForT3ConnectExit(lockPath: string): Promise<void> {
   const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
+  while (true) {
     const pid = (await readJson<{ pid?: unknown }>(lockPath))?.pid;
     if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PROCESS_ID) return;
     if (!isProcessAlive(pid)) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`The T3 Code connect command (PID ${pid}) did not exit.`);
+    }
     await delay(250);
   }
 }

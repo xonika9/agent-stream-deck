@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { acquirePidLock, isBridgeStateStale, removeStaleBridgeStateFile } from "../launcher/macos/agent-deck-macos.js";
 import {
@@ -321,7 +321,7 @@ test("two competing watcher acquisitions yield one owner", async () => {
         const firstPaused = new Promise<void>((resolve) => {
           fsp.readFile = (async (...args: Parameters<typeof originalReadFile>) => {
             const result = await originalReadFile(...args);
-            if (!heldFirstPid && String(args[0]).endsWith("/pid")) {
+            if (!heldFirstPid && basename(String(args[0])) === "pid") {
               heldFirstPid = true;
               resolve();
               await new Promise<void>((resume) => {
@@ -384,7 +384,7 @@ test("failed watcher lock initialization cleans up its incomplete lock", async (
   const root = await mkdtemp(join(tmpdir(), "codex-deck-lock-init-"));
   const originalWriteFile = fsp.writeFile;
   fsp.writeFile = (async (path: Parameters<typeof fsp.writeFile>[0], ...args: unknown[]) => {
-    if (String(path).endsWith("/pid")) throw errno("EIO");
+    if (basename(String(path)) === "pid") throw errno("EIO");
     return (originalWriteFile as (...parameters: unknown[]) => Promise<void>)(path, ...args);
   }) as typeof fsp.writeFile;
   syncBuiltinESMExports();

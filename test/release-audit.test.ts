@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { crc32, deflateRawSync } from "node:zlib";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { OFFICIAL_KEYCAP_IDS } from "#codex";
 
 const auditScript = fileURLToPath(new URL("../scripts/audit-release.mjs", import.meta.url));
@@ -331,7 +331,9 @@ syncBuiltinESMExports();
 `,
       "utf8",
     );
-    const result = spawnSync(process.execPath, ["--import", hook, auditScript, archive], { encoding: "utf8" });
+    const result = spawnSync(process.execPath, ["--import", pathToFileURL(hook).href, auditScript, archive], {
+      encoding: "utf8",
+    });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /archive exceeds 536870912 bytes/);
   } finally {

@@ -27,14 +27,15 @@
     "validate": "npm run build:release && streamdeck validate dist/com.xonika9.codex-deck.sdPlugin",
     "pack": "npm run build:release && streamdeck pack dist/com.xonika9.codex-deck.sdPlugin --force",
     "release:prepare": "node scripts/prepare-release.mjs",
+    "format": "biome check --write .",
     "lint": "biome check . --error-on-warnings",
     "check:boundaries": "biome lint src --only=suspicious/noImportCycles --only=style/noRestrictedImports --only=style/noRestrictedGlobals --only=plugin --error-on-warnings",
     "connect:t3": "node scripts/connect-t3.mjs",
     "connect:t3:ssh": "tsx scripts/connect-t3-ssh.ts"
   },
   "dependencies": {
-    "@elgato/streamdeck": "3.0.1",
-    "ws": "^8.22.0"
+    "@elgato/streamdeck": "3.0.9",
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.15",

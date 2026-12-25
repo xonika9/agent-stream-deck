@@ -237,9 +237,21 @@ test("a file that appears at the report path during the run is not overwritten",
 test("default TMPDIR inside the repository and mid-run parent symlink swaps are refused", async () => {
   const repo = await initRepo();
   const outside = await mkdtemp(join(tmpdir(), "deck-acceptance-out-"));
-  const previousTmpdir = process.env.TMPDIR;
+  const previousTmp = {
+    TMPDIR: process.env.TMPDIR,
+    TEMP: process.env.TEMP,
+    TMP: process.env.TMP,
+  };
+  const restoreTmp = () => {
+    for (const [key, value] of Object.entries(previousTmp)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
   try {
     process.env.TMPDIR = repo;
+    process.env.TEMP = repo;
+    process.env.TMP = repo;
     let calls = 0;
     await assert.rejects(
       runStageAcceptance({
@@ -254,8 +266,7 @@ test("default TMPDIR inside the repository and mid-run parent symlink swaps are 
     assert.equal(calls, 0);
     assert.equal(git(repo, "status", "--porcelain"), "");
 
-    if (previousTmpdir === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = previousTmpdir;
+    restoreTmp();
 
     const parent = join(outside, "dir");
     await mkdir(parent);
@@ -278,8 +289,7 @@ test("default TMPDIR inside the repository and mid-run parent symlink swaps are 
     );
     assert.equal(git(repo, "status", "--porcelain"), "");
   } finally {
-    if (previousTmpdir === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = previousTmpdir;
+    restoreTmp();
     await rm(repo, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
   }

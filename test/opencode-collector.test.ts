@@ -2255,10 +2255,11 @@ test("reaps orphaned tunnels once, using the exact command line the collector sp
 });
 
 test("orphan detection accepts only reparented loopback tunnels of the current user", () => {
-  const template = ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), TUNNEL_FORWARD_PLACEHOLDER, "x9-fedora")].join(
-    " ",
-  );
-  const command = (forward: string, host = "x9-fedora") =>
+  const template = [
+    "/usr/bin/ssh",
+    ...sshTunnelArgs(sshCommonArgs([]), TUNNEL_FORWARD_PLACEHOLDER, "remote-linux"),
+  ].join(" ");
+  const command = (forward: string, host = "remote-linux") =>
     ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), forward, host)].join(" ");
   const ps = [
     `  101     1   501 ${command("127.0.0.1:50281:127.0.0.1:4096")}`,
@@ -2267,7 +2268,7 @@ test("orphan detection accepts only reparented loopback tunnels of the current u
     `  104     1   502 ${command("127.0.0.1:50284:127.0.0.1:4096")}`,
     `  105     1   501 ${command("127.0.0.1:50285:10.0.0.5:4096")}`,
     `  106     1   501 ${command("127.0.0.1:50286:127.0.0.1:4096", "other-host")}`,
-    "  107     1   501 /usr/bin/ssh -L 127.0.0.1:50287:127.0.0.1:4096 -N x9-fedora",
+    "  107     1   501 /usr/bin/ssh -L 127.0.0.1:50287:127.0.0.1:4096 -N remote-linux",
     `  108     1   501 ${command("0.0.0.0:50288:127.0.0.1:4096")}`,
     "garbage line",
   ].join("\n");
@@ -2282,7 +2283,7 @@ void nodeTest(
     skip: process.platform === "darwin" ? false : "orphaned tunnels are reaped only on macOS",
   },
   async (context) => {
-    const args = (forward: string, host = "x9-fedora") =>
+    const args = (forward: string, host = "remote-linux") =>
       ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), forward, host)].join(" ");
     const uid = process.getuid!();
     const listing = [
@@ -2291,7 +2292,7 @@ void nodeTest(
       `  403     1   ${uid} ${args("127.0.0.1:50403:127.0.0.1:4096", "other-host")}`,
       `  404   401   ${uid} ${args("127.0.0.1:50404:127.0.0.1:4096")}`,
       `  405     1   ${uid + 1} ${args("127.0.0.1:50405:127.0.0.1:4096")}`,
-      `  406     1   ${uid} /usr/bin/ssh x9-fedora`,
+      `  406     1   ${uid} /usr/bin/ssh remote-linux`,
     ].join("\n");
     const commands: string[] = [];
     context.mock.method(childProcess, "execFile", ((
@@ -2326,11 +2327,12 @@ void nodeTest(
 );
 
 test("orphan detection rejects reserved, self, overflowing, and out-of-range records", () => {
-  const template = ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), TUNNEL_FORWARD_PLACEHOLDER, "x9-fedora")].join(
-    " ",
-  );
+  const template = [
+    "/usr/bin/ssh",
+    ...sshTunnelArgs(sshCommonArgs([]), TUNNEL_FORWARD_PLACEHOLDER, "remote-linux"),
+  ].join(" ");
   const command = (forward: string) =>
-    ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), forward, "x9-fedora")].join(" ");
+    ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs([]), forward, "remote-linux")].join(" ");
   const row = (pid: string, forward: string, ppid = "1", uid = "501") =>
     `  ${pid}   ${ppid}   ${uid} ${command(forward)}`;
   const ps = [
@@ -2358,7 +2360,7 @@ test("orphan detection rejects reserved, self, overflowing, and out-of-range rec
 test("orphan detection matches user arguments with spaces and non-ASCII text, never control characters", () => {
   const userArgs = ["-o", "ProxyCommand=ssh -W %h:%p jump", "-i", "/Users/тест/key file"];
   const build = (forward: string, args: string[]) =>
-    ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs(args), forward, "x9-fedora")].join(" ");
+    ["/usr/bin/ssh", ...sshTunnelArgs(sshCommonArgs(args), forward, "remote-linux")].join(" ");
   const tabbed = ["-i", "/Users/me/key\tfile"];
   const ps = [
     `  201     1   501 ${build("127.0.0.1:50301:127.0.0.1:4096", userArgs)}`,

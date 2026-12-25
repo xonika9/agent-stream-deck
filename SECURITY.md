@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-Until the first xonika9 release is published, security fixes target the current
-`main` branch. After that, only the latest GitHub release is supported.
+Only the latest published `vYY.M.D.N` GitHub release on `main` is supported with
+security fixes.
 
 ## Reporting
 

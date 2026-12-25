@@ -5,7 +5,7 @@ This mode runs Stream Deck and Codex on the same Windows PC. It needs no relay, 
 ## Install
 
 1. Install `com.xonika9.codex-deck.streamDeckPlugin` by opening it.
-2. Extract `agent-deck-launcher-windows-vX.Y.Z.zip` to a normal folder.
+2. Extract `agent-deck-launcher-windows-vYY.M.D.N.zip` to a normal folder.
 3. Install Node.js 24 or newer if `node --version` is unavailable.
 4. Inspect the current state without changing Codex:
 
@@ -13,7 +13,7 @@ This mode runs Stream Deck and Codex on the same Windows PC. It needs no relay, 
    .\Start-AgentDeck.ps1 -DryRun
    ```
 
-5. Double-click **Start Agent Deck.cmd**. A bridge-enabled Codex session is reused. If Codex is already running normally without the bridge, the launcher explains that one restart is required before doing it.
+5. Double-click **Start Agent Deck.cmd**. A bridge-enabled Codex session is reused. If Codex is already running normally without the bridge, the launcher immediately force-closes and restarts it (`Stop-Process -Force`) without prompting for confirmation, so save any unsent draft before double-clicking (or run `-DryRun` first to check).
 6. Open **Codex Settings > Codex Micro**, configure the native slots, and add the actions from the [recommended layout](../README.md#recommended-15-key-layout).
 
 ## Keep the bridge available

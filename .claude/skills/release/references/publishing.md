@@ -10,7 +10,9 @@ Publication changes durable public state. Use this order so every step has a sin
 6. Verify the draft's tag target, title, notes, and asset names, then make it public and mark it latest.
 7. Read the public release back from GitHub and compare its target commit and asset inventory with the local candidate.
 
-Use the repository's configured `origin` owner and name rather than a hard-coded account. Never upload source archives or generated files beyond the audited release directory.
+Use the repository's configured `origin` owner and name (`<owner>/<repo>`) rather than a hard-coded account. Never upload source archives or generated files beyond the audited release directory.
+
+For draft and public read-back (steps 6–7), query GitHub with `gh release view vYY.M.D.N -R <owner>/<repo> --json name,tagName,isDraft,isPrerelease,targetCommitish,url,assets,body` (`gh release view --json` has no `isLatest` field). To verify latest-release status, run `gh api repos/<owner>/<repo>/releases/latest --jq .tag_name`.
 
 If a step fails, do not repeat non-idempotent operations blindly. Reconcile the durable state first:
 

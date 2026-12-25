@@ -1908,3 +1908,178 @@ test("double-click launcher handles success, decline and accepted restart in act
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("macOS launcher parses real ps output under a non-English locale", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-locale-ps-")));
+  try {
+    const app = join(root, "Codex.app");
+    await mkdir(join(app, "Contents/MacOS"), { recursive: true });
+    await writeFile(
+      join(app, "Contents/Info.plist"),
+      JSON.stringify({
+        CFBundleIdentifier: "com.openai.codex",
+        CFBundleExecutable: "Codex",
+        CFBundleShortVersionString: "1.0",
+        CFBundleVersion: "100",
+      }),
+    );
+    await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
+    const runtime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: runtime,
+      ...buildOptions("macos", true),
+    });
+    const mockPath = join(root, "mock.mjs");
+    const psLocalesPath = join(root, "ps-locales.json");
+    await writeFile(
+      mockPath,
+      `
+      import childProcess from "node:child_process";
+      import fs from "node:fs";
+      import fsp from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const root = ${JSON.stringify(root)};
+      const appPath = ${JSON.stringify(app)};
+      const psLocalesPath = ${JSON.stringify(psLocalesPath)};
+      const originalSpawnSync = childProcess.spawnSync;
+      const originalReaddir = fsp.readdir;
+      const psLocales = [];
+      fsp.readdir = (path, ...args) => {
+        if (path === "/Applications" || path === root + "/Applications") return Promise.resolve([]);
+        return originalReaddir(path, ...args);
+      };
+      childProcess.spawnSync = (command, args, options) => {
+        if (command === "/bin/ps") {
+          psLocales.push(options?.env?.LC_ALL ?? null);
+          fs.writeFileSync(psLocalesPath, JSON.stringify(psLocales));
+          return originalSpawnSync(command, args, options);
+        }
+        if (command === "/usr/bin/mdfind") return { status: 0, stdout: appPath, stderr: "" };
+        ${codesignMock}
+        if (command === "/usr/bin/plutil") {
+          return { status: 0, stdout: JSON.parse(fs.readFileSync(args[5], "utf8"))[args[1]], stderr: "" };
+        }
+        throw new Error("Unexpected external command: " + command);
+      };
+      syncBuiltinESMExports();
+    `,
+    );
+    const result = spawnSync(process.execPath, ["--import", mockPath, runtime, "dry-run"], {
+      env: {
+        ...process.env,
+        HOME: root,
+        CODEX_DECK_APP_PATH: app,
+        LC_ALL: "ru_RU.UTF-8",
+        LANG: "ru_RU.UTF-8",
+      },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, new RegExp(`Codex app: ${app.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    const psLocales = JSON.parse(await readFile(psLocalesPath, "utf8")) as Array<string | null>;
+    assert.ok(psLocales.length > 0, "dry-run must query /bin/ps");
+    assert.ok(
+      psLocales.every((locale) => locale === "C"),
+      `every /bin/ps call must pin LC_ALL=C, saw ${JSON.stringify(psLocales)}`,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("macOS launcher aborts legacy state migration when T3 connect lock stays active past timeout", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-t3-lock-timeout-")));
+  try {
+    const fixtureNode = join(root, ".nvm/versions/node/v24.0.0/bin");
+    await mkdir(fixtureNode, { recursive: true });
+    await symlink(process.execPath, join(fixtureNode, "node"));
+    const fixtureRuntime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: fixtureRuntime,
+      ...buildOptions("macos", true),
+    });
+    const support = join(root, "Library/Application Support");
+    const legacy = join(support, "CodexDeck");
+    const current = join(support, "AgentDeck");
+    await mkdir(legacy, { recursive: true, mode: 0o700 });
+    await writeFile(join(legacy, "t3code.json"), '{"token":"legacy-fixture"}\n', { mode: 0o600 });
+    await writeFile(join(legacy, "t3code-connect.lock"), JSON.stringify({ pid: process.pid, token: "a".repeat(32) }), {
+      mode: 0o600,
+    });
+
+    const mockPath = join(root, "mock.mjs");
+    const callsPath = join(root, "calls.json");
+    await writeFile(callsPath, "[]");
+    await writeFile(
+      mockPath,
+      `
+      import childProcess from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      let clock = Date.now();
+      Date.now = () => clock;
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = (callback, delay, ...rest) => {
+        if (delay === 250) {
+          return realSetTimeout(() => {
+            clock += 5_000;
+            callback(...rest);
+          }, 0);
+        }
+        return realSetTimeout(callback, delay, ...rest);
+      };
+      const originalSpawnSync = childProcess.spawnSync;
+      const calls = [];
+      childProcess.spawnSync = (command, args, options) => {
+        if (command === "/bin/launchctl") {
+          calls.push(args);
+          writeFileSync(${JSON.stringify(callsPath)}, JSON.stringify(calls));
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return originalSpawnSync(command, args, options);
+      };
+      syncBuiltinESMExports();
+    `,
+    );
+
+    const result = spawnSync(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
+      env: { ...process.env, HOME: root },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    assert.match(result.stderr, new RegExp(`The T3 Code connect command \\(PID ${process.pid}\\) did not exit\\.`));
+    assert.equal(
+      await stat(legacy).then(
+        () => true,
+        () => false,
+      ),
+      true,
+      "legacy state root must remain untouched on lock timeout",
+    );
+    assert.equal(await readFile(join(legacy, "t3code.json"), "utf8"), '{"token":"legacy-fixture"}\n');
+    assert.equal(
+      await stat(current).then(
+        () => true,
+        () => false,
+      ),
+      false,
+      "new state root must not be created when legacy migration aborts",
+    );
+    const calls = JSON.parse(await readFile(callsPath, "utf8")) as string[][];
+    assert.equal(
+      calls.some((args) => args[0] === "bootstrap"),
+      false,
+      "LaunchAgent must not bootstrap after a failed migration",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

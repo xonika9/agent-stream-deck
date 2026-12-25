@@ -71,15 +71,23 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
 
   async function isolate(context: TestContext) {
     const home = await fsPromises.mkdtemp(join(process.env.DECK_SOURCE_TEST_HOME!, "lifecycle-"));
-    const previous = process.env.HOME;
-    const previousCodex = process.env.CODEX_HOME;
+    const previous = {
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+      LOCALAPPDATA: process.env.LOCALAPPDATA,
+      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+      CODEX_HOME: process.env.CODEX_HOME,
+    };
     process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.LOCALAPPDATA = home;
+    process.env.XDG_STATE_HOME = home;
     process.env.CODEX_HOME = join(home, "codex");
     context.after(async () => {
-      if (previous === undefined) delete process.env.HOME;
-      else process.env.HOME = previous;
-      if (previousCodex === undefined) delete process.env.CODEX_HOME;
-      else process.env.CODEX_HOME = previousCodex;
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
       await fsPromises.rm(home, { recursive: true, force: true });
     });
     context.after(syncBuiltinESMExports);

@@ -227,6 +227,7 @@ async function startDeck(
 }
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+const realSleep = sleep;
 
 /** Lets any fire-and-forget work queued by a call reach the source before a negative assertion. */
 async function drain(): Promise<void> {
@@ -238,7 +239,7 @@ async function eventually(check: () => void): Promise<void> {
     try {
       return check();
     } catch {
-      await sleep(5);
+      await realSleep(5);
     }
   }
   check();
@@ -312,7 +313,11 @@ const keycapMarkerSvg = (marker: string) =>
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20v20H2z" data-marker="${marker}"/></svg>`;
 
 async function renderedKeyImage(key: FakeKey): Promise<string> {
-  for (let attempt = 0; attempt < 1000 && key.images.length === 0; attempt++) await settle();
+  // Poll on real wall-clock timers even when a test mocks setTimeout and calls syncBuiltinESMExports().
+  const deadline = performance.now() + 5_000;
+  for (let attempt = 0; attempt < 1_000 && key.images.length === 0 && performance.now() < deadline; attempt++) {
+    await realSleep(5);
+  }
   assert.equal(key.images.length, 1, "the fixed key renders one image");
   return key.images[0]!;
 }

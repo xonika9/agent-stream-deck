@@ -1,6 +1,6 @@
 # Release gate
 
-Run from the repository root with Node.js 24 or newer. `release:prepare` rebuilds `dist/com.xonika9.codex-deck.sdPlugin` and clears its logs; when that directory is linked to the live Stream Deck plugin, follow the isolated-copy rule in `AGENTS.md` and take every `outputs/release-vYY.M.D.N/` path below, including the publishing assets, from that copy.
+Run from the repository root with Node.js 24 or newer. `release:prepare` rebuilds `dist/com.xonika9.codex-deck.sdPlugin` and clears its logs; when that directory is linked to the live Stream Deck plugin, follow the isolated-copy rule in `AGENTS.md` and take every `outputs/release-vYY.M.D.N/` path below, including the publishing assets, from that copy. To keep `docs/` and `README*.md` intact for `scripts/build-launcher.mjs`, use `npm run acceptance` for committed `HEAD`, or copy an uncommitted working tree with `rsync -a --exclude=.git --exclude=dist --exclude=node_modules --exclude=release --exclude=outputs . "$tmp/"` (symlinking `node_modules` after `npm ci` in the repo root, or running `npm ci` in `"$tmp"`, and running `git diff --check` in the repo root).
 
 ```bash
 npm ci

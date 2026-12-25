@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   verify:
+    timeout-minutes: 20
     strategy:
       matrix:
         os: [macos-15, windows-2025]

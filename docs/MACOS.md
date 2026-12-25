@@ -5,7 +5,7 @@ This mode runs Stream Deck and Codex on the same Mac. It needs no Windows PC, re
 ## Install
 
 1. Install `com.xonika9.codex-deck.streamDeckPlugin` in Stream Deck for macOS.
-2. Extract `agent-deck-launcher-macos-vX.Y.Z.zip`. The official release ZIP is created on macOS so its executable bits are preserved.
+2. Extract `agent-deck-launcher-macos-vYY.M.D.N.zip`. The official release ZIP is created on macOS so its executable bits are preserved.
 3. Install Node.js 24 or newer if `node --version` is unavailable.
 4. From Terminal in the extracted launcher directory, run:
 
@@ -56,7 +56,7 @@ If both folders already exist, nothing is merged: Agent Deck uses `AgentDeck`, l
 ./start-agent-deck.sh uninstall
 ```
 
-`start` asks for an explicit `yes` before restarting an already-running normal Codex session. Codex launches through LaunchServices so Input Monitoring/TCC permissions remain attached to the signed app bundle.
+If Codex is already running without a reusable loopback bridge, `./start-agent-deck.sh start` leaves it untouched, exits with code `2`, and asks you to re-run with `--restart` (`./start-agent-deck.sh start --restart`) after saving any unsent composer text. Double-clicking **Start Agent Deck.command** handles that exit code by prompting for an explicit `yes` before restarting Codex. Codex launches through LaunchServices so Input Monitoring/TCC permissions remain attached to the signed app bundle.
 
 ## Files
 

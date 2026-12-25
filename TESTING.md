@@ -11,6 +11,7 @@ npx tsx --test test/controller.test.ts                    # one file
 npx tsx --test --test-name-pattern="usage selection" test/usage.test.ts  # by name
 ```
 
+Run `npm run format` before `npm run lint` to apply Biome formatting fixes.
 Before a commit, run the full set from `CONTRIBUTING.md`: `npm run lint`,
 `npm run check:boundaries`, `npm run check`, `npm run check:version`, `npm test`,
 `npm run validate`. After building release artifacts, run `npm run audit:release`.
