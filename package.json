@@ -1,6 +1,6 @@
 {
   "name": "codex-stream-deck",
-  "version": "26.12.23.1",
+  "version": "26.12.26.1",
   "private": false,
   "type": "module",
   "description": "Unofficial Codex Micro bridge for Stream Deck on Windows and macOS",

@@ -2,6 +2,21 @@
 
 Versions through `0.7.0.2` below are the historical upstream releases by Dazer. Starting with `1.0.0`, releases belong to the xonika9 fork and use its own plugin identity. Releases after `2.2.2` use calendar versions `YY.M.D.N` (UTC date, daily release number).
 
+## 26.12.26.1 - 2026-12-26
+
+### Fixes
+
+- **macOS launcher on non-English systems:** the launcher now reads the process list correctly regardless of the system locale.
+- **Safer upgrade from Codex Deck:** if a T3 Code connect command is still running after 15 seconds, `install` stops with an error instead of moving the data directory underneath it. The old watcher is already stopped at that point, so finish or close that command and run the install again. If no such command is running, delete `t3code-connect.lock` in the old `CodexDeck` data directory and retry.
+- **Dependencies:** `@elgato/streamdeck` 3.0.9 and `ws` 8.23 or newer, clearing the high-severity `npm audit` findings.
+
+### Compatibility
+
+- Reinstall the macOS launcher (`start-agent-deck.sh install` from the new macOS archive) to get the launcher fixes.
+- Profiles, saved settings, existing Codex / OpenCode / T3 Code connections, and plugin/action UUIDs are unchanged.
+- Release versions are now dated by UTC.
+- CI passed on macOS and Windows, with platform-specific tests skipped on the other platform, and the release gate passed on macOS in an isolated copy. The maintainer reported that the keys work on a physical Stream Deck on macOS with the plugin built from this code before the version bump. Physical hardware on Windows was not tested.
+
 ## 26.12.23.1 - 2026-12-23
 
 ### Highlights
