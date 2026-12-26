@@ -593,7 +593,8 @@ test("bundled plugin registers every manifest action UUID exactly once", async (
 
 test("bundled plugin exits by itself after its parent process disappears", async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "codex-deck-orphan-"));
-  context.after(() => rm(directory, { recursive: true, force: true }));
+  // The orphan reports its exit while still alive, and Windows cannot remove the working directory of a live process.
+  context.after(() => rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   await build({
     ...buildOptions("plugin", true),
     entryPoints: [join(repositoryRoot, "src/plugin.ts")],
