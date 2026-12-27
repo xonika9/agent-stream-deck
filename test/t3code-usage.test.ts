@@ -43,7 +43,8 @@ type WsMode =
   | "unavailable"
   | "malformed-provider"
   | "empty-windows"
-  | "unknown-driver";
+  | "unknown-driver"
+  | "prototype-driver";
 
 type UsageServer = {
   origin: string;
@@ -208,6 +209,21 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
                 usageLimits: { checkedAt: "2026-11-13T01:39:13.318Z", windows: "invalid" },
               },
             ],
+          },
+        },
+      };
+    if (state.wsMode === "prototype-driver")
+      return {
+        _tag: "Exit",
+        requestId: "1",
+        exit: {
+          _tag: "Success",
+          value: {
+            providers: ["constructor", "toString", "__proto__"].map((driver) => ({
+              driver,
+              instanceId: driver,
+              usageLimits: { checkedAt: "2026-11-13T01:39:13.318Z", windows: "invalid" },
+            })),
           },
         },
       };
@@ -1538,6 +1554,136 @@ test("T3 usage reader prefers fresh local windows then fresh SSH in configuratio
     await local.close();
     await remoteA.close();
     await remoteB.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader ignores inherited Object.prototype driver names", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async () => {
+  const usage = await startUsageServer(await loadSample());
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-prototype-"));
+  const logs: string[] = [];
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, usage.origin);
+    const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+    usage.state.wsMode = "prototype-driver";
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    assert.deepEqual(reader.snapshots, {});
+    assert.deepEqual(logs, []);
+  } finally {
+    await usage.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader clears a rejected SSH environment and points to SSH reconnect", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  const local = await startUsageServer(await sampleFor("codex"));
+  const remote = await startUsageServer(await sampleFor("claudeAgent"));
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-ssh-rejected-"));
+  const logs: string[] = [];
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, local.origin);
+    const connection = { host: "fixture-host", environmentId: "fixture-environment", token: "fixture-token" };
+    await writeFile(
+      configPath,
+      JSON.stringify({ origin: local.origin, token: "fixture-token", sshConnections: [connection] }),
+      { mode: 0o600 },
+    );
+    const home = await writeRemoteEnvironment(root, "remote-home", remote.origin, "fixture-environment");
+    const spawn = childProcess.spawn;
+    context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+      assert.equal(command, "/usr/bin/ssh");
+      return spawn("/bin/sh", ["-c", args.at(-1)!], {
+        ...options,
+        env: { ...process.env, HOME: home },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    });
+    syncBuiltinESMExports();
+    const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+    await reader.refresh();
+    assert.equal(reader.health.state, "ready");
+    assert.ok(reader.snapshots["t3-claude"]);
+    assert.equal(reader.snapshots["t3-codex"]?.windows[0]?.usedPercent, 13);
+
+    remote.state.ticketMode = "unauthorized";
+    await reader.refresh();
+    assert.equal(reader.snapshots["t3-claude"], undefined, "a rejected SSH credential clears cached usage immediately");
+    assert.equal(reader.snapshots["t3-codex"]?.windows[0]?.usedPercent, 13);
+    assert.deepEqual(reader.stale, {});
+    assert.deepEqual(logs, [
+      "T3 usage over SSH unavailable: credential rejected; reconnect with npm run connect:t3:ssh.",
+    ]);
+    await reader.refresh();
+    assert.equal(logs.length, 1, "repeated rejection is logged once");
+
+    remote.state.ticketMode = "ok";
+    await reader.refresh();
+    assert.ok(reader.snapshots["t3-claude"]);
+    assert.equal(logs.at(-1), "T3 usage over SSH recovered.");
+    secretFree(logs);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    await local.close();
+    await remote.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader resets SSH failure reporting when saved connections are removed", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  const local = await startUsageServer(await sampleFor("codex"));
+  const remote = await startUsageServer(await sampleFor("claudeAgent"));
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-ssh-removed-"));
+  const logs: string[] = [];
+  const failure = "T3 usage over SSH unavailable: request or remote T3 server failed.";
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, local.origin);
+    const connection = { host: "fixture-host", environmentId: "fixture-environment", token: "fixture-token" };
+    const save = (connections: unknown[]) =>
+      writeFile(
+        configPath,
+        JSON.stringify({ origin: local.origin, token: "fixture-token", sshConnections: connections }),
+        { mode: 0o600 },
+      );
+    await save([connection]);
+    const home = await writeRemoteEnvironment(root, "remote-home", remote.origin, "fixture-environment");
+    const spawn = childProcess.spawn;
+    context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+      assert.equal(command, "/usr/bin/ssh");
+      return spawn("/bin/sh", ["-c", args.at(-1)!], {
+        ...options,
+        env: { ...process.env, HOME: home },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+    });
+    syncBuiltinESMExports();
+    remote.state.wsMode = "error-exit";
+    const reader = new T3UsageReader((message) => logs.push(message), { configPath, runtimePath });
+    await reader.refresh();
+    assert.equal(logs.filter((line) => line === failure).length, 1);
+
+    await save([]);
+    await reader.refresh();
+    await save([connection]);
+    await reader.refresh();
+    assert.equal(
+      logs.filter((line) => line === failure).length,
+      2,
+      "removing saved connections resets SSH failure reporting",
+    );
+    secretFree(logs);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    await local.close();
+    await remote.close();
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -478,7 +478,7 @@ export class OpenCodeCollector {
         let candidate: ConnectionCandidate | undefined;
         let health: "unavailable" | "incompatible" = "unavailable";
         try {
-          candidate = await this.collectConnection(connection, environment.client);
+          candidate = await this.collectConnection(connection, environment.client, environment.readiness?.signal);
           if (!candidate) health = "incompatible";
         } catch {}
         if (
@@ -518,6 +518,7 @@ export class OpenCodeCollector {
     if (environment.connection !== connection) return;
     environment.connection = undefined;
     environment.client.stop();
+    environment.client = new AuthenticatedOpenCodeClient(this.deps);
     void this.terminateChild(tunnel).catch(() => undefined);
     if (!this.active(environment)) return;
     const now = this.deps.now();
@@ -627,6 +628,7 @@ export class OpenCodeCollector {
     const readiness = new AbortController();
     environment.readiness = readiness;
     void tunnel.exited.then(() => readiness.abort());
+    let established = false;
     try {
       const ready = await this.deps.waitForLoopbackPort(localPort, FETCH_TIMEOUT_MS, readiness.signal);
       if (!ready || readiness.signal.aborted || !this.active(environment)) throw new Error("ssh-forward");
@@ -642,24 +644,27 @@ export class OpenCodeCollector {
         pid: registration.pid,
         tunnel,
       };
-      if (!(await environment.client.verifyIdentity(connection))) throw new Error("ssh-identity");
+      if (!(await environment.client.verifyIdentity(connection, readiness.signal))) throw new Error("ssh-identity");
       if (readiness.signal.aborted || !this.active(environment)) throw new Error("stopped");
+      established = true;
       return connection;
     } catch (error) {
       await this.terminateChild(tunnel);
       throw error;
     } finally {
-      if (environment.readiness === readiness) environment.readiness = undefined;
+      if (!established && environment.readiness === readiness) environment.readiness = undefined;
     }
   }
 
   private async collectConnection(
     connection: Connection,
     client: AuthenticatedOpenCodeClient,
+    tunnelSignal?: AbortSignal,
   ): Promise<ConnectionCandidate | undefined> {
-    if (!(await client.verifyIdentity(connection))) return;
     const controller = new AbortController();
-    const signal = controller.signal;
+    const signal = tunnelSignal ? AbortSignal.any([controller.signal, tunnelSignal]) : controller.signal;
+    if (signal.aborted) throw new Error("aborted");
+    if (!(await client.verifyIdentity(connection, signal))) return;
     const requests = [
       client.fetchJson(connection, "/api/session/active", undefined, signal),
       client.fetchJson(connection, "/api/permission/request", undefined, signal),
@@ -727,8 +732,10 @@ export class OpenCodeCollector {
     }
     const activeRoots = new Set<string>();
     for (const id of activeIds) {
-      const session = sessions.get(id);
-      if (session && session.parentID === undefined) activeRoots.add(id);
+      const lineage = lineages.get(id);
+      const root = lineage?.[lineage.length - 1];
+      if (root?.parentID !== undefined) continue;
+      if (root) activeRoots.add(root.id);
     }
     const rootSessions = [...sessions.values()].filter((session) => session.parentID === undefined);
     return { rootSessions, attentionRoots, activeRoots, complete };

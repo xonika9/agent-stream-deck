@@ -155,6 +155,84 @@ test("stale T3 lock from a dead owner is reclaimed with recorded ownership", mac
   }
 });
 
+test("stale T3 reclaim guard from a dead reclaimer is recovered", macOnly, async () => {
+  const { home, path } = await lockFixture();
+  const guardPath = `${path}.reclaim`;
+  const deadPid = 424242;
+  await writePrivateFile(path, lockContents(deadPid, TOKEN_A));
+  await writePrivateFile(guardPath, lockContents(deadPid, TOKEN_B));
+  const originalKill = process.kill;
+  process.kill = ((pid: number, signal?: string | number) => {
+    if (pid === deadPid) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    return originalKill(pid, signal);
+  }) as typeof process.kill;
+  try {
+    await withHome(home, async () => {
+      let observed: { pid?: unknown } = {};
+      await withT3ConfigLock(async () => {
+        observed = JSON.parse(await readFile(path, "utf8"));
+        assert.equal((await stat(path)).mode & 0o777, 0o600);
+      });
+      assert.equal(observed.pid, process.pid);
+    });
+    await assert.rejects(access(path), { code: "ENOENT" });
+    await assert.rejects(access(guardPath), { code: "ENOENT" });
+  } finally {
+    process.kill = originalKill;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("live, empty, malformed or symlinked T3 reclaim guards are never stolen", macOnly, async (t) => {
+  const { home, path } = await lockFixture();
+  const guardPath = `${path}.reclaim`;
+  const guardTarget = join(home, "guard-target.json");
+  const deadPid = 424242;
+  const originalKill = process.kill;
+  process.kill = ((pid: number, signal?: string | number) => {
+    if (pid === deadPid) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    return originalKill(pid, signal);
+  }) as typeof process.kill;
+  try {
+    await withHome(home, async () => {
+      for (const kind of ["live", "empty", "malformed", "symlink"] as const) {
+        await rm(path, { force: true });
+        await rm(guardPath, { force: true });
+        await writePrivateFile(path, lockContents(deadPid, TOKEN_A));
+        if (kind === "live") await writePrivateFile(guardPath, lockContents(process.pid, TOKEN_B));
+        else if (kind === "empty") await writePrivateFile(guardPath, "");
+        else if (kind === "malformed") await writePrivateFile(guardPath, "not-json");
+        else {
+          await writePrivateFile(guardTarget, lockContents(deadPid, TOKEN_B));
+          await symlink(guardTarget, guardPath);
+        }
+        t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+        let entered = false;
+        try {
+          await assertLockedWithoutRunning(t, async () => {
+            entered = true;
+          });
+        } finally {
+          t.mock.timers.reset();
+        }
+        assert.equal(entered, false, kind);
+        assert.equal(await readFile(path, "utf8"), lockContents(deadPid, TOKEN_A), kind);
+        if (kind === "symlink") assert.equal((await lstat(guardPath)).isSymbolicLink(), true);
+        else
+          assert.equal(
+            await readFile(guardPath, "utf8"),
+            kind === "live" ? lockContents(process.pid, TOKEN_B) : kind === "malformed" ? "not-json" : "",
+            kind,
+          );
+      }
+      await rm(guardTarget, { force: true });
+    });
+  } finally {
+    process.kill = originalKill;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("two claimants racing for a dead lock run one update at a time", macOnly, async () => {
   const { home, path } = await lockFixture();
   const deadPid = 424242;

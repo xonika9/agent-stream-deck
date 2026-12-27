@@ -1,5 +1,5 @@
-import { constants } from "node:fs";
-import { open, readFile } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { agentDeckStateRoot } from "../runtime/paths.js";
@@ -9,6 +9,7 @@ export const ENVIRONMENT_ID_PATTERN = /^[A-Za-z0-9-]{1,128}$/u;
 
 const MAX_CONFIG_BYTES = 16_384;
 const MAX_RUNTIME_BYTES = 16_384;
+const MAX_ENVIRONMENT_ID_BYTES = 1024;
 const MAX_PID = 2_147_483_647;
 
 export type RecordValue = Record<string, unknown>;
@@ -41,19 +42,23 @@ export async function validateLocalRuntime(config: RecordValue, runtimePath: str
 }
 
 export async function readPrivateConfig(path: string): Promise<RecordValue> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
-      throw new Error("Unprotected configuration");
-    return asRecord(JSON.parse(await file.readFile("utf8")));
-  } finally {
-    await file.close();
-  }
+  const raw = await readBoundedRegularFile(
+    path,
+    MAX_CONFIG_BYTES,
+    (stat) =>
+      stat.isFile() && stat.size <= MAX_CONFIG_BYTES && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0,
+    "Unprotected configuration",
+  );
+  return asRecord(JSON.parse(raw));
 }
 
 export async function readLocalEnvironmentId(runtimePath: string): Promise<string | undefined> {
-  const value = await readFile(join(dirname(runtimePath), "environment-id"), "utf8").catch(() => "");
+  const value = await readBoundedRegularFile(
+    join(dirname(runtimePath), "environment-id"),
+    MAX_ENVIRONMENT_ID_BYTES,
+    (stat) => stat.isFile() && stat.size <= MAX_ENVIRONMENT_ID_BYTES && stat.uid === process.getuid?.(),
+    "Invalid environment id",
+  ).catch(() => "");
   return ENVIRONMENT_ID_PATTERN.exec(value.trim())?.[0];
 }
 
@@ -75,20 +80,34 @@ function loopbackOrigin(value: unknown): string {
 }
 
 async function readRuntimeFile(path: string): Promise<unknown> {
+  const raw = await readBoundedRegularFile(
+    path,
+    MAX_RUNTIME_BYTES,
+    (stat) => stat.isFile() && stat.size <= MAX_RUNTIME_BYTES && stat.uid === process.getuid?.(),
+    "Invalid runtime",
+  );
+  return JSON.parse(raw);
+}
+
+async function readBoundedRegularFile(
+  path: string,
+  limit: number,
+  accept: (stat: Stats) => boolean,
+  message: string,
+): Promise<string> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.size > MAX_RUNTIME_BYTES || stat.uid !== process.getuid?.())
-      throw new Error("Invalid runtime");
-    const buffer = Buffer.alloc(MAX_RUNTIME_BYTES + 1);
+    if (!accept(stat)) throw new Error(message);
+    const buffer = Buffer.alloc(limit + 1);
     let length = 0;
-    while (length <= MAX_RUNTIME_BYTES) {
+    while (length <= limit) {
       const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
       if (bytesRead === 0) break;
       length += bytesRead;
     }
-    if (length > MAX_RUNTIME_BYTES) throw new Error("Invalid runtime");
-    return JSON.parse(buffer.subarray(0, length).toString("utf8"));
+    if (length > limit) throw new Error(message);
+    return buffer.subarray(0, length).toString("utf8");
   } finally {
     await file.close();
   }

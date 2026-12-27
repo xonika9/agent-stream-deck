@@ -1721,6 +1721,79 @@ test("T3 starts on demand using caller cadence without registering another repea
   }
 });
 
+test("T3 local source bounds private configuration and environment identity reads", {
+  skip: process.platform === "win32",
+  timeout: 10_000,
+}, async (context) => {
+  const fixture = await t3Fixture(context);
+  const { source, wait, opened } = fixture;
+  fixture.config.sshConnections = [];
+  const runtimeDir = dirname(fixture.runtimePath);
+  const environmentPath = join(runtimeDir, "environment-id");
+  const environmentTarget = join(runtimeDir, "environment-target");
+  const configTarget = join(runtimeDir, "config-target.json");
+  let demanded = false;
+  const demand = async (state: "degraded" | "ready") => {
+    const settled = wait(() => source.health.state === state);
+    if (demanded) await source.refresh();
+    else {
+      demanded = true;
+      source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
+    }
+    await settled;
+  };
+  try {
+    for (const create of [
+      async () => {
+        await writeFile(configTarget, JSON.stringify(fixture.config), { mode: 0o600 });
+        await symlink(configTarget, fixture.configPath);
+      },
+      async () => {
+        childProcess.execFileSync("/usr/bin/mkfifo", [fixture.configPath]);
+      },
+      async () => {
+        await writeFile(fixture.configPath, "x".repeat(16_385), { mode: 0o600 });
+      },
+    ]) {
+      await rm(fixture.configPath, { recursive: true, force: true });
+      await create();
+      const before = fixture.local.requests;
+      await demand("degraded");
+      assert.equal(fixture.local.requests, before, "an unsafe configuration must fail before HTTP");
+      await rm(fixture.configPath, { recursive: true, force: true });
+      await fixture.save();
+      await demand("ready");
+    }
+    for (const create of [
+      async () => {
+        await writeFile(environmentTarget, "linked-environment\n");
+        await symlink(environmentTarget, environmentPath);
+      },
+      async () => {
+        childProcess.execFileSync("/usr/bin/mkfifo", [environmentPath]);
+      },
+      async () => {
+        await writeFile(environmentPath, `linked-environment${" ".repeat(2_000)}\n`);
+      },
+    ]) {
+      await rm(environmentPath, { recursive: true, force: true });
+      await create();
+      const beforeRequests = fixture.local.requests;
+      const beforeOpened = opened.length;
+      const refreshed = wait(() => fixture.local.requests > beforeRequests && source.health.state === "ready");
+      await source.refresh();
+      await refreshed;
+      const slot = source.slots.find((candidate) => candidate.threadKey === "local");
+      assert.ok(slot);
+      assert.equal(await source.open(slot, new AbortController().signal), true);
+      assert.equal(opened.length, beforeOpened + 1);
+      assert.equal(opened.at(-1), undefined, "an unsafe environment identity must not become a link target");
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("T3 local source rejects invalid runtime inputs before HTTP or probing and reads a valid fixture", {
   skip: process.platform === "win32",
   timeout: 10_000,

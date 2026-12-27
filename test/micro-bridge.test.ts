@@ -21,6 +21,7 @@ import {
   localBridgeFailureReason,
   macCodexExecutablePathFromWatcherState,
   nativeActionKey,
+  readPinnedSidebarSlots,
   resolveAgentDispatch,
   retainEvaluationPromise,
   selectCodexMainTarget,
@@ -161,6 +162,165 @@ test("Windows polls reuse a failed process scan for 15 seconds but follow a new 
   assert.equal(await scanCount(), 4, "a successful connection clears the earlier outcome");
 });
 
+test("Windows discovery rejects a stale state-file port without a Codex target and scans processes", {
+  skip: process.platform === "win32" ? "a shell script stands in for powershell.exe" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-windows-stale-port-"));
+  const originalDirectory = process.cwd();
+  const originalPlatform = process.platform;
+  const originalPath = process.env.PATH;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  let realPort = 0;
+  const realServer = createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      request.url === "/json/list"
+        ? JSON.stringify([
+            { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${realPort}/main` },
+          ])
+        : "{}",
+    );
+  });
+  const realSockets = new WebSocketServer({ server: realServer });
+  let evaluations = 0;
+  realSockets.on("connection", (socket) =>
+    socket.on("message", (raw) => {
+      evaluations++;
+      socket.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { result: { value: true } } }));
+    }),
+  );
+  const decoyServer = createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      request.url === "/json/list"
+        ? JSON.stringify([
+            { type: "page", url: "https://example.invalid/", webSocketDebuggerUrl: "ws://127.0.0.1:9/other" },
+          ])
+        : "{}",
+    );
+  });
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    process.chdir(originalDirectory);
+    process.env.PATH = originalPath;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    for (const socket of realSockets.clients) socket.terminate();
+    realSockets.close();
+    realServer.close();
+    decoyServer.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  realServer.listen(0, "127.0.0.1");
+  await once(realServer, "listening");
+  realPort = (realServer.address() as AddressInfo).port;
+  decoyServer.listen(0, "127.0.0.1");
+  await once(decoyServer, "listening");
+  const decoyPort = (decoyServer.address() as AddressInfo).port;
+
+  const scans = join(directory, "scans");
+  await writeFile(scans, "");
+  await writeFile(
+    join(directory, "powershell.exe"),
+    `#!/bin/sh\necho scan >> "${scans}"\necho "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=${realPort}"\n`,
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${directory}${delimiter}${originalPath}`;
+  process.chdir(directory);
+  process.env.LOCALAPPDATA = "state";
+  Object.defineProperty(process, "platform", { value: "win32" });
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  await writeFile(join(stateRoot, "codex-micro-bridge.json"), JSON.stringify({ port: decoyPort }));
+
+  await bridge.sendEncoder(1);
+  assert.equal(evaluations, 1, "the scanned Codex bridge is used instead of the stale state-file endpoint");
+  assert.equal(await readFile(scans, "utf8"), "scan\n");
+});
+
+test("Windows process scanning adopts only loopback-bound debug commands", {
+  skip: process.platform === "win32" ? "a shell script stands in for powershell.exe" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-windows-loopback-"));
+  const originalDirectory = process.cwd();
+  const originalPlatform = process.platform;
+  const originalPath = process.env.PATH;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  let realPort = 0;
+  const createCodexServer = async () => {
+    let port = 0;
+    const server = createServer((request, response) => {
+      response.setHeader("Content-Type", "application/json");
+      response.end(
+        request.url === "/json/list"
+          ? JSON.stringify([
+              { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main` },
+            ])
+          : "{}",
+      );
+    });
+    const sockets = new WebSocketServer({ server });
+    let evaluations = 0;
+    sockets.on("connection", (socket) =>
+      socket.on("message", (raw) => {
+        evaluations++;
+        socket.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { result: { value: true } } }));
+      }),
+    );
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    port = (server.address() as AddressInfo).port;
+    return {
+      server,
+      sockets,
+      port,
+      get evaluations() {
+        return evaluations;
+      },
+    };
+  };
+  const decoy = await createCodexServer();
+  const real = await createCodexServer();
+  realPort = real.port;
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    process.chdir(originalDirectory);
+    process.env.PATH = originalPath;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    for (const fixture of [decoy, real]) {
+      for (const socket of fixture.sockets.clients) socket.terminate();
+      fixture.sockets.close();
+      fixture.server.close();
+    }
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  await writeFile(
+    join(directory, "powershell.exe"),
+    [
+      "#!/bin/sh",
+      `echo "ChatGPT.exe --remote-debugging-port=${decoy.port}"`,
+      `echo "ChatGPT.exe --remote-debugging-address=0.0.0.0 --remote-debugging-port=${decoy.port}"`,
+      `echo "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=${realPort}"`,
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${directory}${delimiter}${originalPath}`;
+  process.chdir(directory);
+  process.env.LOCALAPPDATA = "state";
+  Object.defineProperty(process, "platform", { value: "win32" });
+
+  await bridge.sendEncoder(1);
+  assert.equal(decoy.evaluations, 0, "non-loopback and addressless debug sessions are never adopted");
+  assert.equal(real.evaluations, 1);
+});
+
 test("renderer bridge discovers hashed modules at runtime and keeps Codex field names no harness executes", async () => {
   const bridgeSource = await readFile(new URL("../src/codex/bridge.ts", import.meta.url), "utf8");
   const expressionsSource = await readFile(new URL("../src/codex/renderer-expressions.ts", import.meta.url), "utf8");
@@ -178,6 +338,8 @@ type CatalogHarness = {
   descriptors: Map<string, unknown>;
   descriptorCalls: string[];
   setKeys: (keys: string[]) => void;
+  setInconsistentSidebar: () => void;
+  setSidebarUnavailable: (unavailable: boolean) => void;
   setNamespace: (namespace: Record<string, unknown>) => void;
   useValidNamespace: () => void;
   poll: () => Promise<Record<string, unknown>>;
@@ -219,6 +381,7 @@ function createCatalogHarness(initialKeys: string[], sidebarShape: "legacy" | "s
     taskFamily,
   };
   let namespace = validNamespace;
+  let savedSidebar: typeof state.allSidebar | null = null;
   let loaderCalls = 0;
   const context = createContext({
     TextEncoder,
@@ -301,6 +464,22 @@ function createCatalogHarness(initialKeys: string[], sidebarShape: "legacy" | "s
     descriptors,
     descriptorCalls,
     setKeys,
+    setInconsistentSidebar: () => {
+      state.allSidebar = {
+        allSidebarThreadKeys: [...state.allSidebar.allSidebarThreadKeys],
+        pinnedThreadKeys: [],
+        unpinnedThreadKeys: state.allSidebar.allSidebarThreadKeys.slice(1),
+      };
+    },
+    setSidebarUnavailable: (unavailable) => {
+      if (unavailable) {
+        savedSidebar = state.allSidebar;
+        state.allSidebar = {} as typeof state.allSidebar;
+      } else if (savedSidebar) {
+        state.allSidebar = savedSidebar;
+        savedSidebar = null;
+      }
+    },
     setNamespace: (value) => {
       namespace = value;
     },
@@ -445,6 +624,107 @@ test("a transient descriptor miss omits one poll, retains success cache, and ret
     conversation: { id: keys[1]!.slice(-36), title: "Restored" },
   });
   assert.ok((await harness.poll()).activeCatalog, "next poll should retry without resolver backoff");
+});
+
+test("a transient sidebar data mismatch skips one poll without poisoning resolver discovery", async () => {
+  const keys = [catalogKey(1), catalogKey(2)];
+  const harness = createCatalogHarness(keys);
+  assert.ok((await harness.poll()).activeCatalog);
+
+  harness.setSidebarUnavailable(true);
+  const unavailable = (await harness.poll()) as { activeCatalog?: unknown };
+  assert.equal(unavailable.activeCatalog, undefined);
+
+  harness.setSidebarUnavailable(false);
+  assert.ok((await harness.poll()).activeCatalog, "restored data retries immediately without resolver backoff");
+});
+
+test("a transient sidebar array mismatch skips one poll without poisoning resolver discovery", async () => {
+  const keys = [catalogKey(1), catalogKey(2)];
+  const harness = createCatalogHarness(keys);
+  assert.ok((await harness.poll()).activeCatalog);
+
+  harness.setInconsistentSidebar();
+  const mismatched = (await harness.poll()) as { activeCatalog?: unknown };
+  assert.equal(mismatched.activeCatalog, undefined);
+
+  harness.setKeys(keys);
+  assert.ok((await harness.poll()).activeCatalog, "restored data retries immediately without resolver backoff");
+});
+
+test("a transient missing sample descriptor skips one poll without poisoning resolver discovery", async () => {
+  const keys = [catalogKey(1), catalogKey(2)];
+  const harness = createCatalogHarness(keys);
+  const sampleKey = keys[0]!;
+  const sample = harness.descriptors.get(sampleKey);
+  harness.descriptors.delete(sampleKey);
+  const skipped = (await harness.poll()) as { activeCatalog?: unknown };
+  assert.equal(skipped.activeCatalog, undefined);
+
+  harness.descriptors.set(sampleKey, sample);
+  assert.ok((await harness.poll()).activeCatalog, "the restored descriptor retries immediately without backoff");
+});
+
+test("active catalog titles skip blank values and use the next available fallback", async () => {
+  const keys = [catalogKey(1), catalogKey(2)];
+  const harness = createCatalogHarness(keys);
+  harness.descriptors.set(keys[0]!, {
+    kind: "local",
+    key: keys[0]!,
+    conversation: { id: keys[0]!.slice(-36), title: "   " },
+    pendingWorktree: { label: "\t" },
+    pendingThreadStart: { title: "Pending title" },
+  });
+  harness.descriptors.set(keys[1]!, {
+    kind: "remote",
+    key: keys[1]!,
+    task: { title: "  " },
+    title: "Descriptor title",
+  });
+  const result = (await harness.poll()) as {
+    activeCatalog?: { candidates: Array<{ threadKey: string; title: string | null }> };
+  };
+  const titles = new Map(result.activeCatalog?.candidates.map((item) => [item.threadKey, item.title]));
+  assert.equal(titles.get(keys[0]!), "Pending title");
+  assert.equal(titles.get(keys[1]!), "Descriptor title");
+});
+
+test("pinned sidebar titles skip blank attributes and fall back to native titles", () => {
+  const rows = [
+    { key: catalogKey(1), title: "   ", aria: "Aria title", native: "Native title", expected: "Aria title" },
+    { key: catalogKey(2), title: "", aria: "  ", native: "Native fallback", expected: "Native fallback" },
+    { key: catalogKey(3), title: null, aria: "   ", native: "  ", expected: null },
+  ];
+  const document = {
+    querySelectorAll: () =>
+      rows.map((row) => ({
+        getAttribute: (name: string) =>
+          (
+            ({
+              "data-app-action-sidebar-thread-id": row.key,
+              "data-app-action-sidebar-thread-title": row.title,
+              "aria-label": row.aria,
+              "data-app-action-sidebar-thread-pinned": "true",
+            }) as Record<string, string | null>
+          )[name] ?? null,
+      })),
+  } as unknown as Parameters<typeof readPinnedSidebarSlots>[0];
+  const nativeSlots = rows.map((row, index) => ({
+    id: index,
+    threadKey: row.key,
+    title: row.native,
+    status: "idle",
+    selected: false,
+  }));
+  const slots = readPinnedSidebarSlots(
+    document,
+    nativeSlots,
+    rows.map((row) => row.key),
+  );
+  assert.deepEqual(
+    slots?.slice(0, rows.length).map((slot) => slot.title),
+    rows.map((row) => row.expected),
+  );
 });
 
 test("64 KiB snapshot budget omits the optional catalog without truncating the base snapshot", async () => {

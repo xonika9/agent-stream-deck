@@ -59,6 +59,13 @@ test("agent context ring is bounded and can be hidden globally", () => {
 
   const empty = renderAgentSvg(0, "Not assigned", "empty", false, 0, "dark", "M", "ready", undefined, true);
   assert.doesNotMatch(empty, /data-context-used=/);
+
+  const zero = renderAgentSvg(0, "Fresh", "idle", false, 0, "dark", "M", "ready", 0, true);
+  const zeroRing = /<g data-context-used="0"[\s\S]*?<\/g>/.exec(zero)?.[0] ?? "";
+  assert.match(zeroRing, /data-context-used="0"/);
+  assert.match(zeroRing, /<circle cx="116" cy="25" r="9"[^>]*stroke-opacity="\.14"\/>/);
+  assert.equal(zeroRing.match(/<circle /g)?.length, 1, "a zero-percent context ring keeps only its track");
+  assert.doesNotMatch(zeroRing, /stroke-dasharray|stroke-linecap/);
 });
 
 test("agent titles are enlarged and all state indicators occupy the upper-left slot", () => {

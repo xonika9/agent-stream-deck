@@ -285,6 +285,31 @@ test("streams valid chunked responses and cancels bodies that overflow during st
   assert.equal(pulls, 2, "streamed overflow stops without reading another chunk");
 });
 
+test("a stopped or aborted client rejects requests before fetching", async () => {
+  const setup = fixture({});
+  const connection = {
+    connectionId: "stopped",
+    endpoint: "http://127.0.0.1:4096",
+    password: "fixture-password",
+    version: "2.0.5",
+    pid: 42,
+  };
+  const stopped = new AuthenticatedOpenCodeClient(setup.dependencies);
+  stopped.stop();
+  await assert.rejects(stopped.fetchResponse("http://127.0.0.1:4096", "/api/info", "Basic secret"), /aborted/u);
+  await assert.rejects(stopped.verifyIdentity(connection), /aborted/u);
+
+  const aborted = new AuthenticatedOpenCodeClient(setup.dependencies);
+  await assert.rejects(aborted.verifyIdentity(connection, AbortSignal.abort()), /aborted/u);
+  await assert.rejects(
+    aborted.fetchResponse("http://127.0.0.1:4096", "/api/info", "Basic secret", 1024, {
+      signal: AbortSignal.abort(),
+    }),
+    /aborted/u,
+  );
+  assert.equal(setup.requests.length, 0);
+});
+
 async function beforeDeadline<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -674,6 +699,48 @@ test("does not send a local service credential before the authentication boundar
   assert.deepEqual(
     setup.requests.map((request) => request.authorization),
     [undefined],
+  );
+});
+
+test("maps active child and descendant sessions to their root task", async () => {
+  const now = 2_000_000;
+  const routes = basicRoutes(now);
+  routes["/api/session/active"] = response({
+    data: {
+      ses_child: { type: "running" },
+      ses_grandchild: { type: "running" },
+    },
+  });
+  routes["/api/session?parentID=null&order=desc&limit=100"] = response({
+    data: [
+      session("ses_root", now - 2_000),
+      session("ses_completed", now - 3_000, { outcome: "succeeded", idle: now - 3_000 }),
+    ],
+    cursor: {},
+  });
+  routes["/api/session/ses_child"] = response({ data: session("ses_child", now - 1_000, { parentID: "ses_root" }) });
+  routes["/api/session/ses_grandchild"] = response({
+    data: session("ses_grandchild", now - 500, { parentID: "ses_parent" }),
+  });
+  routes["/api/session/ses_parent"] = response({
+    data: session("ses_parent", now - 800, { parentID: "ses_completed" }),
+  });
+  const setup = fixture({
+    now,
+    files: { [`${STATE}/service.json`]: { body: localRegistration() } },
+    routes,
+  });
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+
+  const snapshot = await startAndRefresh(collector);
+  await collector.stop();
+
+  assert.deepEqual(
+    snapshot.connections[0]!.tasks.map((task) => [task.sessionId, task.status]),
+    [
+      ["ses_completed", "working"],
+      ["ses_root", "working"],
+    ],
   );
 });
 
@@ -1718,6 +1785,89 @@ test("keeps the full startup budget for a living tunnel and authenticates after 
     await starting;
   } finally {
     resolveProbe(true);
+    await collector.stop();
+  }
+});
+
+test("tunnel exit during the unauthenticated identity probe never sends Basic credentials", async () => {
+  let resolveExit!: (code: number | null) => void;
+  const tunnel: OpenCodeProcess = {
+    pid: 7602,
+    stdout: "",
+    stderr: "",
+    exited: new Promise((resolve) => {
+      resolveExit = resolve;
+    }),
+    write() {},
+    end() {},
+    kill() {},
+  };
+  const routes = basicRoutes();
+  routes["/api/info"] = async ({ authorization }) => {
+    if (!authorization) {
+      resolveExit(255);
+      await yieldIO();
+      return response({}, 401);
+    }
+    return response({ version: "2.0.5", pid: 77 });
+  };
+  const setup = fixture({
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes,
+    processes: [sshProcesses(7601, 7602)[0]!, tunnel],
+  });
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const snapshot = await startAndRefresh(collector);
+    assert.equal(snapshot.connections[0]?.health, "unavailable");
+    assert.equal(
+      setup.requests.some((request) => request.authorization !== undefined),
+      false,
+      "no authenticated request follows the tunnel exit",
+    );
+    assert.deepEqual(setup.terminated, [7602]);
+  } finally {
+    resolveExit(255);
+    await collector.stop();
+  }
+});
+
+test("tunnel exit during collection identity verification aborts later authenticated requests", async () => {
+  const now = 3_000_000;
+  const routes = basicRoutes(now);
+  routes["/api/info"] = ({ authorization }) =>
+    authorization ? response({ version: "2.0.5", pid: 77 }) : response({}, 401);
+  const processes = sshProcesses(7701, 7702);
+  let resolveExit!: (code: number | null) => void;
+  processes[1]!.exited = new Promise((resolve) => {
+    resolveExit = resolve;
+  });
+  const setup = fixture({
+    now,
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes,
+    processes,
+  });
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const ready = await startAndRefresh(collector);
+    assert.equal(ready.connections[0]?.health, "ready");
+    const before = setup.requests.length;
+    routes["/api/info"] = async ({ authorization }) => {
+      if (!authorization) return response({}, 401);
+      resolveExit(255);
+      await yieldIO();
+      return response({ version: "2.0.5", pid: 77 });
+    };
+
+    const after = await collector.refresh();
+    assert.equal(after.connections[0]?.health, "unavailable");
+    const later = setup.requests.slice(before);
+    assert.equal(later.length, 1, "only the already-started identity request reaches the tunnel");
+    assert.equal(new URL(later[0]!.url).pathname, "/api/info");
+    assert.deepEqual(setup.terminated, [7702]);
+  } finally {
+    resolveExit(255);
     await collector.stop();
   }
 });

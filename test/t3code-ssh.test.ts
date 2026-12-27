@@ -762,6 +762,37 @@ if os.environ.get("T3_PY_FAKE_UID"):
       await rejectsBeforeIO();
     }
 
+    const environmentIdPath = join(runtimeRoot, "environment-id");
+    const environmentTarget = join(root, "environment-id-target");
+    await writeFile(environmentTarget, "fixture-environment");
+    await writeRuntime({ version: 1, origin, pid: process.pid });
+    for (const create of [
+      async () => {
+        await rm(environmentIdPath, { force: true });
+        await symlink(environmentTarget, environmentIdPath);
+      },
+      async () => {
+        await rm(environmentIdPath, { force: true });
+        await writeFile(environmentIdPath, "x".repeat(2048));
+      },
+      async () => {
+        await rm(environmentIdPath, { recursive: true, force: true });
+        await mkdir(environmentIdPath);
+      },
+      async () => {
+        await rm(environmentIdPath, { force: true });
+        childProcess.execFileSync("/usr/bin/mkfifo", [environmentIdPath]);
+      },
+    ]) {
+      await rm(environmentIdPath, { recursive: true, force: true });
+      await create();
+      const beforeRequests = requests;
+      await assert.rejects(collect(), /T3 SSH unavailable/u);
+      assert.equal(requests, beforeRequests, "an unsafe environment identity must fail before HTTP");
+    }
+    await rm(environmentIdPath, { recursive: true, force: true });
+    await writeFile(environmentIdPath, "fixture-environment");
+
     await writeRuntime({ version: 1, origin, pid: process.pid });
     await rm(markerPath, { force: true });
     const beforeRequests = requests;

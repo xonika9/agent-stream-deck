@@ -4,9 +4,11 @@ import { isRecord } from "./validation.js";
 
 export class AuthenticatedOpenCodeClient {
   private readonly abortControllers = new Set<AbortController>();
+  private stopped = false;
   constructor(private readonly deps: OpenCodeCollectorDependencies) {}
 
   stop(): void {
+    this.stopped = true;
     for (const controller of this.abortControllers) controller.abort();
     this.abortControllers.clear();
   }
@@ -26,17 +28,17 @@ export class AuthenticatedOpenCodeClient {
     }
   }
 
-  async verifyIdentity(connection: Connection): Promise<boolean> {
+  async verifyIdentity(connection: Connection, signal?: AbortSignal): Promise<boolean> {
     if (connection.identityPath) {
-      const response = await this.fetchAuthenticated(connection, connection.identityPath, 16 * 1024);
+      const response = await this.fetchAuthenticated(connection, connection.identityPath, 16 * 1024, { signal });
       if (response.status !== 404) return this.identityMatches(connection, response);
       connection.identityPath = undefined;
     }
     for (const path of IDENTITY_PATHS) {
-      const unauthenticated = await this.fetchResponse(connection.endpoint, path, undefined, 16 * 1024);
+      const unauthenticated = await this.fetchResponse(connection.endpoint, path, undefined, 16 * 1024, { signal });
       if (unauthenticated.status === 404) continue;
       if (unauthenticated.status !== 401 && unauthenticated.status !== 403) return false;
-      const response = await this.fetchAuthenticated(connection, path, 16 * 1024);
+      const response = await this.fetchAuthenticated(connection, path, 16 * 1024, { signal });
       if (response.status === 404) continue;
       if (!this.identityMatches(connection, response)) return false;
       connection.identityPath = path;
@@ -87,11 +89,13 @@ export class AuthenticatedOpenCodeClient {
     maximumBytes = RESPONSE_LIMIT,
     request: Pick<RequestInit, "method" | "headers" | "body" | "signal"> = {},
   ) {
+    if (this.stopped) throw new Error("aborted");
     const controller = new AbortController();
     this.abortControllers.add(controller);
     const signal = request.signal ? AbortSignal.any([controller.signal, request.signal]) : controller.signal;
     const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
+      if (signal.aborted) throw new Error("aborted");
       const headers = new Headers(request.headers);
       if (authorization) headers.set("authorization", authorization);
       const response = await this.deps.fetch(new URL(path, endpoint).toString(), {

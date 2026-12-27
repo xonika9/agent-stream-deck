@@ -8,7 +8,7 @@ import {
   readLocalConnection,
   readPrivateConfig,
 } from "./local-connection.js";
-import { readSavedSshConnections, type T3SshConnection, t3SshRequest } from "./ssh.js";
+import { readSavedSshConnections, type T3SshConnection, T3CredentialRejectedError, t3SshRequest } from "./ssh.js";
 
 const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
@@ -50,6 +50,7 @@ export class T3UsageReader {
   private readonly reported = new Set<FailureReason>();
   private localCache?: CachedSource;
   private readonly remoteCaches = new Map<string, CachedSource>();
+  private readonly remoteRejected = new Set<string>();
   private remoteFailed = false;
 
   constructor(
@@ -182,6 +183,8 @@ export class T3UsageReader {
     if (!this.isCurrent(generation, signal)) return { fresh: [], stale: [] };
     if (connections.length === 0) {
       this.remoteCaches.clear();
+      this.remoteRejected.clear();
+      this.remoteFailed = false;
       return { fresh: [], stale: [] };
     }
     const entries = connections.map((connection) => ({
@@ -190,17 +193,25 @@ export class T3UsageReader {
     }));
     const active = new Set(entries.map((entry) => entry.identity));
     for (const identity of this.remoteCaches.keys()) if (!active.has(identity)) this.remoteCaches.delete(identity);
+    for (const identity of this.remoteRejected) if (!active.has(identity)) this.remoteRejected.delete(identity);
     const results = await Promise.all(
       entries.map(async ({ identity, connection }) => {
         try {
-          if (!this.isCurrent(generation, signal)) return { identity, snapshots: undefined, fresh: false as const };
+          if (!this.isCurrent(generation, signal))
+            return { identity, snapshots: undefined, fresh: false as const, rejected: false };
           const config = await t3SshRequest(connection.host, { ...connection, usage: true }, signal);
-          if (!this.isCurrent(generation, signal)) return { identity, snapshots: undefined, fresh: false as const };
+          if (!this.isCurrent(generation, signal))
+            return { identity, snapshots: undefined, fresh: false as const, rejected: false };
           const snapshots = normalizeProviders(config);
           this.remoteCaches.set(identity, { identity, snapshots, readyAt: Date.now() });
-          return { identity, snapshots, fresh: true as const };
-        } catch {
-          return { identity, snapshots: undefined, fresh: false as const };
+          return { identity, snapshots, fresh: true as const, rejected: false };
+        } catch (error) {
+          return {
+            identity,
+            snapshots: undefined,
+            fresh: false as const,
+            rejected: error instanceof T3CredentialRejectedError,
+          };
         }
       }),
     );
@@ -208,11 +219,23 @@ export class T3UsageReader {
     const fresh: T3UsageSnapshots[] = [];
     const stale: T3UsageSnapshots[] = [];
     const now = Date.now();
+    let genericFailure = false;
+    let rejectedRecovered = false;
     for (const result of results) {
+      if (result.rejected) {
+        this.remoteCaches.delete(result.identity);
+        if (!this.remoteRejected.has(result.identity)) {
+          this.remoteRejected.add(result.identity);
+          this.log("T3 usage over SSH unavailable: credential rejected; reconnect with npm run connect:t3:ssh.");
+        }
+        continue;
+      }
       if (result.fresh) {
+        if (this.remoteRejected.delete(result.identity)) rejectedRecovered = true;
         fresh.push(result.snapshots);
         continue;
       }
+      genericFailure = true;
       const cached = this.remoteCaches.get(result.identity);
       if (!cached) continue;
       if (now - cached.readyAt > FRESH_MS) {
@@ -225,8 +248,10 @@ export class T3UsageReader {
       if (this.remoteFailed) {
         this.remoteFailed = false;
         this.log("T3 usage over SSH recovered.");
+      } else if (rejectedRecovered && this.remoteRejected.size === 0) {
+        this.log("T3 usage over SSH recovered.");
       }
-    } else if (!this.remoteFailed) {
+    } else if (genericFailure && !this.remoteFailed) {
       this.remoteFailed = true;
       this.log("T3 usage over SSH unavailable: request or remote T3 server failed.");
     }
@@ -475,7 +500,7 @@ function normalizeProvider(entry: unknown): { key: T3UsageProvider; snapshot: Us
   if (!entry || typeof entry !== "object") return null;
   const record = entry as Record<string, unknown>;
   if (typeof record.driver !== "string") return null;
-  const key = DRIVERS[record.driver];
+  const key = Object.hasOwn(DRIVERS, record.driver) ? DRIVERS[record.driver] : undefined;
   if (!key) return null;
   if (record.usageLimits == null || typeof record.usageLimits !== "object") return null;
   const limits = record.usageLimits as Record<string, unknown>;

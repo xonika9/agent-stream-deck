@@ -459,6 +459,62 @@ test("both ring layouts fill and count the remaining percent when selected", () 
   assert.doesNotMatch(split, /data-usage-used=/);
 });
 
+test("zero-percent rings keep their track and number without a round-cap dot", () => {
+  const zero: UsageWindow = {
+    id: "five-hour",
+    kind: "five-hour",
+    usedPercent: 0,
+    remainingPercent: 100,
+    windowDurationMins: 300,
+    resetsAt: null,
+  };
+  const limit = decode(renderUsageLimitKey(zero, "five-hour", "dark"));
+  assert.match(limit, />0<\/text>/);
+  assert.match(limit, /<circle cx="72" cy="70" r="40" fill="none" stroke="#45494C" stroke-width="7"\/>/);
+  assert.doesNotMatch(limit, /data-usage-used="0"/);
+  assert.doesNotMatch(limit, /stroke-dasharray="0/);
+
+  const remainingZero: UsageWindow = { ...zero, usedPercent: 100, remainingPercent: 0 };
+  const remaining = decode(renderUsageLimitKey(remainingZero, "five-hour", "dark", "ready", undefined, true));
+  assert.match(remaining, />0<\/text>/);
+  assert.match(remaining, /<circle cx="72" cy="70" r="40" fill="none" stroke="#45494C" stroke-width="7"\/>/);
+  assert.doesNotMatch(remaining, /data-usage-remaining="0"/);
+  assert.doesNotMatch(remaining, /stroke-dasharray="0/);
+
+  const rings = decode(renderUsageOverviewKey(zero, "5H", zero, "W", "dark", "ready", undefined, false, "rings"));
+  const ringsTop = rings.slice(rings.indexOf('data-usage-window="5H"'), rings.indexOf('data-usage-window="W"'));
+  const ringsBottom = rings.slice(rings.indexOf('data-usage-window="W"'));
+  for (const [label, band, cx] of [
+    ["top", ringsTop, 40],
+    ["bottom", ringsBottom, 104],
+  ] as const) {
+    assert.match(
+      band,
+      new RegExp(`<circle cx="${cx}" cy="70" r="24" fill="none" stroke="#45494C" stroke-width="6"/>`),
+      `${label} ring keeps its track`,
+    );
+    assert.match(band, new RegExp(`<text x="${cx}" y="78"[^>]*>0</text>`), `${label} ring keeps its number`);
+    assert.doesNotMatch(band, /data-usage-used="0"/, `${label} ring omits the zero arc`);
+    assert.doesNotMatch(band, /stroke-linecap/, `${label} ring draws no rounded foreground stroke`);
+  }
+
+  const split = decode(renderUsageOverviewKey(zero, "5H", zero, "W", "dark", "ready", undefined, false, "split"));
+  const splitTop = split.slice(split.indexOf('data-usage-window="5H"'), split.indexOf('data-usage-window="W"'));
+  const splitBottom = split.slice(split.indexOf('data-usage-window="W"'));
+  assert.match(
+    splitTop,
+    /<path d="M30\.23 65\.61A42 42 0 0 1 113\.77 65\.61" fill="none" stroke="#45494C" stroke-width="7" stroke-linecap="round"\/>/,
+  );
+  assert.match(
+    splitBottom,
+    /<path d="M113\.77 74\.39A42 42 0 0 1 30\.23 74\.39" fill="none" stroke="#45494C" stroke-width="7" stroke-linecap="round"\/>/,
+  );
+  assert.match(splitTop, /<tspan font-size="21" dx="5">0<\/tspan>/);
+  assert.match(splitBottom, /<tspan font-size="21" dx="5">0<\/tspan>/);
+  assert.equal(splitTop.match(/<path /g)?.length, 1, "top split ring omits the zero arc");
+  assert.equal(splitBottom.match(/<path /g)?.length, 1, "bottom split ring omits the zero arc");
+});
+
 test("both ring layouts show a dash and an empty track without data", () => {
   const rings = decode(
     renderUsageOverviewKey(undefined, "5H", weekly, "W", "dark", "ready", undefined, false, "rings"),

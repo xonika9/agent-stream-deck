@@ -25,6 +25,9 @@ type DebugTarget = {
   webSocketDebuggerUrl?: string;
 };
 
+type CodexDebugTarget = DebugTarget & { webSocketDebuggerUrl: string };
+type DebugDiscovery = { port: number; target: CodexDebugTarget };
+
 export function selectCodexMainTarget(targets: DebugTarget[]): DebugTarget | undefined {
   const candidates = targets.filter(
     (target) => target.type === "page" && target.webSocketDebuggerUrl && target.url.startsWith("app://"),
@@ -342,13 +345,8 @@ export class CodexMicroRendererBridge {
   }
 
   private async connect(generation: number, signal: AbortSignal): Promise<void> {
-    const port = await discoverDebugPort(signal, this.windowsScan);
+    const { port, target } = await discoverDebugPort(signal, this.windowsScan);
     this.checkGeneration(generation);
-    const targets = await fetchDiscoveryJson<DebugTarget[]>(`http://127.0.0.1:${port}/json/list`, signal);
-    this.checkGeneration(generation);
-    const target = selectCodexMainTarget(targets);
-    if (!target?.webSocketDebuggerUrl) throw new Error("Kein Codex-Hauptfenster mit Debug-Brücke gefunden.");
-
     const socket = new WebSocket(validateDebuggerSocketUrl(target.webSocketDebuggerUrl, port));
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
@@ -524,6 +522,20 @@ export function hasMacCodexExecutable(commands: Iterable<string>, executablePath
   return false;
 }
 
+function hasLoopbackDebugAddress(command: string): boolean {
+  return (
+    /(?:^|\s)--remote-debugging-address(?:=|\s+)127\.0\.0\.1(?:\s|$)/.test(command) &&
+    !/(?:^|\s)--remote-debugging-address(?:=|\s+)(?!127\.0\.0\.1(?:\s|$))/.test(command)
+  );
+}
+
+async function probeCodexDebugPort(port: number, signal: AbortSignal): Promise<CodexDebugTarget | undefined> {
+  if (!(await isDebugPort(port, signal))) return undefined;
+  const targets = await fetchDiscoveryJson<DebugTarget[]>(`http://127.0.0.1:${port}/json/list`, signal);
+  const target = selectCodexMainTarget(targets);
+  return target?.webSocketDebuggerUrl ? { ...target, webSocketDebuggerUrl: target.webSocketDebuggerUrl } : undefined;
+}
+
 export function retainEvaluationPromise(expression: string, id: string | number): string {
   const key = `codex-deck-${id}`;
   return `(() => {
@@ -535,11 +547,14 @@ export function retainEvaluationPromise(expression: string, id: string | number)
   })()`;
 }
 
-async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCache): Promise<number> {
+async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCache): Promise<DebugDiscovery> {
   const fromFile = await readPortFile();
-  if (fromFile && (await isDebugPort(fromFile, signal))) {
-    windowsScan.failure = undefined;
-    return fromFile;
+  if (fromFile) {
+    const target = await probeCodexDebugPort(fromFile, signal);
+    if (target) {
+      windowsScan.failure = undefined;
+      return { port: fromFile, target };
+    }
   }
   signal.throwIfAborted();
   if (process.platform === "darwin") {
@@ -550,10 +565,12 @@ async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCa
     const { stdout } = await execFileAsync("/bin/ps", ["-axo", "command="], { timeout: 4000, signal });
     const commands = stdout.split("\n");
     for (const line of commands) {
-      if (!hasMacCodexExecutable([line], executablePath) || !line.includes("--remote-debugging-address=127.0.0.1"))
-        continue;
+      if (!hasMacCodexExecutable([line], executablePath) || !hasLoopbackDebugAddress(line)) continue;
       const port = Number.parseInt(line.match(/--remote-debugging-port(?:=|\s+)(\d+)/)?.[1] ?? "", 10);
-      if (Number.isInteger(port) && (await isDebugPort(port, signal))) return port;
+      if (Number.isInteger(port)) {
+        const target = await probeCodexDebugPort(port, signal);
+        if (target) return { port, target };
+      }
     }
     throw new Error("Codex wurde nicht über den macOS-Micro-Aktivierungsstarter geöffnet.");
   }
@@ -563,9 +580,9 @@ async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCa
   const recent = windowsScan.failure;
   if (recent && Date.now() - recent.at < WINDOWS_PROCESS_SCAN_INTERVAL_MS) throw recent.error;
   try {
-    const port = await scanWindowsDebugPort(signal);
+    const discovered = await scanWindowsDebugPort(signal);
     windowsScan.failure = undefined;
-    return port;
+    return discovered;
   } catch (error) {
     signal.throwIfAborted();
     windowsScan.failure = { at: Date.now(), error: error instanceof Error ? error : new Error(String(error)) };
@@ -573,19 +590,22 @@ async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCa
   }
 }
 
-async function scanWindowsDebugPort(signal: AbortSignal): Promise<number> {
+async function scanWindowsDebugPort(signal: AbortSignal): Promise<DebugDiscovery> {
   const command =
-    "$processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -notmatch '--type=' }); if ($processes.Count -eq 0) { '__CODEX_DECK_NOT_RUNNING__' } else { $processes | Where-Object { $_.CommandLine -match '--remote-debugging-port=(\\d+)' } | ForEach-Object { if ($_.CommandLine -match '--remote-debugging-port=(\\d+)') { $Matches[1] } } | Select-Object -Unique }";
+    "$processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -notmatch '--type=' }); if ($processes.Count -eq 0) { '__CODEX_DECK_NOT_RUNNING__' } else { $processes | Where-Object { $_.CommandLine -match '--remote-debugging-port=(\\d+)' -and $_.CommandLine -match '(?:^|\\s)--remote-debugging-address(?:=|\\s+)127\\.0\\.0\\.1(?:\\s|$)' -and $_.CommandLine -notmatch '(?:^|\\s)--remote-debugging-address(?:=|\\s+)(?!127\\.0\\.0\\.1(?:\\s|$))' } | ForEach-Object { $_.CommandLine } }";
   const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
     windowsHide: true,
     timeout: 4000,
     signal,
   });
-  const values = stdout.split(/\s+/);
-  if (values.includes("__CODEX_DECK_NOT_RUNNING__")) throw new CodexNotRunningError();
-  for (const value of values) {
-    const port = Number.parseInt(value, 10);
-    if (Number.isInteger(port) && (await isDebugPort(port, signal))) return port;
+  if (stdout.includes("__CODEX_DECK_NOT_RUNNING__")) throw new CodexNotRunningError();
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!hasLoopbackDebugAddress(line)) continue;
+    const port = Number.parseInt(line.match(/--remote-debugging-port(?:=|\s+)(\d+)/)?.[1] ?? "", 10);
+    if (Number.isInteger(port)) {
+      const target = await probeCodexDebugPort(port, signal);
+      if (target) return { port, target };
+    }
   }
   throw new Error("Codex wurde nicht über den Micro-Aktivierungsstarter geöffnet.");
 }

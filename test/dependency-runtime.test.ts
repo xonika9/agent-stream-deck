@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { SourceMap } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import test, { after, before, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
@@ -514,12 +514,7 @@ const stubSdkPlugin: Plugin = {
   },
 };
 
-type RegistrationProbe = { registrations?: unknown };
 type ManifestLike = { Actions?: Array<{ UUID?: unknown }> };
-
-function globals(): Record<string, unknown> {
-  return globalThis as unknown as Record<string, unknown>;
-}
 
 async function capturePluginRegistrations(entryRoot: string, outfile: string): Promise<Array<string | undefined>> {
   await build({
@@ -529,15 +524,22 @@ async function capturePluginRegistrations(entryRoot: string, outfile: string): P
     nodePaths: [fileURLToPath(new URL("../node_modules", import.meta.url))],
     plugins: [stubSdkPlugin],
   });
-  delete globals().__codexDeckSdkProbe;
-  try {
-    await import(pathToFileURL(outfile).href);
-    const probe = globals().__codexDeckSdkProbe as RegistrationProbe | undefined;
-    assert.ok(Array.isArray(probe?.registrations), "plugin must register actions through the stub SDK");
-    return probe.registrations as Array<string | undefined>;
-  } finally {
-    delete globals().__codexDeckSdkProbe;
-  }
+  const directory = dirname(outfile);
+  const script = `
+    await import(${JSON.stringify(pathToFileURL(outfile).href)});
+    const probe = globalThis.__codexDeckSdkProbe;
+    if (!Array.isArray(probe?.registrations)) throw new Error("plugin must register actions through the stub SDK");
+    process.stdout.write(JSON.stringify(probe.registrations));
+    process.exit(0);
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: directory,
+    env: { ...process.env, HOME: directory, LOCALAPPDATA: directory },
+    timeout: 8_000,
+  });
+  const registrations: unknown = JSON.parse(stdout);
+  assert.ok(Array.isArray(registrations), "plugin must register actions through the stub SDK");
+  return registrations as Array<string | undefined>;
 }
 
 function duplicateValues(values: string[]): string[] {

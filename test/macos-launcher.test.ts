@@ -46,6 +46,31 @@ const codesignMock = `if (command === "/usr/bin/codesign") {
   return { status: process.getBuiltinModule("node:fs").existsSync(bundle + "/forged") ? 3 : 0, stdout: "", stderr: "" };
 }`;
 
+test("macOS launcher self-test still runs when invoked through a symlinked path", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-self-test-symlink-"));
+  try {
+    const realDir = join(root, "real");
+    await mkdir(realDir);
+    const runtime = join(realDir, "agent-deck-macos.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: runtime,
+      ...buildOptions("macos", true),
+    });
+    const linkedDir = join(root, "link");
+    await symlink(realDir, linkedDir);
+    const result = spawnSync(process.execPath, [join(linkedDir, "agent-deck-macos.mjs"), "self-test"], {
+      env: { ...process.env, HOME: root },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /macOS self-test passed/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("macOS launcher uses LaunchServices and passes loopback-only CDP arguments", () => {
   const spec = buildCodexLaunchSpec({ appPath: "/Applications/Unexpected Codex Name.app" }, 43123);
   assert.equal(spec.command, "/usr/bin/open");

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmod, mkdtemp, mkdir, readFile, readdir, writeFile, stat, rm, symlink } from "node:fs/promises";
+import { access, chmod, mkdtemp, mkdir, readFile, readdir, writeFile, stat, rm, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -543,6 +543,141 @@ syncBuiltinESMExports();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("T3 connector does not hold the configuration lock while reading stdin or validating HTTP", {
+  skip: process.platform !== "darwin",
+  timeout: 20_000,
+}, async () => {
+  const waitForFile = async (path: string) => {
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      try {
+        await access(path);
+        return;
+      } catch {
+        if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${path}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+  };
+  const startServer = async (holdToken: boolean) => {
+    let tokenArrived: (() => void) | undefined;
+    const arrived = new Promise<void>((resolve) => {
+      tokenArrived = resolve;
+    });
+    let releaseToken: (() => void) | undefined;
+    const release = new Promise<void>((resolve) => {
+      releaseToken = resolve;
+    });
+    const server = createServer(async (request, response) => {
+      response.setHeader("content-type", "application/json");
+      if (request.url === "/oauth/token") {
+        await request.toArray();
+        tokenArrived?.();
+        if (holdToken) await release;
+        response.end(
+          JSON.stringify({ token_type: "Bearer", scope: "orchestration:read", access_token: "access-fixture" }),
+        );
+      } else {
+        response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    return {
+      origin: `http://127.0.0.1:${address.port}`,
+      arrived,
+      release: () => releaseToken?.(),
+      close: async () => {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  };
+  const runWithRuntime = async (
+    home: string,
+    origin: string,
+    options: { preload?: string; env?: NodeJS.ProcessEnv } = {},
+  ) => {
+    await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+    await writeFile(
+      join(home, ".t3", "userdata", "server-runtime.json"),
+      JSON.stringify({ version: 1, origin, pid: process.pid }),
+    );
+    const args = options.preload
+      ? ["--import", pathToFileURL(options.preload).href, connector.pathname]
+      : [connector.pathname];
+    const child = spawn(process.execPath, args, {
+      env: { ...process.env, HOME: home, ...options.env },
+      stdio: "pipe",
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      output += chunk;
+    });
+    const done = new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (code) => resolve(code));
+    });
+    return { child, done, output: () => output };
+  };
+
+  const stdinHome = await mkdtemp(join(tmpdir(), "deck-t3-connect-stdin-lock-"));
+  const server = await startServer(false);
+  const preload = join(stdinHome, "stdin-marker.mjs");
+  await writeFile(
+    preload,
+    `import { writeFileSync } from "node:fs";
+import { Readable } from "node:stream";
+const iterator = Readable.prototype[Symbol.asyncIterator];
+Readable.prototype[Symbol.asyncIterator] = function (...args) {
+  if (this === process.stdin) writeFileSync(process.env.T3_STDIN_MARKER, "");
+  return iterator.apply(this, args);
+};
+`,
+  );
+  const marker = join(stdinHome, "stdin-reached");
+  let stdinChild: ReturnType<typeof spawn> | undefined;
+  try {
+    const run = await runWithRuntime(stdinHome, server.origin, {
+      preload,
+      env: { T3_STDIN_MARKER: marker },
+    });
+    stdinChild = run.child;
+    await waitForFile(marker);
+    const lockPath = join(stdinHome, "Library", "Application Support", "AgentDeck", "t3code-connect.lock");
+    await assert.rejects(access(lockPath), { code: "ENOENT" });
+    run.child.stdin.end(JSON.stringify({ credential: "pairing-fixture" }));
+    assert.equal(await run.done, 0, run.output());
+  } finally {
+    stdinChild?.kill();
+    await server.close();
+    await rm(stdinHome, { recursive: true, force: true });
+  }
+
+  const httpHome = await mkdtemp(join(tmpdir(), "deck-t3-connect-http-lock-"));
+  const heldServer = await startServer(true);
+  let httpChild: ReturnType<typeof spawn> | undefined;
+  try {
+    const run = await runWithRuntime(httpHome, heldServer.origin);
+    httpChild = run.child;
+    run.child.stdin.end(JSON.stringify({ credential: "pairing-fixture" }));
+    await heldServer.arrived;
+    const lockPath = join(httpHome, "Library", "Application Support", "AgentDeck", "t3code-connect.lock");
+    await assert.rejects(access(lockPath), { code: "ENOENT" });
+    heldServer.release();
+    assert.equal(await run.done, 0, run.output());
+  } finally {
+    httpChild?.kill();
+    heldServer.release();
+    await heldServer.close();
+    await rm(httpHome, { recursive: true, force: true });
   }
 });
 

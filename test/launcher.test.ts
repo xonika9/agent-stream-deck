@@ -217,6 +217,23 @@ test("Windows startup shortcut, watcher, and Codex package keep their cross-scri
   }
 });
 
+// Windows PowerShell is not executable on the macOS test host, so this source
+// contract protects the loopback-only adoption rule that no local harness can run.
+test("Windows CDP health checks require a loopback-bound debug address", async () => {
+  const loopbackRequirement = String.raw`-notmatch '(?:^|\s)--remote-debugging-address(?:=|\s+)127\.0\.0\.1(?:\s|$)'`;
+  const nonLoopbackRejection = String.raw`-match '(?:^|\s)--remote-debugging-address(?:=|\s+)(?!127\.0\.0\.1(?:\s|$))'`;
+  for (const name of ["Start-AgentDeck.ps1", "Watch-AgentDeck.ps1"] as const) {
+    const source = await readFile(new URL(`../launcher/${name}`, import.meta.url), "utf8");
+    const functionStart = source.indexOf("function Get-HealthyDebugPort(");
+    assert.notEqual(functionStart, -1, `${name} defines Get-HealthyDebugPort`);
+    const body = source.slice(functionStart, source.indexOf("\n}", functionStart));
+    assert.ok(body.includes(loopbackRequirement), `${name} requires --remote-debugging-address=127.0.0.1`);
+    assert.ok(body.includes(nonLoopbackRejection), `${name} rejects non-loopback debug addresses`);
+    assert.notEqual(body.replace(loopbackRequirement, ""), body);
+    assert.notEqual(body.replace(nonLoopbackRejection, ""), body);
+  }
+});
+
 test("launcher build packages ws from an allowlist, normalizes macOS scripts to LF, and links the public JPEG", async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-launcher-docs-"));
   try {

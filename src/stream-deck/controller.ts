@@ -50,6 +50,7 @@ import {
 export type FixedIconSource = { kind: "local"; keycapId: string } | { kind: "builtin"; name: BuiltinIconName };
 
 const T3_USAGE_RETENTION_MS = 5 * 60_000;
+const GLOBAL_SETTINGS_TIMEOUT_MS = 2_000;
 
 const UNAVAILABLE_TITLES: Record<HostHealthState, string> = {
   ready: "Not assigned",
@@ -130,6 +131,7 @@ export class DeckController {
   private poll?: NodeJS.Timeout;
   private animation?: NodeJS.Timeout;
   private refreshInFlight?: Promise<void>;
+  private settingsWait?: () => void;
   private quotaInFlight?: Promise<void>;
   private t3UsageInFlight?: Promise<void>;
   private lastT3UsagePoll = 0;
@@ -175,6 +177,8 @@ export class DeckController {
     if (this.animation) clearTimeout(this.animation);
     this.poll = undefined;
     this.animation = undefined;
+    this.settingsWait?.();
+    this.settingsWait = undefined;
     this.refreshInFlight = undefined;
     this.quotaInFlight = undefined;
     this.t3UsageInFlight = undefined;
@@ -183,6 +187,7 @@ export class DeckController {
     this.codexStartRetryAt = 0;
     this.displayStates.clear();
     this.inputTails.clear();
+    this.droppedInputPresses.clear();
     for (const unsubscribe of this.sourceUnsubscribes) unsubscribe();
     this.sourceUnsubscribes = [];
     this.titleListener?.dispose();
@@ -224,16 +229,38 @@ export class DeckController {
   }
 
   private async loadAgentDisplaySettings(generation: number): Promise<void> {
-    try {
-      const settings = await streamDeck.settings.getGlobalSettings<AgentDisplaySettings>();
-      if (!this.isCurrentGeneration(generation)) return;
-      this.showContextRings = settings.showContextRings !== false;
-      this.activeQueueEnabled = settings.activeQueueEnabled === true;
-      this.taskSource = parseTaskSources(settings, this.platform);
-    } catch (error) {
-      if (this.isCurrentGeneration(generation))
-        streamDeck.logger.warn(`Agent display settings were unavailable; using defaults: ${String(error)}`);
-    }
+    const settings = await new Promise<AgentDisplaySettings | undefined>((resolve) => {
+      let timer: NodeJS.Timeout | undefined;
+      let settled = false;
+      let cancel = () => {};
+      const settle = (value: AgentDisplaySettings | undefined, warning?: string) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (this.settingsWait === cancel) this.settingsWait = undefined;
+        if (warning && this.isCurrentGeneration(generation)) streamDeck.logger.warn(warning);
+        resolve(value);
+      };
+      cancel = () => settle(undefined);
+      this.settingsWait = cancel;
+      timer = setTimeout(
+        () =>
+          settle(undefined, `Agent display settings timed out after ${GLOBAL_SETTINGS_TIMEOUT_MS}ms; using defaults.`),
+        GLOBAL_SETTINGS_TIMEOUT_MS,
+      );
+      try {
+        streamDeck.settings.getGlobalSettings<AgentDisplaySettings>().then(
+          (value) => settle(value),
+          (error) => settle(undefined, `Agent display settings were unavailable; using defaults: ${String(error)}`),
+        );
+      } catch (error) {
+        settle(undefined, `Agent display settings were unavailable; using defaults: ${String(error)}`);
+      }
+    });
+    if (!this.isCurrentGeneration(generation) || settings === undefined) return;
+    this.showContextRings = settings.showContextRings !== false;
+    this.activeQueueEnabled = settings.activeQueueEnabled === true;
+    this.taskSource = parseTaskSources(settings, this.platform);
   }
 
   onStop(listener: () => void): () => void {
@@ -499,10 +526,7 @@ export class DeckController {
     this.inputTails.set(key, pending);
     void pending
       .finally(() => {
-        if (this.inputTails.get(key) === pending) {
-          this.inputTails.delete(key);
-          this.droppedInputPresses.delete(key);
-        }
+        if (this.inputTails.get(key) === pending) this.inputTails.delete(key);
       })
       .catch(() => undefined);
     return pending;

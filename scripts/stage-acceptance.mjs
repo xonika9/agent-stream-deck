@@ -1,4 +1,5 @@
 import { execFile, spawnSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -162,7 +163,17 @@ export async function runStageAcceptance(options = {}) {
   }
 }
 
-const invokedAsScript = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+function realpathOrResolve(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+const invokedAsScript =
+  process.argv[1] !== undefined &&
+  realpathOrResolve(process.argv[1]) === realpathOrResolve(fileURLToPath(import.meta.url));
 if (invokedAsScript) {
   const outputOption = process.argv[2] ? { outputPath: resolve(process.argv[2]) } : {};
   const { outputPath, report } = await runStageAcceptance(outputOption);

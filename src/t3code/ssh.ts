@@ -17,6 +17,7 @@ const CREDENTIAL_REJECTED_EXIT = 3;
 const REMOTE_DEADLINE_EXIT = 4;
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_ENVIRONMENT_ID_BYTES = 1024;
 
 const T3_REMOTE_SCRIPT = `import json, os, stat, sys, subprocess, urllib.error, urllib.request, urllib.parse
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -29,36 +30,37 @@ def request(path, token=None):
   raw = response.read(${MAX_RESPONSE_BYTES + 1})
   if len(raw) > ${MAX_RESPONSE_BYTES}: raise ValueError("size")
   return json.loads(raw)
-${REMOTE_SHELL_READER}
-${REMOTE_USAGE_READER}
-try:
- data = json.loads(sys.stdin.read(16385))
- root = os.path.expanduser("~/.t3/userdata")
- path = root + "/server-runtime.json"
+def bounded_file(path, limit):
  flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
  fd = os.open(path, flags)
  try:
   info = os.fstat(fd)
-  if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 16384: raise ValueError("runtime")
+  if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > limit: raise ValueError("file")
   chunks = []
-  remaining = 16385
+  remaining = limit + 1
   while remaining > 0:
    chunk = os.read(fd, remaining)
    if not chunk: break
    chunks.append(chunk)
    remaining -= len(chunk)
   raw = b"".join(chunks)
-  if len(raw) > 16384: raise ValueError("runtime")
+  if len(raw) > limit: raise ValueError("file")
+  return raw
  finally:
   os.close(fd)
- runtime = json.loads(raw.decode("utf-8"))
+${REMOTE_SHELL_READER}
+${REMOTE_USAGE_READER}
+try:
+ data = json.loads(sys.stdin.read(16385))
+ root = os.path.expanduser("~/.t3/userdata")
+ runtime = json.loads(bounded_file(root + "/server-runtime.json", 16384).decode("utf-8"))
  pid = runtime.get("pid") if isinstance(runtime, dict) else None
  if type(pid) is not int or not 0 < pid <= 2147483647: raise ValueError("pid")
  origin = runtime["origin"]
  url = urllib.parse.urlsplit(origin)
  if runtime["version"] != 1 or url.scheme != "http" or url.hostname not in ("127.0.0.1", "::1") or url.username or url.password or url.path or url.query or url.fragment: raise ValueError("origin")
  os.kill(pid, 0)
- with open(root + "/environment-id") as file: identity = file.read().strip()
+ identity = bounded_file(root + "/environment-id", ${MAX_ENVIRONMENT_ID_BYTES}).decode("utf-8").strip()
  if data.get("pair"):
   process_dir = "/proc/" + str(pid)
   if os.stat(process_dir).st_uid != os.getuid(): raise ValueError("owner")

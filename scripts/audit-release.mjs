@@ -29,6 +29,7 @@ const forbiddenFiles = new Set([
   "watcher.stderr.log",
   "t3code.json",
   "t3code-connect.lock",
+  "t3code-connect.lock.reclaim",
   "opencode-identity.key",
   "opencode.settings",
   "server-runtime.json",
@@ -38,6 +39,7 @@ const forbiddenFilePatterns = [
   /^\.?(?:codex-micro-bridge|host|watcher-state|t3code)\.json\..+\.tmp$/iu,
   /^\.tmp-.+-opencode-identity\.key$/iu,
   /^watcher\.log\.previous$/iu,
+  /^t3code-connect\.lock\..+$/iu,
 ];
 const protectedKeycaps = new Set(
   "FAST APPR REJ SPLIT MIC CODEX BUG OAI TERM DWN DEL NEW NAV MAGIC DIFF PLAY GIT BRCH MRG PR PAINT LAB PARTY TIME MIND+ MIND- SETUP FOLD UPL APPS".split(

@@ -96,6 +96,8 @@ function Get-CodexGeneration([string]$Version, $Processes) {
 function Get-HealthyDebugPort($Processes) {
   foreach ($process in $Processes) {
     if ([string]::IsNullOrWhiteSpace($process.CommandLine)) { continue }
+    if ($process.CommandLine -notmatch '(?:^|\s)--remote-debugging-address(?:=|\s+)127\.0\.0\.1(?:\s|$)') { continue }
+    if ($process.CommandLine -match '(?:^|\s)--remote-debugging-address(?:=|\s+)(?!127\.0\.0\.1(?:\s|$))') { continue }
     if ($process.CommandLine -match '--remote-debugging-port=(\d+)') {
       $candidate = 0
       if (-not [int]::TryParse($Matches[1], [ref]$candidate)) { continue }

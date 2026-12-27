@@ -109,7 +109,7 @@ async function resolveToken(origin, input) {
   return token;
 }
 
-async function connect() {
+async function resolveConnection() {
   if (process.platform !== "darwin") throw new Error("T3 Code task collection is currently supported on macOS.");
   const chunks = [];
   let inputBytes = 0;
@@ -144,6 +144,10 @@ async function connect() {
   });
   await response.body?.cancel();
   if (!response.ok) throw new Error("T3 Code rejected the connection; configuration was not changed.");
+  return { origin: url.origin, token };
+}
+
+async function saveConnection({ origin, token }) {
   // The lock already created the directory. Creating it here could bring back a CodexDeck the launcher just moved.
   let root = t3StateRoot();
   let config = await readT3Config(join(root, "t3code.json"));
@@ -152,12 +156,13 @@ async function connect() {
     root = currentRoot;
     config = await readT3Config(join(root, "t3code.json"));
   }
-  await writeT3Config(join(root, "t3code.json"), { ...config, origin: url.origin, token });
-  console.log("T3 Code connected. Select T3 Code or All in any Agent key's settings.");
+  await writeT3Config(join(root, "t3code.json"), { ...config, origin, token });
 }
 
 try {
-  await withT3ConfigLock(connect);
+  const connection = await resolveConnection();
+  await withT3ConfigLock(() => saveConnection(connection));
+  console.log("T3 Code connected. Select T3 Code or All in any Agent key's settings.");
 } catch {
   console.error(
     "T3 Code connection failed. Check the running local server and issue a read-only session; existing configuration was preserved unless connection succeeded.",

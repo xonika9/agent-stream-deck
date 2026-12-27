@@ -19,6 +19,8 @@ export function readPinnedSidebarSlots(
   if (!rows.length && pinnedThreadKeys?.length !== 0) return undefined;
   const seen = new Set<string>();
   const slots: MicroAgentSlot[] = [];
+  const cleanTitle = (value: string | null | undefined): string | null =>
+    typeof value === "string" && value.trim() ? value : null;
   for (const row of rows) {
     const threadKey = row.getAttribute("data-app-action-sidebar-thread-id");
     if (!threadKey || seen.has(threadKey)) continue;
@@ -60,9 +62,9 @@ export function readPinnedSidebarSlots(
       id: slots.length,
       threadKey,
       title:
-        row.getAttribute("data-app-action-sidebar-thread-title") ??
-        row.getAttribute("aria-label") ??
-        native?.title ??
+        cleanTitle(row.getAttribute("data-app-action-sidebar-thread-title")) ??
+        cleanTitle(row.getAttribute("aria-label")) ??
+        cleanTitle(native?.title) ??
         null,
       status,
       selected: row.getAttribute("data-app-action-sidebar-thread-active") === "true",

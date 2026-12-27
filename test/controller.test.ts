@@ -2077,6 +2077,66 @@ for (const [name, createAction, input] of [
   });
 }
 
+const inputKinds = [
+  {
+    name: "Micro",
+    bridge: "sendAction",
+    send: (deck: Deck, act: 0 | 1) => deck.controller.sendMicroAction("ACT06", act),
+  },
+  {
+    name: "Joystick",
+    bridge: "sendJoystick",
+    send: (deck: Deck, act: 0 | 1) => deck.controller.sendJoystick("up", act),
+  },
+  {
+    name: "Encoder",
+    bridge: "sendEncoder",
+    send: (deck: Deck, act: 0 | 1) => deck.controller.sendEncoder(act),
+  },
+] as const;
+
+for (const input of inputKinds) {
+  test(`a stale dropped ${input.name} press suppresses its matching release without leaking`, async (context) => {
+    const deck = createDeck();
+    const gate = defer();
+    const phases: number[] = [];
+    let held = false;
+    context.after(() => gate.resolve());
+    context.mock.method(deck.codex.microBridge, input.bridge, async (...args: unknown[]) => {
+      const act = Number(args.at(-1));
+      phases.push(act);
+      if (!held && act === 1) {
+        held = true;
+        await gate.promise;
+      }
+    });
+    context.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const press = () => input.send(deck, 1);
+    const release = () => input.send(deck, 0);
+
+    const firstDown = press();
+    const firstUp = release();
+    await drain();
+    assert.deepEqual(phases, [1]);
+
+    const staleDown = press();
+    context.mock.timers.tick(2_001);
+    gate.resolve();
+    await Promise.all([firstDown, firstUp, staleDown]);
+    await drain();
+    assert.deepEqual(phases, [1, 0]);
+    await release();
+    await drain();
+    assert.deepEqual(phases, [1, 0], "the release matching the dropped press is suppressed");
+
+    const freshDown = press();
+    const freshUp = release();
+    await Promise.all([freshDown, freshUp]);
+    await drain();
+    assert.deepEqual(phases, [1, 0, 1, 0], "a later accepted press clears the dropped marker");
+  });
+}
+
 test("stopping the controller drops a queued release", async (context) => {
   const deck = createDeck();
   await startDeck(context, deck);
@@ -4053,6 +4113,79 @@ test("late startup settings cannot alter a restarted controller or schedule its 
   context.mock.timers.tick(1_200);
   await drain();
   assert.equal(deck.codex.refreshes, 2, "only the new generation schedules a poll");
+});
+
+test("startup times out a stalled global settings read, starts Codex, and applies later settings", async (context) => {
+  const deck = createDeck();
+  const gate = defer<AgentDisplaySettings>();
+  context.after(() => gate.resolve({}));
+  context.mock.method(streamDeck.settings, "getGlobalSettings", (() => gate.promise) as never);
+  const warnings: string[] = [];
+  context.mock.method(streamDeck.logger, "warn", (message: unknown) => {
+    warnings.push(String(message));
+  });
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  await isolateHome(context);
+  context.after(() => deck.controller.stop());
+  const input = createMicroSnapshot();
+  input.slots.forEach((slot) => {
+    slot.status = "idle";
+    slot.selected = false;
+  });
+  input.slots[0]!.contextUsedPercent = 42;
+  deck.codex.localSnapshot = { host, snapshot: input, observedAt: Date.now() };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  const key = fakeKey("timed-out-settings");
+  deck.controller.registerAgent(0, key.action);
+
+  let started = false;
+  const starting = deck.controller.start().then(() => {
+    started = true;
+  });
+  await drain();
+  assert.equal(started, false, "start waits briefly for global settings");
+  assert.equal(deck.codex.refreshes, 0);
+  context.mock.timers.tick(2_000);
+  await starting;
+  await drain();
+  assert.equal(started, true);
+  assert.equal(deck.codex.refreshes, 1, "Codex polling starts after the timeout");
+  assert.match(key.images.at(-1)!, /data-context-used="42"/);
+  assert.ok(
+    warnings.some((line) => /timed out/i.test(line)),
+    "the timeout is logged as a warning",
+  );
+
+  deck.controller.setAgentDisplaySettings({ showContextRings: false });
+  await drain();
+  assert.doesNotMatch(key.images.at(-1)!, /data-context-used/, "late settings events still apply");
+});
+
+test("stopping during a stalled startup settings read cancels the timeout timer", async (context) => {
+  const deck = createDeck();
+  const gate = defer<AgentDisplaySettings>();
+  context.after(() => gate.resolve({}));
+  context.mock.method(streamDeck.settings, "getGlobalSettings", (() => gate.promise) as never);
+  const warnings: string[] = [];
+  context.mock.method(streamDeck.logger, "warn", (message: unknown) => {
+    warnings.push(String(message));
+  });
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  await isolateHome(context);
+
+  let settled = false;
+  const starting = deck.controller.start().then(() => {
+    settled = true;
+  });
+  await drain();
+  assert.equal(settled, false);
+  deck.controller.stop();
+  await starting;
+  assert.equal(settled, true, "stop releases the pending startup wait");
+  context.mock.timers.tick(5_000);
+  await drain();
+  assert.equal(deck.codex.refreshes, 0, "cancelled startup never starts Codex");
+  assert.equal(warnings.length, 0, "cancelled startup logs no timeout warning");
 });
 
 test("late Codex start cannot create an old controller poll after restart", async (context) => {

@@ -146,6 +146,8 @@ test("release audit rejects current private state by basename in trees, ZIPs, an
     const names = [
       "T3Code.json",
       "T3Code-Connect.lock",
+      "T3Code-Connect.Lock.Reclaim",
+      "t3code-connect.lock.fixture.tmp",
       "OpenCode-Identity.Key",
       "Watcher.Stderr.LOG",
       "OpenCode.Settings",

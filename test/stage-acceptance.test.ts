@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { ACCEPTANCE_CHECKS, runStageAcceptance } from "../scripts/stage-acceptance.mjs";
 
 function git(dir: string, ...args: string[]): string {
@@ -20,6 +21,29 @@ async function initRepo(): Promise<string> {
   git(dir, "commit", "-m", "initial");
   return dir;
 }
+
+test("the stage acceptance entrypoint still runs through a symlinked script path", async () => {
+  const repo = await initRepo();
+  const outside = await mkdtemp(join(tmpdir(), "deck-acceptance-link-"));
+  try {
+    await writeFile(join(repo, "note.txt"), "dirty\n", "utf8");
+    await mkdir(join(repo, "scripts"));
+    const script = join(repo, "scripts", "stage-acceptance.mjs");
+    await copyFile(fileURLToPath(new URL("../scripts/stage-acceptance.mjs", import.meta.url)), script);
+    const link = join(outside, "stage-acceptance-link.mjs");
+    await symlink(script, link);
+    const output = join(outside, "result.json");
+    const result = spawnSync(process.execPath, [link, output], { encoding: "utf8", timeout: 15_000 });
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    assert.match(result.stdout, /result\.json/);
+    const stored = JSON.parse(await readFile(output, "utf8"));
+    assert.equal(stored.result, "rejected");
+    assert.match(stored.reason ?? "", /dirty/);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
 
 test("dirty working tree is rejected before any check runs", async () => {
   const repo = await initRepo();

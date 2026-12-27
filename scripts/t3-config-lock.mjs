@@ -48,7 +48,7 @@ function parseOwner(raw) {
 async function readLockFile(path) {
   let file;
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if (error.code === "ENOENT") return { kind: "missing" };
     return { kind: "unsafe" };
@@ -78,7 +78,7 @@ function ownerIsDead(pid) {
 async function removeIfUnchanged(path, info, token) {
   let file;
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
     return;
   }
@@ -101,18 +101,28 @@ async function removeIfUnchanged(path, info, token) {
   } catch {}
 }
 
+async function openReclaimGuard(guardPath) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await open(
+        guardPath,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+    } catch (error) {
+      if (error?.code !== "EEXIST" || attempt > 0) return undefined;
+    }
+    const state = await readLockFile(guardPath);
+    if (state.kind !== "owned" || !ownerIsDead(state.pid)) return undefined;
+    await removeIfUnchanged(guardPath, state.info, state.token);
+  }
+  return undefined;
+}
+
 async function reclaimDeadLock(path) {
   const guardPath = `${path}.reclaim`;
-  let guard;
-  try {
-    guard = await open(
-      guardPath,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o600,
-    );
-  } catch {
-    return false;
-  }
+  const guard = await openReclaimGuard(guardPath);
+  if (!guard) return false;
   const guardOwner = newOwner();
   let guardInfo;
   let guardWritten = false;
@@ -124,7 +134,7 @@ async function reclaimDeadLock(path) {
     if (state.kind !== "owned" || !ownerIsDead(state.pid)) return false;
     let file;
     try {
-      file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch {
       return false;
     }

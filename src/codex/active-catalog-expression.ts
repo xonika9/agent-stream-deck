@@ -7,7 +7,7 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
   let activeCatalog;
   let pinnedSidebarThreadKeys;
   const activeCatalogResolverCacheKey = Symbol.for('codex-deck-active-catalog-resolvers');
-  const activeCatalogResolverFormat = 2;
+  const activeCatalogResolverFormat = 3;
   const appInitialUrl = urls.find((url) => url.includes('/assets/app-initial-'));
   if (appInitialUrl) {
     const loadActiveCatalogModule = ${moduleLoaderExpression};
@@ -18,48 +18,47 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
     }
     if (!(resolverCache?.failure === true && resolverCache.retryAt > Date.now())) {
       let resolverContext = null;
-      try {
-        const appInitialNamespace = await loadActiveCatalogModule(appInitialUrl);
-        const initialValues = Object.values(appInitialNamespace);
-        const initialResolvers = initialValues.filter((candidate) =>
-          candidate && typeof candidate === 'object' &&
-          typeof candidate.resolve === 'function' &&
-          typeof candidate.createSubscriberAtom === 'function'
+      let allSidebar = null;
+      let readable = null;
+      let semanticFamilies = [];
+      let resolversReady = false;
+      const resolveDirect = (resolver) => found.node.store.get(
+        resolver.resolve(found.node, found.chain));
+      const resolveFamily = (family, key) => {
+        const member = family.resolve(found.node, found.chain, key);
+        if (!member || typeof member.resolve !== 'function') return null;
+        return found.node.store.get(member.resolve(found.node, found.chain));
+      };
+      const isAllSidebar = (value) => value && typeof value === 'object' &&
+        Array.isArray(value.allSidebarThreadKeys) && Array.isArray(value.pinnedThreadKeys) &&
+        Array.isArray(value.unpinnedThreadKeys);
+      const isReadable = (value) => value && typeof value === 'object' &&
+        Array.isArray(value.threadKeys) && (
+          (value.threadAttentionStateByKey && value.threadRecencyAtByKey) ||
+          (Array.isArray(value.threadStateKeys) && Array.isArray(value.navigationThreadKeys))
         );
-        const semanticFamilies = initialValues.filter((candidate) =>
-          candidate && typeof candidate === 'object' && typeof candidate.resolve === 'function');
-        const isAllSidebar = (value) => value && typeof value === 'object' &&
-          Array.isArray(value.allSidebarThreadKeys) && Array.isArray(value.pinnedThreadKeys) &&
-          Array.isArray(value.unpinnedThreadKeys);
-        const isReadable = (value) => value && typeof value === 'object' &&
-          Array.isArray(value.threadKeys) && (
-            (value.threadAttentionStateByKey && value.threadRecencyAtByKey) ||
-            (Array.isArray(value.threadStateKeys) && Array.isArray(value.navigationThreadKeys))
-          );
-        const resolveDirect = (resolver) => found.node.store.get(
-          resolver.resolve(found.node, found.chain));
-        const resolveFamily = (family, key) => {
-          const member = family.resolve(found.node, found.chain, key);
-          if (!member || typeof member.resolve !== 'function') return null;
-          return found.node.store.get(member.resolve(found.node, found.chain));
-        };
-        let allSidebar = null;
-        let readable = null;
-        if (resolverCache && resolverCache.failure !== true) {
-          try {
-            const cachedAll = resolveDirect(resolverCache.allSidebarResolver);
-            const cachedReadable = resolveFamily(resolverCache.readableFamily, 'codex');
-            if (!isAllSidebar(cachedAll) || !isReadable(cachedReadable)) {
-              throw new Error('Cached resolver changed.');
-            }
+      if (resolverCache && resolverCache.failure !== true) {
+        try {
+          const cachedAll = resolveDirect(resolverCache.allSidebarResolver);
+          const cachedReadable = resolveFamily(resolverCache.readableFamily, 'codex');
+          if (isAllSidebar(cachedAll) && isReadable(cachedReadable)) {
             allSidebar = cachedAll;
             readable = cachedReadable;
-          } catch {
-            delete globalThis[activeCatalogResolverCacheKey];
-            resolverCache = null;
+            semanticFamilies = Array.isArray(resolverCache.semanticFamilies) ? resolverCache.semanticFamilies : [];
+            resolversReady = true;
           }
-        }
-        if (!allSidebar || !readable) {
+        } catch {}
+      } else {
+        try {
+          const appInitialNamespace = await loadActiveCatalogModule(appInitialUrl);
+          const initialValues = Object.values(appInitialNamespace);
+          const initialResolvers = initialValues.filter((candidate) =>
+            candidate && typeof candidate === 'object' &&
+            typeof candidate.resolve === 'function' &&
+            typeof candidate.createSubscriberAtom === 'function'
+          );
+          semanticFamilies = initialValues.filter((candidate) =>
+            candidate && typeof candidate === 'object' && typeof candidate.resolve === 'function');
           let allSidebarResolver = null;
           let readableFamily = null;
           for (const resolver of initialResolvers) {
@@ -85,63 +84,70 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
           if (!allSidebar || !readable || !allSidebarResolver || !readableFamily) {
             throw new Error('Semantic sidebar catalog resolvers were not found.');
           }
-          resolverCache = { url: appInitialUrl, format: activeCatalogResolverFormat, allSidebarResolver, readableFamily, taskFamily: null };
+          resolverCache = { url: appInitialUrl, format: activeCatalogResolverFormat, allSidebarResolver, readableFamily, taskFamily: null, semanticFamilies };
           globalThis[activeCatalogResolverCacheKey] = resolverCache;
+          resolversReady = true;
+        } catch {
+          globalThis[activeCatalogResolverCacheKey] = {
+            url: appInitialUrl,
+            format: activeCatalogResolverFormat,
+            failure: true,
+            retryAt: Date.now() + ${ACTIVE_CATALOG_RETRY_DELAY_MS}
+          };
         }
+      }
 
-        const safeThreadKey = /^(?:[a-z][a-z0-9_-]{0,31}:){0,3}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-        const allKeys = allSidebar.allSidebarThreadKeys;
-        const pinnedKeys = allSidebar.pinnedThreadKeys;
-        const unpinnedKeys = allSidebar.unpinnedThreadKeys;
-        if (![allKeys, pinnedKeys, unpinnedKeys, readable.threadKeys].every((items) =>
-          items.every((key) => typeof key === 'string' && safeThreadKey.test(key)))) {
-          throw new Error('Sidebar catalog contains an unsafe thread key.');
-        }
-        const dedupedAll = [...new Set(allKeys)];
-        const orderedKeys = [...new Set([...pinnedKeys, ...unpinnedKeys])];
-        if (dedupedAll.length !== orderedKeys.length ||
-          dedupedAll.some((key, index) => orderedKeys[index] !== key)) {
-          throw new Error('Sidebar catalog arrays are inconsistent.');
-        }
-        pinnedSidebarThreadKeys = [...new Set(pinnedKeys)];
-        if (dedupedAll.length <= ${ACTIVE_CATALOG_MAX_CANDIDATES}) {
-          const resolveTaskDescriptor = (family, key) => {
-            const descriptor = resolveFamily(family, key);
-            // A lightweight navigation descriptor also has kind/key, but no
-            // live state. Only the full task family can describe off-slot work.
-            const hasTaskState = descriptor?.kind === 'local'
-              ? descriptor.conversation || descriptor.thread?.conversation ||
-                'summary' in descriptor || descriptor.pendingWorktree || descriptor.pendingThreadStart
-              : descriptor?.kind === 'remote' && (descriptor.task || descriptor.remoteTask);
-            return descriptor && hasTaskState && descriptor.key === key
-              ? descriptor
-              : null;
-          };
-          const sampleKey = orderedKeys[0];
-          let taskFamily = resolverCache.taskFamily;
-          if (sampleKey && !taskFamily) {
-            for (const family of semanticFamilies) {
-              try {
-                if (!resolveTaskDescriptor(family, sampleKey)) continue;
-                taskFamily = family;
-                resolverCache.taskFamily = family;
-                break;
-              } catch {}
-            }
-            if (!taskFamily) throw new Error('Task descriptor family was not found.');
+      if (resolversReady) {
+        try {
+          const safeThreadKey = /^(?:[a-z][a-z0-9_-]{0,31}:){0,3}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          const allKeys = allSidebar.allSidebarThreadKeys;
+          const pinnedKeys = allSidebar.pinnedThreadKeys;
+          const unpinnedKeys = allSidebar.unpinnedThreadKeys;
+          if (![allKeys, pinnedKeys, unpinnedKeys, readable.threadKeys].every((items) =>
+            items.every((key) => typeof key === 'string' && safeThreadKey.test(key)))) {
+            throw new Error('Sidebar catalog contains an unsafe thread key.');
           }
-          resolverContext = {
-            readable, orderedKeys, dedupedAll, taskFamily, resolveTaskDescriptor
-          };
+          const dedupedAll = [...new Set(allKeys)];
+          const orderedKeys = [...new Set([...pinnedKeys, ...unpinnedKeys])];
+          if (dedupedAll.length !== orderedKeys.length ||
+            dedupedAll.some((key, index) => orderedKeys[index] !== key)) {
+            throw new Error('Sidebar catalog arrays are inconsistent.');
+          }
+          pinnedSidebarThreadKeys = [...new Set(pinnedKeys)];
+          if (dedupedAll.length <= ${ACTIVE_CATALOG_MAX_CANDIDATES}) {
+            const resolveTaskDescriptor = (family, key) => {
+              const descriptor = resolveFamily(family, key);
+              // A lightweight navigation descriptor also has kind/key, but no
+              // live state. Only the full task family can describe off-slot work.
+              const hasTaskState = descriptor?.kind === 'local'
+                ? descriptor.conversation || descriptor.thread?.conversation ||
+                  'summary' in descriptor || descriptor.pendingWorktree || descriptor.pendingThreadStart
+                : descriptor?.kind === 'remote' && (descriptor.task || descriptor.remoteTask);
+              return descriptor && hasTaskState && descriptor.key === key
+                ? descriptor
+                : null;
+            };
+            const sampleKey = orderedKeys[0];
+            let taskFamily = resolverCache.taskFamily;
+            if (sampleKey && !taskFamily) {
+              for (const family of semanticFamilies) {
+                try {
+                  if (!resolveTaskDescriptor(family, sampleKey)) continue;
+                  taskFamily = family;
+                  resolverCache.taskFamily = family;
+                  break;
+                } catch {}
+              }
+              if (!taskFamily) throw new Error('Task descriptor family was not found.');
+            }
+            resolverContext = {
+              readable, orderedKeys, dedupedAll, taskFamily, resolveTaskDescriptor
+            };
+          }
+          globalThis[activeCatalogResolverCacheKey] = resolverCache;
+        } catch {
+          resolverContext = null;
         }
-        globalThis[activeCatalogResolverCacheKey] = resolverCache;
-      } catch {
-        globalThis[activeCatalogResolverCacheKey] = {
-          url: appInitialUrl,
-          format: activeCatalogResolverFormat,
-          failure: true,
-          retryAt: Date.now() + ${ACTIVE_CATALOG_RETRY_DELAY_MS}
-        };
       }
 
       if (resolverContext) {
@@ -194,8 +200,10 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
               if (typeof id === 'string' && bareUuid.test(id)) {
                 conversationId = id.toLowerCase();
               }
-              title = cleanTitle(conversation?.title) ?? cleanTitle(
-                descriptor.pendingWorktree?.label ?? conversation?.pendingWorktree?.label ?? descriptor.pendingThreadStart?.title);
+              title = cleanTitle(conversation?.title) ??
+                cleanTitle(descriptor.pendingWorktree?.label) ??
+                cleanTitle(conversation?.pendingWorktree?.label) ??
+                cleanTitle(descriptor.pendingThreadStart?.title);
               recency ??= toEpoch(conversation?.recencyAt) ?? toEpoch(conversation?.updatedAt) ?? toEpoch(descriptor.at);
               const runtimeStatus = conversation?.threadRuntimeStatus?.type;
               descriptorStatus = runtimeStatus === 'active'
@@ -203,7 +211,7 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
                 : conversation?.hasUnreadTurn === true ? 'unread' : 'idle';
             } else {
               const task = descriptor.task ?? descriptor.remoteTask;
-              title = cleanTitle(task?.title ?? descriptor.title);
+              title = cleanTitle(task?.title) ?? cleanTitle(descriptor.title);
               const remoteConversationId = task?.conversation_id ?? task?.id;
               if (typeof remoteConversationId === 'string' && bareUuid.test(remoteConversationId)) {
                 conversationId = remoteConversationId.toLowerCase();

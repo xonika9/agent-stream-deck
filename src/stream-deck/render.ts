@@ -407,7 +407,7 @@ export function renderUsageLimitKey(
       keycapInnerBorder(surface) +
       `<circle cx="72" cy="70" r="55" fill="url(#ub)"/>` +
       `<circle cx="72" cy="70" r="40" fill="none" stroke="${track}" stroke-width="7"/>` +
-      (shown == null
+      (shown == null || shown === 0
         ? ``
         : `<circle data-usage-${valueName}="${shown}" cx="72" cy="70" r="40" fill="none" stroke="${signal}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${compactSvgNumber(dash, 2)} ${compactSvgNumber(circumference, 2)}" transform="rotate(-90 72 70)"/>`) +
       (glow
@@ -516,7 +516,7 @@ function renderUsageRing(
   const dash = shown == null ? 0 : (circumference * shown) / 100;
   return `<g data-usage-window="${label}">
     <circle cx="${cx}" cy="70" r="${radius}" fill="none" stroke="${track}" stroke-width="6"/>
-    ${shown == null ? "" : `<circle data-usage-${valueName}="${shown}" cx="${cx}" cy="70" r="${radius}" fill="none" stroke="${signal}" stroke-width="6" stroke-linecap="round" stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}" transform="rotate(-90 ${cx} 70)"/>`}
+    ${shown == null || shown === 0 ? "" : `<circle data-usage-${valueName}="${shown}" cx="${cx}" cy="70" r="${radius}" fill="none" stroke="${signal}" stroke-width="6" stroke-linecap="round" stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}" transform="rotate(-90 ${cx} 70)"/>`}
     <text x="${cx}" y="78" text-anchor="middle" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-weight="700" font-size="21" fill="${shown == null ? signal : surface.title}">${shown ?? "—"}</text>
     <text x="${cx}" y="116" text-anchor="middle" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-weight="700" font-size="12" letter-spacing="1.2" fill="${surface.title}" fill-opacity=".62">${escapeXml(label)}</text>
   </g>`;
@@ -538,11 +538,12 @@ function renderUsageSplitRing(
   const strokeWidth = 7;
   const [start, end] = side === "top" ? [276, 444] : [96, 264];
   const base = usageArc(cx, cy, radius, start, end);
-  const filled = shown == null ? "" : usageArc(cx, cy, radius, start, start + (end - start) * (shown / 100));
+  const filled =
+    shown == null || shown === 0 ? "" : usageArc(cx, cy, radius, start, start + (end - start) * (shown / 100));
   const y = side === "top" ? 63 : 93;
   return `<g data-usage-window="${label}">
     <path d="${base}" fill="none" stroke="${track}" stroke-width="${strokeWidth}" stroke-linecap="round"/>
-    ${shown == null ? "" : `<path data-usage-${valueName}="${shown}" d="${filled}" fill="none" stroke="${signal}" stroke-width="${strokeWidth}" stroke-linecap="round"/>`}
+    ${filled ? `<path data-usage-${valueName}="${shown}" d="${filled}" fill="none" stroke="${signal}" stroke-width="${strokeWidth}" stroke-linecap="round"/>` : ""}
     <text x="${cx}" y="${y}" text-anchor="middle" font-family="Bahnschrift, Segoe UI, Arial, sans-serif" font-weight="700" fill="${surface.title}"><tspan font-size="11" fill-opacity=".62" letter-spacing="1">${escapeXml(label)}</tspan><tspan font-size="21" dx="5">${shown ?? "—"}</tspan></text>
   </g>`;
 }
@@ -695,14 +696,17 @@ function renderContextRing(value: number | undefined, theme: ThemeMode, surface:
     );
   }
   const percent = clampPercent(value);
+  const rounded = Math.round(percent);
   const radius = 9;
   const circumference = 2 * Math.PI * radius;
   const dash = (circumference * percent) / 100;
   const color = percent >= 92 ? SIGNAL_COLORS[theme].error : percent >= 80 ? SIGNAL_COLORS[theme].input : surface.title;
   return (
-    `<g data-context-used="${Math.round(percent)}" aria-label="Context usage ${Math.round(percent)} percent">` +
+    `<g data-context-used="${rounded}" aria-label="Context usage ${rounded} percent">` +
     `<circle cx="116" cy="25" r="${radius}" fill="${surface.keyMiddle}" fill-opacity=".58" stroke="${surface.title}" stroke-width="3" stroke-opacity=".14"/>` +
-    `<circle cx="116" cy="25" r="${radius}" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${compactSvgNumber(dash, 2)} ${compactSvgNumber(circumference, 2)}" transform="rotate(-90 116 25)"/>` +
+    (rounded > 0
+      ? `<circle cx="116" cy="25" r="${radius}" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${compactSvgNumber(dash, 2)} ${compactSvgNumber(circumference, 2)}" transform="rotate(-90 116 25)"/>`
+      : ``) +
     `</g>`
   );
 }
