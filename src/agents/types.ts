@@ -107,7 +107,6 @@ export type MicroSnapshot = {
   activeCatalog?: { complete: true; candidates: MicroAgentCandidate[] };
   /** Task currently open in the Codex renderer, even when it is outside the six native Micro slots. */
   activeThreadKey?: string;
-  activeThreadTitle?: string;
   layout: MicroLayout;
   agentSource: "pinned" | "recent" | "priority" | "custom";
   lightingAutoOff: string;

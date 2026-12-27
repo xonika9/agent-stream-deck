@@ -12,7 +12,7 @@ import {
   buildEnsureThreadActivatedExpression,
   CODEX_DEVICE_STATE,
   SNAPSHOT_EXPRESSION,
-  selectPreferredDebugTarget,
+  selectCodexAppTarget,
 } from "./renderer-expressions.js";
 import { CodexSessionOwnershipIndex } from "./session-ownership.js";
 import type { MicroActionSlot, MicroDirection, MicroSnapshot, ReasoningAdjustment } from "#agents";
@@ -29,10 +29,7 @@ type CodexDebugTarget = DebugTarget & { webSocketDebuggerUrl: string };
 type DebugDiscovery = { port: number; target: CodexDebugTarget };
 
 export function selectCodexMainTarget(targets: DebugTarget[]): DebugTarget | undefined {
-  const candidates = targets.filter(
-    (target) => target.type === "page" && target.webSocketDebuggerUrl && target.url.startsWith("app://"),
-  );
-  return selectPreferredDebugTarget(candidates);
+  return selectCodexAppTarget(targets);
 }
 
 type CdpResponse = {

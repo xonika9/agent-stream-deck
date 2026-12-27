@@ -1,15 +1,11 @@
 import { cancelResponseBody, readBoundedJson, validateDebuggerSocketUrl } from "./discovery-response.js";
-import { CODEX_DEVICE_STATE, SNAPSHOT_EXPRESSION, selectPreferredDebugTarget } from "./renderer-expressions.js";
+import { RENDERER_ASSET_URLS_EXPR } from "./module-discovery.js";
+import { CODEX_DEVICE_STATE, SNAPSHOT_EXPRESSION, selectCodexAppTarget } from "./renderer-expressions.js";
 import WebSocket from "ws";
 
 const MICRO_GATE = "3207467860";
 const DETECTION_KEY = "codex-micro-has-ever-been-detected";
 const delay = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-
-const RENDERER_ASSET_URLS_EXPR = `[...new Set([
-      ...[...document.querySelectorAll('link[href], script[src]')].map((element) => element.href || element.src),
-      ...performance.getEntriesByType('resource').map((entry) => entry.name)
-    ])].filter((url) => url.includes('/assets/') && url.endsWith('.js'))`;
 
 const LIKELY_MODULE_PATTERN = "/(?:vscode-api|codex-micro|app-initial|app-shared|artifact-tab-content)/";
 
@@ -143,10 +139,7 @@ function remaining(deadline: number): number {
 }
 
 export function selectRuntimeTarget(targets: DebugTarget[]): DebugTarget | undefined {
-  const pages = targets.filter(
-    (target) => target.type === "page" && target.webSocketDebuggerUrl && target.url?.startsWith("app://"),
-  );
-  return selectPreferredDebugTarget(pages);
+  return selectCodexAppTarget(targets);
 }
 
 class CdpClient {

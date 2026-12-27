@@ -25,6 +25,15 @@ export function selectPreferredDebugTarget<T extends { url?: string }>(candidate
   );
 }
 
+export function selectCodexAppTarget<T extends { type?: string; url?: string; webSocketDebuggerUrl?: string }>(
+  targets: readonly T[],
+): T | undefined {
+  const candidates = targets.filter(
+    (target) => target.type === "page" && target.webSocketDebuggerUrl && target.url?.startsWith("app://"),
+  );
+  return selectPreferredDebugTarget(candidates);
+}
+
 export const SNAPSHOT_EXPRESSION = `(async () => {
   const urls = await ${buildModuleDiscoveryExpression()};
   const slotSignalsUrl = urls.find((url) => url.includes('/assets/codex-micro-slot-signals-'));
@@ -263,12 +272,8 @@ ${buildActiveCatalogDiscoveryExpression()}
       .find((element) => element.getClientRects().length > 0)
       ?.getAttribute('data-above-composer-conversation-id')
     ?? undefined;
-  const activeThreadTitle = activeThreadElement
-    ? (activeThreadElement.getAttribute('aria-label') ?? activeThreadElement.textContent ?? '').trim().slice(0, 240) || undefined
-    : undefined;
-
   return ${buildSnapshotPayloadExpression(`{
-    slots, activeThreadKey, activeThreadTitle, layout, agentSource, lightingAutoOff, theme,
+    slots, activeThreadKey, layout, agentSource, lightingAutoOff, theme,
     ...(usage ? { usage } : {})
   }`)};
 })()`;

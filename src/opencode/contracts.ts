@@ -70,7 +70,6 @@ export type Connection = {
   password: string;
   version: string;
   pid: number;
-  sshTarget?: string;
   identityPath?: string;
   tunnel?: OpenCodeProcess;
 };

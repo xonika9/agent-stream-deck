@@ -1,10 +1,12 @@
+export const RENDERER_ASSET_URLS_EXPR = `[...new Set([
+      ...[...document.querySelectorAll('link[href], script[src]')].map((element) => element.href || element.src),
+      ...performance.getEntriesByType('resource').map((entry) => entry.name)
+    ])].filter((url) => url.includes('/assets/') && url.endsWith('.js'))`;
+
 /** Resolve Micro modules even when Chromium no longer lists their resource timings. */
 export function buildModuleDiscoveryExpression(requireSlots = true): string {
   return String.raw`(async () => {
-    const initial = [...new Set([
-      ...[...document.querySelectorAll('link[href], script[src]')].map(element => element.href || element.src),
-      ...performance.getEntriesByType('resource').map(entry => entry.name)
-    ])].filter(url => url.includes('/assets/') && url.endsWith('.js'));
+    const initial = ${RENDERER_ASSET_URLS_EXPR};
     if (initial.some(url => url.includes('/assets/codex-micro-slot-signals-'))) return initial;
     const key = Symbol.for('codex-deck-module-discovery-v1');
     if (${!requireSlots} && !globalThis[key]) return initial;
