@@ -73,6 +73,7 @@ type Environment = {
   target?: string;
   client: AuthenticatedOpenCodeClient;
   pending?: Promise<void>;
+  sshReserved?: boolean;
   readiness?: AbortController;
   sshFailures: number;
   nextSshAttemptAt: number;
@@ -265,7 +266,7 @@ export class OpenCodeCollector {
     if (admitted.length >= MAX_CONNECTIONS) return false;
     let connecting = 0;
     for (const candidate of this.remote.values()) {
-      if (candidate === environment || candidate.connection || !candidate.pending) continue;
+      if (candidate === environment || candidate.connection || !candidate.sshReserved) continue;
       connecting++;
     }
     return admitted.length + connecting < MAX_CONNECTIONS;
@@ -464,10 +465,14 @@ export class OpenCodeCollector {
   private schedule(environment: Environment): Promise<void> {
     if (!this.active(environment)) return Promise.resolve();
     if (environment.pending) return environment.pending;
+    const needsSsh = !environment.connection && environment.server !== undefined;
+    if (needsSsh) {
+      if (this.deps.now() < environment.nextSshAttemptAt) return Promise.resolve();
+      if (!this.canStartSsh(environment)) return Promise.resolve();
+      environment.sshReserved = true;
+    }
     const pending = (async () => {
-      if (!environment.connection && environment.server) {
-        if (this.deps.now() < environment.nextSshAttemptAt) return;
-        if (!this.canStartSsh(environment)) return;
+      if (needsSsh) {
         await this.enqueue(environment, true, async () => {
           if (!this.canStartSsh(environment)) return;
           try {
@@ -530,6 +535,7 @@ export class OpenCodeCollector {
         } else this.publish(now);
       });
     })().finally(() => {
+      if (needsSsh) environment.sshReserved = false;
       if (environment.pending === pending) environment.pending = undefined;
     });
     environment.pending = pending;

@@ -192,10 +192,6 @@ function sanitizeTagAttributes(tag: string): string {
 }
 
 function skipStrippedElement(markup: string, start: number, name: string): number | undefined {
-  if (name === "script") {
-    const close = /<\s*\/\s*script\s*>/i.exec(markup.slice(start));
-    return close ? start + close.index + close[0].length : undefined;
-  }
   let depth = 1;
   let index = start;
   while (index < markup.length) {

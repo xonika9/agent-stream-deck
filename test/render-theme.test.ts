@@ -418,6 +418,20 @@ test("imported SVGs strip scripting elements and inline event handlers", () => {
   }
 });
 
+test("imported SVGs strip a script containing CDATA close-tag text without leaving fragments", () => {
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    '<script><![CDATA[const end = "</script>";]]></script>' +
+    '<path d="M2 2h20v20H2z" fill="#000"/>' +
+    "</svg>";
+  const output = decodeURIComponent(
+    renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
+  );
+  assert.doesNotMatch(output, /script|const end|\]\]>/i);
+  assert.equal(output.includes('";'), false);
+  assert.match(output, /<path d="M2 2h20v20H2z" fill="#F2F2EE"\/>/);
+});
+
 test("imported SVGs strip dangerous links while keeping safe references and shapes", () => {
   const decode = (icon: string) =>
     decodeURIComponent(renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""));

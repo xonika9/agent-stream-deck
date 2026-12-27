@@ -77,10 +77,8 @@ type AgentPress = {
   down: Promise<void>;
   abort: AbortController;
   failed: boolean;
-  /** Codex may have received the press even if it failed afterwards, so its release is still owed. */
+  /** The press was handed to the native bridge; before this it may still be cancelled, afterwards its release is owed. */
   dispatched: boolean;
-  /** The press attempt finished or failed; before this it may still be cancelled before reaching Codex. */
-  settled: boolean;
   /** A release has been queued or sent, so disappearance does not queue a second one. */
   releaseQueued: boolean;
 };
@@ -309,7 +307,7 @@ export class DeckController {
     if (button) {
       button.press = undefined;
       for (const press of [...button.active]) {
-        if (!press.dispatched || !press.settled) {
+        if (!press.dispatched) {
           press.abort.abort();
           continue;
         }
@@ -457,7 +455,6 @@ export class DeckController {
       abort,
       failed: false,
       dispatched: false,
-      settled: false,
       releaseQueued: false,
     };
     const down = this.enqueueAgent(action.id, button, async () => {
@@ -481,15 +478,9 @@ export class DeckController {
       await this.codex.microBridge.sendAgent(current.sourceSlot, 1, current.threadKey, abort.signal);
     });
     press.down = down;
-    void down.then(
-      () => {
-        press.settled = true;
-      },
-      () => {
-        press.failed = true;
-        press.settled = true;
-      },
-    );
+    void down.catch(() => {
+      press.failed = true;
+    });
     button.press = press;
     button.active.add(press);
     return down;

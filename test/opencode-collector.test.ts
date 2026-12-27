@@ -2926,6 +2926,46 @@ test("seventeen admitted locals do not spawn an added SSH connection", async () 
   }
 });
 
+test("a backed-off SSH profile does not hold the last slot against a healthy SSH profile", async () => {
+  const files: Record<string, FileEntry> = {
+    [SETTINGS]: {
+      body: {
+        "ssh.servers": [
+          { id: "failed", target: "unreachable", name: "Unavailable" },
+          { id: "healthy", target: "fixture-host", name: "Fixture" },
+        ],
+      },
+    },
+  };
+  for (let index = 0; index < 16; index++)
+    files[`${STATE}/service.${String(index).padStart(2, "0")}.json`] = {
+      body: localRegistration({ id: `local-${index}`, url: `http://127.0.0.1:${4_096 + index}` }),
+    };
+  const setup = remoteFixture(files, basicRoutes());
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const first = await startAndRefresh(collector);
+    assert.equal(first.connections.filter((item) => item.health === "ready").length, 16);
+    assert.equal(
+      setup.spawnCalls.some((call) => call.args.includes("fixture-host")),
+      false,
+      "the healthy profile waits while the failing profile genuinely holds the last slot",
+    );
+    const spawned = setup.spawnCalls.length;
+    const second = await collector.refresh();
+    assert.equal(second.connections.filter((item) => item.health === "ready").length, 17);
+    assert.equal(
+      second.connections.some((item) => item.health === "unavailable"),
+      true,
+      "the backed-off profile is still unavailable",
+    );
+    assert.equal(setup.spawnCalls.length, spawned + 2, "the healthy profile spawns discovery and one tunnel");
+    assert.ok(setup.spawnCalls.slice(spawned).every((call) => call.args.includes("fixture-host")));
+  } finally {
+    await collector.stop();
+  }
+});
+
 test("two locals and fifteen SSH connections fill admission and skip a sixteenth SSH connection", async () => {
   const servers = Array.from({ length: 15 }, (_, index) => ({
     id: `remote-${index}`,

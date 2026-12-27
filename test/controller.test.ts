@@ -1169,31 +1169,73 @@ for (const disappear of [false, true]) {
   });
 }
 
-test("a pending Agent press cancelled by disappearance sends neither press nor release", async (context) => {
+test("a queued Agent press cancelled before dispatch by disappearance sends neither press nor release", async (context) => {
   const deck = createDeck();
   deck.codex.localSnapshot = { host, snapshot, observedAt: 1_000 };
   deck.codex.localHealth = { state: "ready", changedAt: 1 };
   await startDeck(context, deck);
   const gate = defer();
+  let gated = false;
   context.mock.method(
     deck.codex.microBridge,
     "sendAgent",
     async (slot: number, act: 0 | 1, threadKey?: string, signal?: AbortSignal) => {
-      await gate.promise;
+      if (!gated) {
+        gated = true;
+        await gate.promise;
+      }
       if (signal?.aborted) return;
       deck.codex.sends.push([slot, act, threadKey]);
     },
   );
-  const action = new Agent1(deck.controller);
-  const key = fakeKey("pending-disappear");
-  action.onWillAppear(key.event);
-  const down = action.onKeyDown(key.event);
+  const down = deck.controller.sendAgent(0, 1, { id: "pending-disappear" });
   await drain();
-  action.onWillDisappear(key.event);
+  const up = deck.controller.sendAgent(0, 0, { id: "pending-disappear" });
+  const queuedDown = deck.controller.sendAgent(0, 1, { id: "pending-disappear" });
+  const queuedUp = deck.controller.sendAgent(0, 0, { id: "pending-disappear" });
+  await drain();
+  deck.controller.unregisterAgent({ id: "pending-disappear" });
   gate.resolve();
+  await Promise.all([down, up, queuedDown, queuedUp]);
+  await drain();
+  const threadKey = snapshot.slots[0]!.threadKey;
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, threadKey],
+    [0, 0, threadKey],
+  ]);
+});
+
+test("disappearance while a dispatched native Agent press awaits activation still releases it", async (context) => {
+  const deck = createDeck();
+  const bridge = new CodexMicroRendererBridge(() => {});
+  const internals = bridge as unknown as BridgeInternals;
+  deck.codex.microBridge = bridge;
+  deck.codex.localSnapshot = { host, snapshot, observedAt: 1_000 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck);
+  const phases: number[] = [];
+  const activationStarted = defer();
+  const activationGate = defer();
+  internals.lastSnapshot = snapshot;
+  internals.refresh = async () => snapshot;
+  internals.dispatch = async (_type, payload) => {
+    phases.push(payload.event.act);
+  };
+  internals.ensureThreadActivated = async () => {
+    activationStarted.resolve();
+    await activationGate.promise;
+  };
+  const down = deck.controller.sendAgent(0, 1, { id: "in-flight-native" });
+  await activationStarted.promise;
+  assert.deepEqual(phases, [1], "the press reached the native transport before activation finishes");
+  deck.controller.unregisterAgent({ id: "in-flight-native" });
+  activationGate.resolve();
   await down;
   await drain();
-  assert.deepEqual(deck.codex.sends, []);
+  assert.deepEqual(phases, [1, 0]);
+  await deck.controller.sendAgent(0, 0, { id: "in-flight-native" });
+  await drain();
+  assert.deepEqual(phases, [1, 0], "a late release after disappearance sends no duplicate");
 });
 
 test("startup and legacy host action use the local bridge while preserving old private selection files", async () => {
@@ -2049,7 +2091,10 @@ for (const outcome of ["release", "disappear", "error", "activation-error"] as c
       await assert.rejects(down, /fixture (refresh|activation) failed/);
       await up;
     } else await Promise.all([down, up]);
-    assert.deepEqual(phases, outcome === "release" || outcome === "activation-error" ? [1, 0] : []);
+    assert.deepEqual(
+      phases,
+      outcome === "release" || outcome === "disappear" || outcome === "activation-error" ? [1, 0] : [],
+    );
   });
 }
 
