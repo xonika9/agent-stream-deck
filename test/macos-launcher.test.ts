@@ -921,7 +921,12 @@ test("macOS discovery reuses only stable metadata while checking fresh candidate
       generation++;
       assert.equal((await discover()).appPath, first, "changed running PID is sampled anew");
       nextRunning = [second];
-      assert.equal((await discover()).appPath, second, "second fresh process sample owns running priority");
+      assert.equal(
+        (await discover()).appPath,
+        first,
+        "a process started after this iteration's one snapshot is not visible until the next discovery",
+      );
+      assert.equal((await discover()).appPath, second, "the next iteration's fresh process sample owns running priority");
       running = [];
       process.env.CODEX_DECK_APP_PATH = first;
       assert.equal((await discover()).appPath, second, "explicit path preserves version selection priority");
@@ -978,6 +983,230 @@ test("macOS discovery reuses only stable metadata while checking fresh candidate
     });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /discovery fixture passed/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("macOS discovery samples processes once per call while preserving bundle and running-process selection", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-discovery-single-ps-")));
+  try {
+    const runtime = join(root, "runtime.mjs");
+    await build({
+      stdin: {
+        contents: "export { discoverCodexInstallation } from './launcher/macos/agent-deck-macos.ts';",
+        loader: "ts",
+        resolveDir: fileURLToPath(new URL("..", import.meta.url)),
+      },
+      outfile: runtime,
+      ...buildOptions("macos", true),
+    });
+    const scenario = join(root, "scenario.mjs");
+    await writeFile(
+      scenario,
+      `
+      import assert from "node:assert/strict";
+      import cp from "node:child_process";
+      import fs from "node:fs";
+      import fsp from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      import { join } from "node:path";
+      const root = ${JSON.stringify(root)};
+      let candidates = [], running = [], psCalls = 0;
+      const originalReaddir = fsp.readdir;
+      fsp.readdir = (path, ...args) => {
+        if (path === "/Applications" || path === join(root, "Applications")) return Promise.resolve([]);
+        return originalReaddir(path, ...args);
+      };
+      cp.spawnSync = (command, args, options = {}) => {
+        if (!Number.isFinite(options.timeout) || options.timeout <= 0) throw new Error("Missing finite timeout for " + command);
+        if (command === "/bin/ps") {
+          psCalls++;
+          const stdout = ["1 0 Tue Oct 13 10:00:00 2026 /sbin/launchd", ...running.map((path, index) => (100 + index) + " 1 Tue Oct 13 10:00:00 2026 " + join(path, "Contents/MacOS/Codex"))].join("\\n");
+          return { status: 0, stdout, stderr: "" };
+        }
+        if (command === "/usr/bin/mdfind") return { status: 0, stdout: candidates.join("\\n"), stderr: "" };
+        ${codesignMock}
+        if (command === "/usr/bin/plutil") {
+          const value = JSON.parse(fs.readFileSync(args[5], "utf8"))[args[1]];
+          return { status: 0, stdout: value, stderr: "" };
+        }
+        throw new Error("Unexpected external command: " + command);
+      };
+      cp.spawn = () => { throw new Error("Unexpected child process"); };
+      globalThis.fetch = () => { throw new Error("Unexpected network"); };
+      syncBuiltinESMExports();
+      const { discoverCodexInstallation: discover } = await import(${JSON.stringify(runtime)});
+      const make = (name, version) => {
+        const path = join(root, name + ".app");
+        fs.mkdirSync(join(path, "Contents/MacOS"), { recursive: true });
+        fs.writeFileSync(join(path, "Contents/Info.plist"), JSON.stringify({
+          CFBundleIdentifier: "com.openai.codex",
+          CFBundleExecutable: "Codex",
+          CFBundleShortVersionString: version,
+          CFBundleVersion: "100",
+        }));
+        fs.writeFileSync(join(path, "Contents/MacOS/Codex"), "fixture executable");
+        return path;
+      };
+      const older = make("Older Codex", "1.0");
+      const newer = make("Newer Codex", "2.0");
+      candidates = [older, newer];
+      running = [older];
+      let before = psCalls;
+      assert.equal((await discover()).appPath, older, "a running older bundle ranks before a newer idle bundle");
+      assert.equal(psCalls - before, 1, "joining running processes must use the one snapshot");
+      assert.equal(psCalls, 1, "discovery must invoke /bin/ps exactly once");
+
+      running = [];
+      before = psCalls;
+      const newest = await discover();
+      assert.equal(newest.appPath, newer, "an idle higher version wins when nothing is running");
+      assert.equal(newest.version, "2.0");
+      assert.equal(newest.bundleId, "com.openai.codex");
+      assert.equal(psCalls - before, 1);
+      assert.equal(psCalls, 2);
+
+      candidates = [];
+      running = [older];
+      before = psCalls;
+      assert.equal((await discover()).appPath, older, "a ppid=1 process candidate remains discoverable without Spotlight");
+      assert.equal(psCalls - before, 1, "process candidate discovery and running priority share one snapshot");
+      assert.equal(psCalls, 3);
+      fsp.readdir = originalReaddir;
+      console.log("single discovery snapshot passed");
+      `,
+    );
+    const result = spawnSync(process.execPath, [scenario], {
+      env: { ...process.env, HOME: root, CODEX_DECK_APP_PATH: "" },
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /single discovery snapshot passed/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("macOS watcher pending relaunch uses one process snapshot per iteration", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-single-ps-")));
+  try {
+    const app = join(root, "Codex.app");
+    await mkdir(join(app, "Contents/MacOS"), { recursive: true });
+    await writeFile(
+      join(app, "Contents/Info.plist"),
+      JSON.stringify({
+        CFBundleIdentifier: "com.openai.codex",
+        CFBundleExecutable: "Codex",
+        CFBundleShortVersionString: "1.0",
+        CFBundleVersion: "100",
+      }),
+    );
+    await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
+    const runtime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: runtime,
+      ...buildOptions("macos", true),
+    });
+    const mockPath = join(root, "mock.mjs");
+    await writeFile(
+      mockPath,
+      `
+      import cp from "node:child_process";
+      import { EventEmitter } from "node:events";
+      import fs from "node:fs";
+      import fsp from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const app = ${JSON.stringify(app)};
+      const eventsPath = ${JSON.stringify(join(root, "events.json"))};
+      const events = [];
+      let psCalls = 0;
+      let clock = Date.now();
+      let alive = true;
+      Date.now = () => clock;
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = (callback, delay, ...rest) => {
+        if (delay > 1_000) return realSetTimeout(callback, delay, ...rest);
+        return realSetTimeout(() => { clock += delay; callback(...rest); }, 0);
+      };
+      process.kill = (pid, signal) => {
+        if (pid !== 4242) throw new Error("Unexpected signal target " + pid);
+        if (signal === "SIGTERM") {
+          events.push({ type: "terminate", psCalls });
+          alive = false;
+          return true;
+        }
+        if (!alive) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        return true;
+      };
+      fsp.readdir = async () => [];
+      cp.spawn = (command, args) => {
+        if (command !== "/usr/bin/open" || args[args.indexOf("-a") + 1] !== app) throw new Error("Unexpected launch");
+        const launches = events.filter((event) => event.type === "open").length;
+        events.push({ type: "open", status: launches === 0 ? 1 : 0, psCalls });
+        const child = new EventEmitter();
+        child.kill = () => {};
+        process.nextTick(() => child.emit("exit", launches === 0 ? 1 : 0, null));
+        if (launches === 1) {
+          fs.writeFileSync(eventsPath, JSON.stringify(events));
+          process.exit(0);
+        }
+        return child;
+      };
+      cp.spawnSync = (command, args) => {
+        if (command === "/bin/ps") {
+          psCalls++;
+          const codex = alive ? "4242 1 Tue Oct 13 10:00:00 2026 " + app + "/Contents/MacOS/Codex\\n" : "";
+          return { status: 0, stdout: "1 0 Tue Oct 13 10:00:00 2026 /sbin/launchd\\n" + codex, stderr: "" };
+        }
+        if (command === "/usr/bin/mdfind") return { status: 0, stdout: app, stderr: "" };
+        ${codesignMock}
+        if (command === "/usr/bin/plutil")
+          return { status: 0, stdout: JSON.parse(fs.readFileSync(args[5], "utf8"))[args[1]], stderr: "" };
+        throw new Error("Unexpected external command " + command);
+      };
+      globalThis.fetch = () => { throw new Error("Unexpected network"); };
+      syncBuiltinESMExports();
+      `,
+    );
+    const home = join(root, "home");
+    const state = join(home, "Library/Application Support/AgentDeck");
+    await mkdir(state, { recursive: true });
+    await writeFile(
+      join(state, "watcher-state.json"),
+      JSON.stringify({ initialized: true, hadHealthyBridge: true, recoveryAttempts: [] }),
+    );
+    const result = spawnSync(process.execPath, ["--import", mockPath, runtime, "watch"], {
+      env: { ...process.env, HOME: home, CODEX_DECK_APP_PATH: "" },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const events = JSON.parse(await readFile(join(root, "events.json"), "utf8")) as Array<{
+      type: string;
+      status?: number;
+      psCalls: number;
+    }>;
+    assert.deepEqual(
+      events.map((event) => event.type),
+      ["terminate", "open", "open"],
+    );
+    assert.equal(events[1]!.status, 1);
+    assert.equal(events[2]!.status, 0);
+    assert.ok(events[1]!.psCalls >= 1);
+    assert.equal(
+      events[2]!.psCalls - events[1]!.psCalls,
+      1,
+      "the pending relaunch retry consumes exactly one fresh process snapshot on the next iteration",
+    );
+    const log = await readFile(join(state, "watcher.log"), "utf8");
+    assert.match(log, /Codex relaunch attempt 1 failed/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

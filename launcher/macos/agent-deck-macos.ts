@@ -253,7 +253,9 @@ async function discoverCodexInstallationWithProcesses(): Promise<{
   const candidates: string[] = [];
   if (process.env.CODEX_DECK_APP_PATH) candidates.push(resolve(process.env.CODEX_DECK_APP_PATH));
 
-  for (const row of processRows()) {
+  // One process snapshot supplies both candidate discovery and running priority for this iteration.
+  const rows = processRows();
+  for (const row of rows) {
     if (row.ppid !== 1) continue;
     const appPath = appPathFromExecutable(row.command);
     if (appPath) candidates.push(appPath);
@@ -283,7 +285,6 @@ async function discoverCodexInstallationWithProcesses(): Promise<{
     throw new Error(`No installed Codex app with bundle identifier ${CODEX_BUNDLE_ID} was found.`);
   }
 
-  const rows = processRows();
   const runningPaths = new Set(rows.filter((row) => row.ppid === 1).map((row) => appPathFromExecutable(row.command)));
   installations.sort((left, right) => {
     const running = Number(runningPaths.has(right.appPath)) - Number(runningPaths.has(left.appPath));
