@@ -2302,6 +2302,26 @@ test("legacy reset key never spends credits on short, long, or disappearing pres
   assert.equal(key.alerts(), 0);
 });
 
+test("a RateLimitReset key renders on appear and stops receiving updates after disappear", async () => {
+  const deck = createDeck();
+  const usage = { windows: [], observedAt: Date.now(), resetCreditsAvailable: 1, resetCreditsApplicable: 1 };
+  deck.codex.localSnapshot = { host, snapshot: { ...snapshot, usage }, observedAt: Date.now() };
+  const key = fakeKey("reset-wiring");
+  const action = new RateLimitReset(deck.controller);
+
+  action.onWillAppear(key.event);
+  await deck.controller.toggleTargetHost();
+  assert.match(key.images.at(-1)!, /data-reset-credits="1"/);
+
+  action.onWillDisappear(key.event);
+  const rendered = key.images.length;
+  usage.resetCreditsAvailable = 2;
+  usage.resetCreditsApplicable = 2;
+  deck.codex.localSnapshot = { host, snapshot: { ...snapshot, usage }, observedAt: Date.now() };
+  await deck.controller.toggleTargetHost();
+  assert.equal(key.images.length, rendered, "a disappeared reset key stops receiving updates");
+});
+
 test("an empty Agent press queued behind a prior pair captures its no-op before settings change", async (context) => {
   const original = createMicroSnapshot();
   original.slots.forEach((slot) => {

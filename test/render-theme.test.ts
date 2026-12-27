@@ -335,3 +335,32 @@ test("imported SVG recolors monochrome CSS paint inside style elements without a
   const lightSvg = decode(renderImportedKeycap(icon, "light"));
   assert.match(lightSvg, /\.black-arrow\{fill:#24292D;stroke:#24292D\}/);
 });
+
+test("imported SVG recolors unquoted monochrome paint attributes", () => {
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20v20H2z" fill=#000 stroke=black/></svg>';
+  for (const [theme, glyph] of [
+    ["light", "#24292D"],
+    ["dark", "#F2F2EE"],
+  ] as const) {
+    const output = decodeURIComponent(
+      renderImportedKeycap(icon, theme).replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
+    );
+    assert.ok(output.includes(`<path d="M2 2h20v20H2z" fill=${glyph} stroke=${glyph}/>`));
+    assert.doesNotMatch(output, /fill=#000|stroke=black/);
+  }
+});
+
+test("imported SVG preserves comments, CDATA, and processing instructions untouched", () => {
+  const rawBlocks = '<!-- fill="#000" --><![CDATA[fill="#000"]]><?xml version="1.0"?>';
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    rawBlocks +
+    '<path d="M2 2h20v20H2z" fill="#000"/>' +
+    "</svg>";
+  const output = decodeURIComponent(
+    renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
+  );
+  assert.ok(output.includes(rawBlocks));
+  assert.ok(output.includes('<path d="M2 2h20v20H2z" fill="#F2F2EE"/>'));
+});
