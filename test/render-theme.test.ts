@@ -363,6 +363,30 @@ test("imported SVG recolors monochrome CSS paint inside style elements without a
   assert.match(lightSvg, /\.black-arrow\{fill:#24292D;stroke:#24292D\}/);
 });
 
+test("imported SVG keeps a single style opening tag while recoloring CSS", () => {
+  const decode = (uri: string) => decodeURIComponent(uri.replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const icon = '<svg viewBox="0 0 24 24"><style>.a{fill:#000}</style><path class="a" d="M0 0h24v24H0z"/></svg>';
+  const darkSvg = decode(renderImportedKeycap(icon, "dark"));
+  assert.equal(darkSvg.match(/<style\b/gi)?.length, 1);
+  assert.equal(darkSvg.match(/<\/style>/gi)?.length, 1);
+  assert.match(darkSvg, /<style>\.a\{fill:#F2F2EE\}<\/style>/);
+  assert.doesNotMatch(darkSvg, /<style><style/);
+  const lightSvg = decode(renderImportedKeycap(icon, "light"));
+  assert.match(lightSvg, /<style>\.a\{fill:#24292D\}<\/style>/);
+});
+
+test("imported SVG strips event handlers from a style opening tag without duplicating it", () => {
+  const decode = (uri: string) => decodeURIComponent(uri.replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const icon =
+    '<svg viewBox="0 0 24 24"><style onload="alert(1)">.a{fill:#000}</style><path class="a" d="M0 0h24v24H0z"/></svg>';
+  const output = decode(renderImportedKeycap(icon, "dark"));
+  assert.doesNotMatch(output, /onload|alert\(/i);
+  assert.equal(output.match(/<style\b/gi)?.length, 1);
+  assert.equal(output.match(/<\/style>/gi)?.length, 1);
+  assert.doesNotMatch(output, /<style><style/);
+  assert.match(output, /<style>\.a\{fill:#F2F2EE\}<\/style>/);
+});
+
 test("imported SVG recolors unquoted monochrome paint attributes", () => {
   const icon =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 2h20v20H2z" fill=#000 stroke=black/></svg>';

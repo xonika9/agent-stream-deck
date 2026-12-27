@@ -249,6 +249,7 @@ export function sanitizeSvgMarkup(markup: string): string {
       continue;
     }
     const opening = tag.startsWith("<!") ? tag : sanitizeTagAttributes(tag);
+    index = tagEnd + 1;
     if (name === "style" && !markupTagIsClosing(tag) && !markupTagIsSelfClosing(tag)) {
       const close = /<\s*\/\s*style\s*>/i.exec(markup.slice(index));
       if (!close) {
@@ -261,7 +262,6 @@ export function sanitizeSvgMarkup(markup: string): string {
       continue;
     }
     output += opening;
-    index = tagEnd + 1;
   }
   return output;
 }
