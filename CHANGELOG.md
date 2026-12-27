@@ -2,6 +2,21 @@
 
 Versions through `0.7.0.2` below are the historical upstream releases by Dazer. Starting with `1.0.0`, releases belong to the xonika9 fork and use its own plugin identity. Releases after `2.2.2` use calendar versions `YY.M.D.N` (UTC date, daily release number).
 
+## 26.12.27.1 - 2026-12-27
+
+### Highlights
+
+- **Smaller plugin bundle and lighter macOS watcher:** tree-shaking unused `@elgato/utils` option schemas removes `zod` from the plugin bundle, cutting the packaged `.streamDeckPlugin` archive by ~42% (~356 KB → ~205 KB). The macOS watcher now takes one `/bin/ps` snapshot per discovery iteration instead of two (−50% process spawns), and `LocalActivityIndex.acknowledgedCompletions` is bounded to 2,048 entries with LRU eviction.
+- **Hardened loopback, SSH, file-read, and lock boundaries:** Windows launchers (`Start-AgentDeck.ps1`, `Watch-AgentDeck.ps1`), Windows port scanning, and macOS launcher discovery now enforce explicit `--remote-debugging-address=127.0.0.1` and reject conflicting non-loopback addresses. macOS OpenCode local registrations verify port ownership via `lsof` before sending Basic credentials, SSH tunnel exit immediately aborts `verifyIdentity` and collection requests, unadmitted SSH profiles beyond the 17-connection cap no longer open tunnels, and backed-off SSH profiles no longer block healthy ones. T3 Code local/SSH config and lock reads use non-blocking bounded regular-file reads; `connect:t3` uses a kernel-backed `flock` lock (`O_EXLOCK`) held only around the critical section; and user-local SVG icons strip active content (`<script>`, `<foreignObject>`, inline `on*` handlers, and dangerous `href`/`xlink:href` schemes).
+- **Stream Deck controller, queue, and rendering fixes:** plugin startup bounds `getGlobalSettings()` to 2 seconds while still applying late responses; already-dispatched Codex Agent presses now send their matching release if the key disappears; dropped stale Micro/Joystick/Encoder presses keep suppressing their matching release until key-up; zero-percent progress rings no longer draw a round-cap dot; `host-toggle` light-theme status labels use accessible high-contrast colors; active OpenCode child sessions map to their root task; T3 SSH credential rejection clears cached quotas immediately; Codex sidebar transient races no longer poison the resolver cache for 15 seconds; empty titles fall back to available labels; stale bridge ports validate `/json/list` before adoption; and macOS launcher/script entrypoints resolve symlinks (`realpathSync`) so installer `self-test` preflights run reliably through `/var/...` temp paths.
+
+### Compatibility
+
+- Reinstall the macOS launcher (`start-agent-deck.sh install` from the new macOS archive) to pick up the single-`ps` watcher, stricter loopback address checks, and symlink-safe `self-test` preflight.
+- Property inspector pages now share `static/property-inspector/shared.css` and `shared.js` inside the plugin package; `scripts/prepare-release.ps1` has been removed (`npm run release:prepare` is cross-platform).
+- Profiles, saved settings, existing Codex / OpenCode / T3 Code connections, and plugin/action UUIDs (including legacy `rate-limit-reset`) are unchanged.
+- Automated checks (clean `npm ci`, lint, boundaries, typecheck, version check, unit/integration suite with two Windows-only skips, plugin validation, packaging, ZIP integrity tests, `SHA256SUMS.txt` verification, and release audit) passed on macOS in an isolated worktree. Live Stream Deck app, physical Stream Deck hardware, native Windows execution, and live remote SSH hosts were not tested for this release.
+
 ## 26.12.26.1 - 2026-12-26
 
 ### Fixes
