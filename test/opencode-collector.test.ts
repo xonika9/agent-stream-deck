@@ -1457,12 +1457,14 @@ test("cancels tunnel readiness when the owned tunnel exits early without authent
     processes: [sshProcesses(7301, 7302)[0]!, tunnel],
   });
   let probes = 0;
+  let probeSignal: AbortSignal | undefined;
   let probeStarted!: () => void;
   const probing = new Promise<void>((resolve) => {
     probeStarted = resolve;
   });
   setup.dependencies.waitForLoopbackPort = (_port, timeoutMs, signal) => {
     probes++;
+    probeSignal = signal;
     probeStarted();
     return pendingReadinessProbe(timeoutMs, signal, () => undefined);
   };
@@ -1473,7 +1475,8 @@ test("cancels tunnel readiness when the owned tunnel exits early without authent
     assert.equal(probes, 1);
     const refreshed = collector.refresh();
     resolveExit(255);
-    const snapshot = await beforeDeadline(refreshed, 5_000);
+    const snapshot = await beforeDeadline(refreshed, 2_500);
+    assert.equal(probeSignal?.aborted, true, "readiness probe settled through abort");
     assert.equal(snapshot.connections[0]?.health, "unavailable");
     assert.equal(setup.requests.length, 0, "no authentication after the tunnel exits");
     assert.equal(probes, 1, "no later readiness probe after settlement");
@@ -1508,6 +1511,7 @@ test("cancels a pending tunnel readiness probe when its environment retires", as
       processes: [sshProcesses(7311, 7312)[0]!, tunnel],
     });
     let probes = 0;
+    let probeSignal: AbortSignal | undefined;
     let probeStarted!: () => void;
     const probing = new Promise<void>((resolve) => {
       probeStarted = resolve;
@@ -1518,6 +1522,7 @@ test("cancels a pending tunnel readiness probe when its environment retires", as
     });
     setup.dependencies.waitForLoopbackPort = (_port, timeoutMs, signal) => {
       probes++;
+      probeSignal = signal;
       probeStarted();
       return pendingReadinessProbe(timeoutMs, signal, probeFinished);
     };
@@ -1533,7 +1538,8 @@ test("cancels a pending tunnel readiness probe when its environment retires", as
         files[SETTINGS]!.body = { "ssh.servers": [] };
         settled = collector.refresh();
       }
-      await beforeDeadline(Promise.all([settled, probeSettled]), 5_000);
+      await beforeDeadline(Promise.all([settled, probeSettled]), 2_500);
+      assert.equal(probeSignal?.aborted, true, mode);
       assert.equal(setup.requests.length, 0, mode);
       assert.equal(probes, 1, mode);
       assert.deepEqual(setup.terminated, [7312], mode);
@@ -1553,7 +1559,7 @@ test("waitForLoopbackPort releases its active probe and pending delay when abort
   const port = address.port;
   await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   const controller = new AbortController();
-  const waiting = waitForLoopbackPort(port, 5_000, controller.signal);
+  const waiting = waitForLoopbackPort(port, 30_000, controller.signal);
   controller.abort();
   assert.equal(await beforeDeadline(waiting, 5_000), false);
 });
