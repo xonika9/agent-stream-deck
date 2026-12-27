@@ -465,6 +465,59 @@ test("bundled plugin and actions contain rejected SDK connect, command, and aler
 
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 
+test("release plugin bundle drops unused @elgato/utils option schemas and zod", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-deck-bundle-zod-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const outfile = join(directory, "plugin.mjs");
+  const result = await build({
+    ...buildOptions("plugin", true),
+    entryPoints: [join(repositoryRoot, "src/plugin.ts")],
+    outfile,
+    metafile: true,
+  });
+  const inputs = Object.values(result.metafile!.outputs).flatMap((output) => Object.keys(output.inputs));
+  assert.ok(
+    inputs.some((path) => /@elgato\/utils\/dist\/lazy\.js$/.test(path)),
+    "used @elgato/utils modules must stay in the bundle",
+  );
+  assert.ok(!inputs.some((path) => /(?:^|\/)node_modules\/zod\//.test(path)), "unused zod inputs must be dropped");
+  assert.ok(
+    !inputs.some((path) => /@elgato\/utils\/dist\/lists\/option(?:-group)?\.js$/.test(path)),
+    "unused option schema inputs must be dropped",
+  );
+  const javascript = await readFile(outfile, "utf8");
+  assert.doesNotMatch(javascript, /zod/iu);
+  assert.ok(!javascript.includes("option-group"));
+  const map = JSON.parse(await readFile(`${outfile}.map`, "utf8")) as { sources: string[] };
+  assert.ok(map.sources.some((path) => /@elgato\/utils\/dist\/lazy\.js$/.test(path)));
+  assert.ok(!map.sources.some((path) => /(?:^|\/)zod\//.test(path)));
+  assert.ok(!map.sources.some((path) => /lists\/option(?:-group)?\.js$/.test(path)));
+});
+
+test("release plugin bundle retains @elgato/utils option schemas when imported", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-deck-bundle-option-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const outfile = join(directory, "option.mjs");
+  const result = await build({
+    ...buildOptions("plugin", true),
+    stdin: {
+      contents:
+        'import { Option } from "@elgato/utils";\nexport const parsed = Option.parse({ type: "option", label: "Label", value: "value" });\n',
+      loader: "ts",
+      resolveDir: repositoryRoot,
+    },
+    outfile,
+    metafile: true,
+  });
+  const inputs = Object.values(result.metafile!.outputs).flatMap((output) => Object.keys(output.inputs));
+  assert.ok(inputs.some((path) => /@elgato\/utils\/dist\/lists\/option\.js$/.test(path)));
+  assert.ok(inputs.some((path) => /(?:^|\/)node_modules\/zod\//.test(path)));
+  const { parsed } = (await import(pathToFileURL(outfile).href)) as {
+    parsed: { type: string; label: string; value: string };
+  };
+  assert.deepEqual(parsed, { type: "option", label: "Label", value: "value" });
+});
+
 const stubSdkSource = `
 const probe = { registrations: [] };
 globalThis.__codexDeckSdkProbe = probe;
