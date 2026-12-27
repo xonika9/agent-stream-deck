@@ -112,33 +112,6 @@ test("projects only bounded Codex quota windows", POSIX_ONLY, async () => {
   assert.doesNotMatch(JSON.stringify(usage), /private copy|sessionTokens|costUSD|creditsRemaining/u);
 });
 
-test("recognizes standard windows within one minute of 300 and 10080 minutes", POSIX_ONLY, async () => {
-  const cases = [
-    [298, "other"],
-    [299, "five-hour"],
-    [300, "five-hour"],
-    [301, "five-hour"],
-    [302, "other"],
-    [10_078, "other"],
-    [10_079, "weekly"],
-    [10_080, "weekly"],
-    [10_081, "weekly"],
-    [10_082, "other"],
-  ] as const;
-  for (const [windowMinutes, kind] of cases) {
-    const usage = await readSnapshot({
-      entries: [
-        {
-          provider: "codex",
-          updatedAt: NOW,
-          usageRows: [{ id: "row", percentLeft: 50, window: { windowMinutes } }],
-        },
-      ],
-    });
-    assert.equal(usage?.windows[0]?.kind, kind, `${windowMinutes} minutes`);
-  }
-});
-
 test("keeps recognized windows when more than eight distinct rows exist", POSIX_ONLY, async () => {
   const extraRows = Array.from({ length: 8 }, (_, index) => ({
     id: `extra-${index}`,

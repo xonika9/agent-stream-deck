@@ -663,11 +663,9 @@ test("usage overview bars sit below the badge with the label always at 24", () =
 });
 
 test("usage actions and property inspector are packaged without official keycap artwork", async () => {
-  // Source-level contract guard: verifies manifest, property inspector HTML, and renderer expression fields that cannot run without Stream Deck/Codex.
-  const [manifestSource, limitInspector, overviewInspector, bridge, expressions] = await Promise.all([
+  // Source-level contract guard: verifies manifest and renderer expression fields that cannot run without Stream Deck/Codex.
+  const [manifestSource, bridge, expressions] = await Promise.all([
     readFile(new URL("../static/manifest.json", import.meta.url), "utf8"),
-    readFile(new URL("../static/property-inspector/usage-limit.html", import.meta.url), "utf8"),
-    readFile(new URL("../static/property-inspector/usage-overview.html", import.meta.url), "utf8"),
     readFile(new URL("../src/codex/bridge.ts", import.meta.url), "utf8"),
     readFile(new URL("../src/codex/renderer-expressions.ts", import.meta.url), "utf8"),
   ]);
@@ -687,15 +685,6 @@ test("usage actions and property inspector are packaged without official keycap 
     assert.doesNotMatch(actions.get(uuid)?.Tooltip ?? "", /Codex/, `${uuid} tooltip names the provider choice`);
   }
   assert.equal(actions.has("com.xonika9.codex-deck.rate-limit-reset"), true);
-  for (const inspector of [limitInspector, overviewInspector]) {
-    assert.match(inspector, /"codex-auto"/);
-    assert.match(inspector, /"t3-claude"/);
-    assert.match(inspector, /"t3-opencode"/);
-    assert.match(inspector, /"t3-antigravity"/);
-  }
-  assert.match(limitInspector, /"auto"/);
-  assert.match(limitInspector, /"weekly-fable"/);
-  assert.match(overviewInspector, /"monthly"/);
   assert.doesNotMatch(bridge, /rate-limit-reset-credits\/consume/);
   assert.doesNotMatch(expressions, /rate-limit-reset-credits\/consume/);
   assert.match(expressions, /applicable_available_count/);

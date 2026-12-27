@@ -235,7 +235,8 @@ async function drain(): Promise<void> {
 }
 
 async function eventually(check: () => void): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt++) {
+  const deadline = performance.now() + 5_000;
+  for (let attempt = 0; attempt < 1_000 && performance.now() < deadline; attempt++) {
     try {
       return check();
     } catch {

@@ -1618,8 +1618,14 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
           ],
           { stdio: "ignore" },
         );
-        while (!(await exists(join(legacy, "t3code-connect.lock"))))
+        const lockDeadline = Date.now() + 15_000;
+        while (!(await exists(join(legacy, "t3code-connect.lock")))) {
+          if (connect.exitCode !== null) {
+            throw new Error(`fixture connect process exited with ${connect.exitCode}`);
+          }
+          if (Date.now() >= lockDeadline) throw new Error("fixture connect process did not create its lock");
           await new Promise((resolve) => setTimeout(resolve, 10));
+        }
       }
       const result = spawnSync(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
         env: { ...process.env, HOME: root, PREFLIGHT_FAIL: String(preflightFails), INSTALL_SCENARIO: scenario },

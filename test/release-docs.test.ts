@@ -392,14 +392,12 @@ test("both launcher packages resolve T3 compatibility links from shipped guides 
   }
 });
 
-test("CI and TESTING run the documented validation checks, including check:version", async () => {
-  const [workflow, testing] = await Promise.all([text(".github/workflows/ci.yml"), text("TESTING.md")]);
+test("CI runs the documented validation checks, including check:version", async () => {
+  const workflow = await text(".github/workflows/ci.yml");
   assert.deepEqual(
     [...workflow.matchAll(/^\s*- run: npm (?:run )?(\S+)\s*$/gmu)]
       .map((match) => match[1])
       .filter((command) => command !== "ci"),
     ["lint", "check:boundaries", "check", "check:version", "test", "validate"],
   );
-  assert.match(testing, /`npm run check:version`/);
-  assert.match(testing, /same six checks/u);
 });

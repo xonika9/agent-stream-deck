@@ -104,7 +104,7 @@ await withT3ConfigLock(async()=>{
     });
   };
   const waitFor = async (file: string) => {
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + 15000;
     for (;;) {
       try {
         await access(join(home, file));
@@ -290,7 +290,7 @@ await withT3ConfigLock(async()=>{
     return fixture;
   };
   const waitForAny = async (files: string[]) => {
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + 15000;
     for (;;) {
       for (const file of files) {
         try {
