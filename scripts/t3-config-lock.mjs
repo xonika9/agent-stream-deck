@@ -1,14 +1,53 @@
-import { randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
 import { constants, existsSync } from "node:fs";
-import { lstat, mkdir, open, rm } from "node:fs/promises";
+import { mkdir, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const LOCK_TIMEOUT_MS = 30000;
-const LOCK_RETRY_MS = 100;
 const LOCK_FILE_NAME = "t3code-connect.lock";
-const LOCK_FILE_LIMIT = 1024;
-const TOKEN_PATTERN = /^[0-9a-f]{32}$/u;
+const LOCK_HELPER = `import errno, fcntl, os, stat, sys, time
+path = sys.argv[1]
+expected_uid = int(sys.argv[2])
+pid = sys.argv[3]
+flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(path, flags, 0o600)
+except OSError as error:
+    if error.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO, errno.ENOTDIR):
+        os.write(2, b"unsafe\\n")
+        sys.exit(3)
+    raise
+try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid or (info.st_mode & 0o077) != 0:
+        os.write(2, b"unsafe\\n")
+        sys.exit(3)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                sys.exit(4)
+            time.sleep(0.025)
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, ('{"pid":' + pid + '}\\n').encode('ascii'))
+    os.write(1, b"LOCKED\\n")
+    try:
+        while os.read(0, 4096):
+            pass
+    except OSError:
+        pass
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        pass
+finally:
+    os.close(fd)
+`;
 
 // Mirrors agentDeckStateRoot("darwin") in src/runtime/paths.ts (plain Node script cannot import TS).
 export function t3StateRoot() {
@@ -18,196 +57,123 @@ export function t3StateRoot() {
   return !existsSync(target) && existsSync(legacy) ? legacy : target;
 }
 
-function isPrivateLockFile(info) {
-  return info.isFile() && info.uid === process.getuid() && (info.mode & 0o077) === 0 && info.size <= LOCK_FILE_LIMIT;
+function unsafeLockError() {
+  return new Error("Unsafe T3 connection lock");
 }
 
-function isSameFile(a, b) {
-  return a.dev === b.dev && a.ino === b.ino;
-}
-
-function newOwner() {
-  return { pid: process.pid, token: randomBytes(16).toString("hex") };
-}
-
-function parseOwner(raw) {
-  if (raw.length === 0) return { kind: "empty" };
-  if (Buffer.byteLength(raw) > LOCK_FILE_LIMIT) return { kind: "unsafe" };
-  let value;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return { kind: "unsafe" };
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { kind: "unsafe" };
-  if (!Number.isSafeInteger(value.pid) || value.pid <= 0 || value.pid > 0x7fffffff) return { kind: "unsafe" };
-  if (typeof value.token !== "string" || !TOKEN_PATTERN.test(value.token)) return { kind: "unsafe" };
-  return { kind: "owned", pid: value.pid, token: value.token };
-}
-
-async function readLockFile(path) {
-  let file;
-  try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if (error.code === "ENOENT") return { kind: "missing" };
-    return { kind: "unsafe" };
-  }
-  try {
-    const info = await file.stat();
-    if (!isPrivateLockFile(info)) return { kind: "unsafe" };
-    const raw = await readBounded(file, LOCK_FILE_LIMIT);
-    if (raw === undefined) return { kind: "unsafe" };
-    return { ...parseOwner(raw.toString("utf8")), info };
-  } catch {
-    return { kind: "unsafe" };
-  } finally {
-    await file.close().catch(() => {});
-  }
-}
-
-async function readBounded(file, limit) {
-  const buffer = Buffer.alloc(limit + 1);
-  let length = 0;
-  while (length <= limit) {
-    const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
-    if (bytesRead === 0) break;
-    length += bytesRead;
-  }
-  return length > limit ? undefined : buffer.subarray(0, length);
-}
-
-function ownerIsDead(pid) {
-  if (pid === process.pid) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return error?.code === "ESRCH";
-  }
-}
-
-async function removeIfUnchanged(path, info, token) {
-  let file;
-  try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
+async function stopHelper(child, immediate) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  child.stdin?.on("error", () => {});
+  if (immediate) {
+    child.kill("SIGTERM");
+  } else {
+    child.stdin?.end();
+    const timer = setTimeout(() => child.kill("SIGTERM"), 1000);
+    timer.unref?.();
+    await exited;
+    clearTimeout(timer);
     return;
   }
-  try {
-    const current = await file.stat();
-    if (!isSameFile(current, info) || !isPrivateLockFile(current)) return;
-    if (token !== undefined) {
-      const raw = await readBounded(file, LOCK_FILE_LIMIT);
-      if (raw === undefined) return;
-      const owner = parseOwner(raw.toString("utf8"));
-      if (owner.kind !== "owned" || owner.token !== token) return;
-    }
-  } catch {
-    return;
-  } finally {
-    await file.close().catch(() => {});
-  }
-  try {
-    const current = await lstat(path);
-    if (!current.isFile() || !isSameFile(current, info)) return;
-    await rm(path, { force: true });
-  } catch {}
+  await exited;
 }
 
-async function openReclaimGuard(guardPath) {
+async function acquireLock(path, timeoutMs) {
+  let handle;
   try {
-    return await open(
-      guardPath,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    handle = await open(
+      path,
+      constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
       0o600,
     );
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (error?.code === "ELOOP" || error?.code === "EISDIR" || error?.code === "ENXIO" || error?.code === "ENOTDIR") {
+      throw unsafeLockError();
+    }
+    throw error;
   }
-}
-
-async function reclaimDeadLock(path) {
-  const guardPath = `${path}.reclaim`;
-  const guard = await openReclaimGuard(guardPath);
-  if (!guard) return false;
-  const guardOwner = newOwner();
-  let guardInfo;
-  let guardWritten = false;
+  let child;
   try {
-    guardInfo = await guard.stat();
-    await guard.writeFile(JSON.stringify(guardOwner));
-    guardWritten = true;
-    const state = await readLockFile(path);
-    if (state.kind !== "owned" || !ownerIsDead(state.pid)) return false;
-    let file;
-    try {
-      file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    } catch {
-      return false;
-    }
-    try {
-      const info = await file.stat();
-      if (!isSameFile(info, state.info) || !isPrivateLockFile(info)) return false;
-      const raw = await readBounded(file, LOCK_FILE_LIMIT);
-      if (raw === undefined) return false;
-      const owner = parseOwner(raw.toString("utf8"));
-      if (owner.kind !== "owned" || owner.token !== state.token || owner.pid !== state.pid) return false;
-      if (!ownerIsDead(owner.pid)) return false;
-      const current = await lstat(path);
-      if (!current.isFile() || !isSameFile(current, info)) return false;
-      await rm(path, { force: true });
-      return true;
-    } catch {
-      return false;
-    } finally {
-      await file.close().catch(() => {});
-    }
-  } catch {
-    return false;
-  } finally {
-    await guard.close().catch(() => {});
-    if (guardInfo) await removeIfUnchanged(guardPath, guardInfo, guardWritten ? guardOwner.token : undefined);
+    const info = await handle.stat();
+    const uid = process.getuid();
+    if (!info.isFile() || info.uid !== uid || (info.mode & 0o077) !== 0) throw unsafeLockError();
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
   }
+  await handle.close().catch(() => {});
+  const uid = process.getuid();
+  try {
+    child = execFile(
+      "python3",
+      ["-c", LOCK_HELPER, path, String(uid), String(process.pid)],
+      { encoding: "utf8", maxBuffer: 64 * 1024 },
+      () => {},
+    );
+    child.stdin?.on("error", () => {});
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      child.once("spawn", () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      });
+      child.once("error", (error) => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      });
+    });
+  } catch (error) {
+    if (child) await stopHelper(child, true).catch(() => {});
+    throw error;
+  }
+
+  const outcome = await new Promise((resolve, reject) => {
+    let output = "";
+    let settled = false;
+    const finish = (value, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => finish("busy"), timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+      if (output.includes("LOCKED\n")) finish("locked");
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", () => {});
+    child.once("error", (error) => finish(undefined, error));
+    const handleExit = (code) => {
+      if (output.includes("LOCKED\n")) return;
+      if (code === 3) finish("unsafe");
+      else finish(undefined, new Error(`T3 connection lock helper failed${code === null ? "" : ` (${code})`}`));
+    };
+    child.once("exit", handleExit);
+    if (child.exitCode !== null || child.signalCode !== null) handleExit(child.exitCode);
+  });
+
+  if (outcome === "locked") return child;
+  await stopHelper(child, true).catch(() => {});
+  if (outcome === "busy") throw new Error("T3 connection is locked");
+  throw unsafeLockError();
 }
 
-export async function withT3ConfigLock(update) {
+export async function withT3ConfigLock(update, options = {}) {
   if (process.platform !== "darwin") throw new Error("T3 connection requires macOS");
+  const timeoutMs = options.timeoutMs ?? LOCK_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new RangeError("Invalid T3 connection lock timeout");
   const root = t3StateRoot();
   await mkdir(root, { recursive: true, mode: 0o700 });
   const path = join(root, LOCK_FILE_NAME);
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
-  let lock;
-  let owner;
-  let info;
-  while (!lock) {
-    try {
-      lock = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    } catch (error) {
-      if (error.code !== "EEXIST" || Date.now() >= deadline) throw new Error("T3 connection is locked");
-      const state = await readLockFile(path);
-      if (state.kind === "owned" && ownerIsDead(state.pid) && (await reclaimDeadLock(path))) continue;
-      if (Date.now() >= deadline) throw new Error("T3 connection is locked");
-      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
-      continue;
-    }
-    owner = newOwner();
-    try {
-      info = await lock.stat();
-      await lock.writeFile(JSON.stringify(owner));
-    } catch (error) {
-      await lock.close().catch(() => {});
-      if (info) await removeIfUnchanged(path, info);
-      throw error;
-    }
-  }
+  const child = await acquireLock(path, timeoutMs);
   try {
     return await update();
   } finally {
-    await lock.close().catch(() => {});
-    await removeIfUnchanged(path, info, owner.token);
-    // The launcher may have renamed CodexDeck to AgentDeck meanwhile, taking this lock file along.
-    const currentRoot = t3StateRoot();
-    if (currentRoot !== root) await removeIfUnchanged(join(currentRoot, LOCK_FILE_NAME), info, owner.token);
+    await stopHelper(child, false).catch(() => {});
   }
 }

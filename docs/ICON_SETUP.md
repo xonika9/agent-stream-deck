@@ -32,7 +32,9 @@ inside the icons directory and reads at most 256 KiB per file; path separators,
 parent references, symlinks, non-regular files, and oversized or growing files
 are rejected. If a file is unavailable or rejected, the key still receives a
 readable themed label instead of remaining blank. These checks restrict file
-access only and do not sanitize SVG contents.
+access only; before rendering, active SVG content (`<script>`,
+`<foreignObject>`, inline `on*` handlers, and dangerous `href`/`xlink:href`
+schemes) is stripped from the imported markup.
 
 ## Ask Codex to copy the existing files locally
 

@@ -4,6 +4,7 @@ import type { CodexHost, HostSessionPresence, MicroAgentCandidate, MicroSnapshot
 export type HostSnapshot = { host: CodexHost; snapshot: MicroSnapshot; observedAt: number };
 type ActivityRecord = { activityAt: number; signature: string; explicit: number | null; lastSeenAt: number };
 const SESSION_COMPLETION_FALLBACK_MS = 5 * 60_000;
+export const MAX_ACKNOWLEDGED_COMPLETIONS = 2_048;
 /** Ordered by priority: the first status present on any mirror wins. */
 const ATTENTION_PRIORITY = ["attention", "approval", "awaiting-approval", "awaiting-response", "error"] as const;
 
@@ -127,6 +128,24 @@ function emptyRoutedSlot(input: HostSnapshot, slot: MicroSnapshot["slots"][numbe
   return { ...slot, id, host: input.host, sourceSlot: slot.id, observedAt: input.observedAt };
 }
 
+function acknowledgeCompletion(completions: Map<string, number>, key: string, revision: number): void {
+  completions.delete(key);
+  completions.set(key, revision);
+  while (completions.size > MAX_ACKNOWLEDGED_COMPLETIONS) {
+    const oldest = completions.keys().next();
+    if (oldest.done) return;
+    completions.delete(oldest.value);
+  }
+}
+
+function readAcknowledgedCompletion(completions: Map<string, number>, key: string): number | undefined {
+  const revision = completions.get(key);
+  if (revision === undefined) return undefined;
+  completions.delete(key);
+  completions.set(key, revision);
+  return revision;
+}
+
 export function validTimestamp(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
@@ -189,12 +208,12 @@ function mergeMirrors(
   const completionKey = session ? `${owner.host.hostId}:${identity}` : identity;
   const strongestIsWorking = isWorkingStatus(strongest.status);
   if (sessionStatus === "complete" && completionRevision != null && activeLocally && !strongestIsWorking) {
-    acknowledgedCompletions.set(completionKey, completionRevision);
+    acknowledgeCompletion(acknowledgedCompletions, completionKey, completionRevision);
   }
   const completionAcknowledged =
     sessionStatus === "complete" &&
     completionRevision != null &&
-    acknowledgedCompletions.get(completionKey) === completionRevision;
+    readAcknowledgedCompletion(acknowledgedCompletions, completionKey) === completionRevision;
   const completionIsRecent =
     sessionStatus === "complete" &&
     session != null &&

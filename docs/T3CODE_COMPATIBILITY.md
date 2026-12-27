@@ -55,13 +55,12 @@ SSH with strict host-key checking, discovers the already-running T3 executable,
 issues a separate 10-year (`3650d`) `orchestration:read` bearer session through
 `t3 auth session issue`, and verifies its scope against `/api/auth/session` and
 the shell endpoint before saving.
-Both setup commands serialize configuration updates with a user-private lock, so
-concurrent connections cannot overwrite each other. Each new lock records its
-process ID and a random owner token; a lock whose owner process is proven dead
-is reclaimed safely. Legacy empty, symlinked, malformed, unprotected, or
-uncertainly live locks are never reclaimed automatically: confirm no setup
-command is running before removing the private `t3code-connect.lock` file and
-retrying. The connector preserves the local connection. Re-running for an already connected alias checks
+Both setup commands serialize configuration updates with a user-private
+`t3code-connect.lock`, a permanent current-user-owned mode-`0600` regular file
+guarded by a kernel-backed advisory `flock`, so concurrent connections cannot
+overwrite each other. The OS releases the lock automatically on process exit,
+and the connector never deletes or reclaims the permanent file. Overflowing or
+unsafe lock file conditions fail closed with an actionable error. The connector preserves the local connection. Re-running for an already connected alias checks
 and reuses that session. To replace an older 30-day or revoked session in place,
 run `npm run connect:t3:ssh -- --replace <ssh-alias>`. Up to eight remote connections are supported.
 

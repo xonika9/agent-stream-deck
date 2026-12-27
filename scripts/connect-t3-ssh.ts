@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { agentDeckStateRoot } from "../src/runtime/paths.js";
 import { readT3Config, writeT3Config } from "./t3-config-file.mjs";
 import { withT3ConfigLock } from "./t3-config-lock.mjs";
+import { MAX_SAVED_CONNECTIONS } from "./t3-validation.mjs";
 import { t3SshRequest, validateSshConnection, validateSshHost } from "#t3code";
 
 function parseArgs(argv: string[]): { host: string; replace: boolean } {
@@ -16,7 +17,7 @@ type SshConnection = ReturnType<typeof validateSshConnection>;
 async function readSaved(root: string, host: string) {
   const config = await readT3Config(join(root, "t3code.json"));
   const saved = config.sshConnections ?? [];
-  if (!Array.isArray(saved) || saved.length > 8) throw new Error("Invalid saved connections");
+  if (!Array.isArray(saved) || saved.length > MAX_SAVED_CONNECTIONS) throw new Error("Invalid saved connections");
   let targetEntryInvalid = false;
   const connections = saved.flatMap((entry) => {
     try {
@@ -34,7 +35,7 @@ function withConnection(connections: SshConnection[], paired: SshConnection): Ss
   if (connections.some((item, index) => index !== existingIndex && item.environmentId === paired.environmentId))
     throw new Error("Duplicate environment");
   if (existingIndex < 0) {
-    if (connections.length >= 8) throw new Error("Connection limit");
+    if (connections.length >= MAX_SAVED_CONNECTIONS) throw new Error("Connection limit");
     return [...connections, paired];
   }
   return connections.map((item, index) => (index === existingIndex ? paired : item));
@@ -54,7 +55,7 @@ async function connect() {
   if (existing && !replace) {
     await t3SshRequest(host, existing, new AbortController().signal);
   } else {
-    if (!existing && saved.connections.length >= 8) throw new Error("Connection limit");
+    if (!existing && saved.connections.length >= MAX_SAVED_CONNECTIONS) throw new Error("Connection limit");
     const reply = await t3SshRequest(host, { pair: true }, new AbortController().signal);
     paired = validateSshConnection({ ...(reply as object), host });
   }

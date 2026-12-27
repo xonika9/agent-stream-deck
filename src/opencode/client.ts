@@ -1,3 +1,4 @@
+import { readBoundedResponseBody } from "../runtime/http.js";
 import type { Connection, OpenCodeCollectorDependencies } from "./contracts.js";
 import { RESPONSE_LIMIT, FETCH_TIMEOUT_MS, IDENTITY_PATHS } from "./limits.js";
 import { isRecord } from "./validation.js";
@@ -105,37 +106,11 @@ export class AuthenticatedOpenCodeClient {
         redirect: "error",
         signal,
       });
-      return { status: response.status, body: await readBoundedBody(response, maximumBytes) };
+      const body = await readBoundedResponseBody(response, maximumBytes, { tooLargeMessage: "response-size" });
+      return { status: response.status, body: body ?? "" };
     } finally {
       clearTimeout(timeout);
       this.abortControllers.delete(controller);
     }
   }
-}
-
-async function readBoundedBody(response: Response, maximumBytes: number): Promise<string> {
-  const length = response.headers.get("content-length");
-  if (length !== null && (!/^\d+$/u.test(length) || Number(length) > maximumBytes)) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error("response-size");
-  }
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      total += next.value.byteLength;
-      if (total > maximumBytes) throw new Error("response-size");
-      chunks.push(next.value);
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => undefined);
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, total).toString("utf8");
 }

@@ -68,6 +68,12 @@ test("release audit accepts explicit clean roots and rejects private state", asy
     assert.match(privateResult.stderr, /private runtime state must not be packaged/);
 
     await rm(join(clean, "watcher-ready.json"));
+    await mkdir(join(clean, "static", "property-inspector"), { recursive: true });
+    await writeFile(join(clean, "static", "property-inspector", "shared.css"), "body { color: #fff; }\n", "utf8");
+    await writeFile(join(clean, "static", "property-inspector", "shared.js"), "window.shared = {};\n", "utf8");
+    const inspectorResult = spawnSync(process.execPath, [auditScript, clean], { encoding: "utf8" });
+    assert.equal(inspectorResult.status, 0, inspectorResult.stderr);
+
     await writeFile(join(clean, "._manifest.json"), "local metadata\n", "utf8");
     const metadataResult = spawnSync(process.execPath, [auditScript, clean], { encoding: "utf8" });
     assert.equal(metadataResult.status, 1);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LocalActivityIndex, visualStatusFromMicro } from "#agents";
+import { LocalActivityIndex, MAX_ACKNOWLEDGED_COMPLETIONS, visualStatusFromMicro } from "#agents";
 import { createMicroSnapshot, host } from "./support/micro-snapshot.js";
 
 const snapshot = createMicroSnapshot();
@@ -186,4 +186,90 @@ test("local catalog acknowledgement retains the viewed revision and admits a lat
   input.snapshot.slots[1]!.status = "idle";
   input.observedAt = 1_900 + 5 * 60_000 + 1;
   assert.equal(status(), "idle", "old session completion cannot resurrect a native idle slot");
+});
+
+function completionInput() {
+  const input = { host, snapshot: structuredClone(snapshot), observedAt: 2_000 };
+  input.snapshot.slots.forEach((slot) => {
+    slot.selected = false;
+    slot.status = "idle";
+  });
+  input.snapshot.activeCatalog = {
+    complete: true,
+    candidates: [
+      {
+        threadKey: "",
+        conversationId: "",
+        title: "Completion",
+        status: "idle",
+        selected: false,
+        catalogIndex: 0,
+      },
+    ],
+  };
+  input.snapshot.hostSessions = [{ threadId: "", activityAt: 1_900, status: "complete", completionRevision: 1 }];
+  return input;
+}
+
+function completionIdentity(index: number): string {
+  return `00000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`;
+}
+
+function mergeCompletion(
+  index: LocalActivityIndex,
+  input: ReturnType<typeof completionInput>,
+  identity: string,
+  selected: boolean,
+  revision = 1,
+): string | undefined {
+  const candidate = input.snapshot.activeCatalog!.candidates[0]!;
+  const session = input.snapshot.hostSessions![0]!;
+  candidate.threadKey = `local:${identity}`;
+  candidate.conversationId = identity;
+  candidate.selected = selected;
+  session.threadId = identity;
+  session.completionRevision = revision;
+  return index.mergeActiveCatalog(input, input.observedAt).find((slot) => slot.conversationId === identity)?.status;
+}
+
+test("acknowledged completions are bounded and evict the oldest identities", () => {
+  const input = completionInput();
+  const index = new LocalActivityIndex();
+  const total = MAX_ACKNOWLEDGED_COMPLETIONS + 3;
+  for (let id = 0; id < total; id++) {
+    assert.equal(mergeCompletion(index, input, completionIdentity(id), true), "idle");
+  }
+  for (let id = 0; id < 3; id++) {
+    assert.equal(mergeCompletion(index, input, completionIdentity(id), false), "complete");
+  }
+  for (let id = 3; id < total; id++) {
+    assert.equal(mergeCompletion(index, input, completionIdentity(id), false), "idle");
+  }
+});
+
+test("touching or updating an acknowledged completion keeps it through eviction", () => {
+  const input = completionInput();
+  const touched = new LocalActivityIndex();
+  const touchedFirst = completionIdentity(0);
+  const touchedSecond = completionIdentity(1);
+  assert.equal(mergeCompletion(touched, input, touchedFirst, true), "idle");
+  assert.equal(mergeCompletion(touched, input, touchedSecond, true), "idle");
+  assert.equal(mergeCompletion(touched, input, touchedFirst, false), "idle");
+  for (let id = 2; id <= MAX_ACKNOWLEDGED_COMPLETIONS; id++) {
+    assert.equal(mergeCompletion(touched, input, completionIdentity(id), true), "idle");
+  }
+  assert.equal(mergeCompletion(touched, input, touchedFirst, false), "idle");
+  assert.equal(mergeCompletion(touched, input, touchedSecond, false), "complete");
+
+  const updated = new LocalActivityIndex();
+  const updatedFirst = completionIdentity(0);
+  const updatedSecond = completionIdentity(1);
+  assert.equal(mergeCompletion(updated, input, updatedFirst, true, 1), "idle");
+  assert.equal(mergeCompletion(updated, input, updatedSecond, true, 1), "idle");
+  assert.equal(mergeCompletion(updated, input, updatedFirst, true, 2), "idle");
+  for (let id = 2; id <= MAX_ACKNOWLEDGED_COMPLETIONS; id++) {
+    assert.equal(mergeCompletion(updated, input, completionIdentity(id), true), "idle");
+  }
+  assert.equal(mergeCompletion(updated, input, updatedFirst, false, 2), "idle");
+  assert.equal(mergeCompletion(updated, input, updatedSecond, false, 1), "complete");
 });

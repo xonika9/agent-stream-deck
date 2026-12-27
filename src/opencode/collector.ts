@@ -45,6 +45,7 @@ import {
   reserveLoopbackPort,
   waitForLoopbackPort,
   verifyLoopbackListenerPid,
+  verifyLoopbackPortOwner,
   terminateProcessGroup,
   sshTunnelArgs,
   reapOrphanedTunnels,
@@ -54,10 +55,11 @@ import { mapConcurrent, unavailable } from "./collection-utils.js";
 
 export interface OpenCodeCollectorDependencies extends BaseDependencies {
   verifyTunnelListener?(pid: number, port: number, signal: AbortSignal): Promise<boolean>;
+  verifyLocalPortOwner?(port: number, uid: number | undefined, signal?: AbortSignal): Promise<boolean>;
 }
 
 type ResolvedDependencies = OpenCodeCollectorDependencies &
-  Required<Pick<OpenCodeCollectorDependencies, "verifyTunnelListener">>;
+  Required<Pick<OpenCodeCollectorDependencies, "verifyTunnelListener" | "verifyLocalPortOwner">>;
 
 const SSH_RETRY_BASE_MS = 5_000;
 const SSH_RETRY_MAX_MS = 300_000;
@@ -103,6 +105,7 @@ function defaultDependencies(): ResolvedDependencies {
     reserveLoopbackPort,
     waitForLoopbackPort,
     verifyTunnelListener: verifyLoopbackListenerPid,
+    verifyLocalPortOwner: verifyLoopbackPortOwner,
     terminateProcessGroup,
     reapOrphanedTunnels,
   };
@@ -158,12 +161,14 @@ export class OpenCodeCollector {
 
   private async poll(): Promise<Promise<void>[]> {
     const generation = this.generation;
-    const schedule = async (discovery: Promise<Environment[]>) => {
+    const schedule = async (discovery: Promise<Environment[]>, prerequisite?: Promise<unknown>) => {
       const environments = await discovery;
+      if (prerequisite) await prerequisite.catch(() => undefined);
       if (!this.running || generation !== this.generation) return [];
       return environments.map((environment) => this.schedule(environment));
     };
-    const work = await Promise.all([schedule(this.reconcileLocal()), schedule(this.reconcileSsh())]);
+    const local = this.reconcileLocal();
+    const work = await Promise.all([schedule(local), schedule(this.reconcileSsh(), local)]);
     if (
       this.running &&
       generation === this.generation &&
@@ -209,6 +214,10 @@ export class OpenCodeCollector {
     )
       return false;
     try {
+      if (environment.local) {
+        const { port } = loopbackAddress(connection.endpoint);
+        if (!(await this.deps.verifyLocalPortOwner(port, this.deps.currentUid))) return false;
+      }
       return await environment.client.markViewed(connection, sessionId, binding.idleAt);
     } catch {
       return false;
@@ -249,6 +258,17 @@ export class OpenCodeCollector {
       0,
       MAX_CONNECTIONS,
     );
+  }
+
+  private canStartSsh(environment: Environment): boolean {
+    const admitted = this.admitted();
+    if (admitted.length >= MAX_CONNECTIONS) return false;
+    let connecting = 0;
+    for (const candidate of this.remote.values()) {
+      if (candidate === environment || candidate.connection || !candidate.pending) continue;
+      connecting++;
+    }
+    return admitted.length + connecting < MAX_CONNECTIONS;
   }
 
   private notify(): void {
@@ -447,10 +467,13 @@ export class OpenCodeCollector {
     const pending = (async () => {
       if (!environment.connection && environment.server) {
         if (this.deps.now() < environment.nextSshAttemptAt) return;
+        if (!this.canStartSsh(environment)) return;
         await this.enqueue(environment, true, async () => {
+          if (!this.canStartSsh(environment)) return;
           try {
             const connection = await this.openSsh(environment.server!, environment.connectionId, environment);
-            if (!this.active(environment)) {
+            if (!connection) return;
+            if (!this.active(environment) || !this.canStartSsh(environment)) {
               if (connection.tunnel) await this.terminateChild(connection.tunnel);
               return;
             }
@@ -566,7 +589,12 @@ export class OpenCodeCollector {
     return [...new Map(connections.map((connection) => [connection.connectionId, connection])).values()];
   }
 
-  private async openSsh(server: SshServer, connectionId: string, environment: Environment): Promise<Connection> {
+  private async openSsh(
+    server: SshServer,
+    connectionId: string,
+    environment: Environment,
+  ): Promise<Connection | undefined> {
+    if (!this.canStartSsh(environment)) return;
     const target = parseSshTarget(server.target);
     const common = sshCommonArgs(target.args);
     const discovery = await this.deps.spawn(SSH_EXECUTABLE, [...common, target.host, "sh -l -s"], {
@@ -611,6 +639,7 @@ export class OpenCodeCollector {
     if (!this.active(environment)) throw new Error("stopped");
     const registration = parseRemoteRegistration(output);
     if (!registration) throw new Error("ssh-registration");
+    if (!this.canStartSsh(environment)) return;
     const remote = loopbackAddress(registration.url, true);
     const localPort = await this.deps.reserveLoopbackPort();
     const forward = `127.0.0.1:${localPort}:${remote.host}:${remote.port}`;
@@ -635,6 +664,10 @@ export class OpenCodeCollector {
       if (!(await this.deps.verifyTunnelListener(tunnel.pid, localPort, readiness.signal)))
         throw new Error("ssh-tunnel-listener-mismatch");
       if (readiness.signal.aborted || !this.active(environment)) throw new Error("stopped");
+      if (!this.canStartSsh(environment)) {
+        await this.terminateChild(tunnel);
+        return;
+      }
       const endpoint = `http://127.0.0.1:${localPort}`;
       const connection: Connection = {
         connectionId,
@@ -664,6 +697,11 @@ export class OpenCodeCollector {
     const controller = new AbortController();
     const signal = tunnelSignal ? AbortSignal.any([controller.signal, tunnelSignal]) : controller.signal;
     if (signal.aborted) throw new Error("aborted");
+    if (!connection.tunnel) {
+      const { port } = loopbackAddress(connection.endpoint);
+      if (!(await this.deps.verifyLocalPortOwner(port, this.deps.currentUid, signal)))
+        throw new Error("local-listener-owner");
+    }
     if (!(await client.verifyIdentity(connection, signal))) return;
     const requests = [
       client.fetchJson(connection, "/api/session/active", undefined, signal),

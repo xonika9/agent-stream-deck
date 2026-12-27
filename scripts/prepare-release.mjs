@@ -12,22 +12,11 @@ import {
   releaseVersionForPackage,
 } from "./release-version.mjs";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const outputsRoot = join(root, "outputs");
-const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-function run(command, args, options = {}) {
-  execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
-}
-
-// Node refuses to spawn .cmd files on Windows without a shell.
-function runNpm(args) {
-  run(npm, args, { shell: process.platform === "win32" });
-}
-
-function parseArguments(argv) {
+export function parseArguments(argv, env = process.env) {
   const options = {
-    version: process.env.CODEX_DECK_RELEASE_VERSION?.trim() || null,
+    version: env.CODEX_DECK_RELEASE_VERSION?.trim() || null,
     macArchive: null,
     nextVersion: false,
   };
@@ -56,9 +45,9 @@ function assertReleaseVersion(version) {
   }
 }
 
-function packageWindowsLauncher(outputPath) {
+function packageWindowsLauncher(outputPath, { root, platform, run }) {
   const source = join(root, "release", "agent-deck-launcher");
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     run("powershell", [
       "-NoProfile",
       "-ExecutionPolicy",
@@ -75,8 +64,8 @@ function packageWindowsLauncher(outputPath) {
   run("zip", ["-q", "-r", "-X", outputPath, basename(source)], { cwd: dirname(source) });
 }
 
-async function packageMacLauncher(outputPath) {
-  if (process.platform !== "darwin") return false;
+async function packageMacLauncher(outputPath, { root, platform, run }) {
+  if (platform !== "darwin") return false;
   run("zsh", [join(root, "scripts", "package-macos-release.sh"), outputPath]);
   return true;
 }
@@ -237,14 +226,29 @@ export async function validateReleaseVersions(releaseRoot, requestedVersion = nu
   return version;
 }
 
-async function main() {
-  const options = parseArguments(process.argv.slice(2));
+export async function runPrepareRelease({
+  argv = process.argv.slice(2),
+  env = process.env,
+  platform = process.platform,
+  root = defaultRoot,
+  outputsRoot = join(root, "outputs"),
+  run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options }),
+  capture = (command, args, options = {}) => execFileSync(command, args, { cwd: root, encoding: "utf8", ...options }),
+  stage = stageReleaseDirectory,
+  log = console.log,
+  warn = console.warn,
+} = {}) {
+  const options = parseArguments(argv, env);
   if (options.nextVersion) {
-    const tags = execFileSync("git", ["tag", "--list", "v[0-9]*"], { cwd: root, encoding: "utf8" });
-    console.log(nextReleaseVersion(tags.split("\n").filter(Boolean)));
-    return;
+    const tags = capture("git", ["tag", "--list", "v[0-9]*"]);
+    const version = nextReleaseVersion(tags.split("\n").filter(Boolean));
+    log(version);
+    return { kind: "next-version", version };
   }
   const version = await validateReleaseVersions(root, options.version);
+  const npm = platform === "win32" ? "npm.cmd" : "npm";
+  // Node refuses to spawn .cmd files on Windows without a shell.
+  const runNpm = (args) => run(npm, args, { shell: platform === "win32" });
 
   runNpm(["run", "lint"]);
   runNpm(["run", "check:boundaries"]);
@@ -258,20 +262,22 @@ async function main() {
 
   const manifest = JSON.parse(await readFile(join(root, "static", "manifest.json"), "utf8"));
   const pluginName = `${manifest.UUID}.streamDeckPlugin`;
-  await stageReleaseDirectory({
+  await stage({
     destination: output,
     pluginSource: join(root, pluginName),
     pluginName,
     windowsArchiveName: `agent-deck-launcher-windows-v${version}.zip`,
     macArchiveName: `agent-deck-launcher-macos-v${version}.zip`,
     suppliedMacArchive: options.macArchive,
-    packageWindows: packageWindowsLauncher,
-    packageMac: packageMacLauncher,
+    packageWindows: (outputPath) => packageWindowsLauncher(outputPath, { root, platform, run }),
+    packageMac: (outputPath) => packageMacLauncher(outputPath, { root, platform, run }),
+    warn,
   });
-  console.log(`Release candidate prepared at: ${output}`);
+  log(`Release candidate prepared at: ${output}`);
+  return { kind: "release", version, output };
 }
 
 const invokedAsScript =
   process.argv[1] !== undefined &&
   realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
-if (invokedAsScript) await main();
+if (invokedAsScript) await runPrepareRelease();

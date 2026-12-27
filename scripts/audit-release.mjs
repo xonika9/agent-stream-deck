@@ -58,6 +58,7 @@ const forbiddenText = [
 const textExtensions = new Set([
   ".cmd",
   ".command",
+  ".css",
   ".html",
   ".js",
   ".json",

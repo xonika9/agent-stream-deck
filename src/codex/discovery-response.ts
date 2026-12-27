@@ -1,46 +1,26 @@
+import {
+  cancelResponseBody,
+  readBoundedResponseBody,
+  responseSizeAllowed as responseSizeWithinLimit,
+} from "../runtime/http.js";
+
 export const DISCOVERY_RESPONSE_LIMIT_BYTES = 1024 * 1024;
 
-export function responseSizeAllowed(response: Response, maximumBytes = DISCOVERY_RESPONSE_LIMIT_BYTES): boolean {
-  const length = response.headers.get("content-length");
-  return length === null || (/^\d+$/u.test(length) && Number(length) <= maximumBytes);
-}
+export { cancelResponseBody };
 
-export async function cancelResponseBody(response: Response): Promise<void> {
-  try {
-    await response.body?.cancel();
-  } catch {
-    /* The body may already be closed or locked by a previous reader. */
-  }
+export function responseSizeAllowed(response: Response, maximumBytes = DISCOVERY_RESPONSE_LIMIT_BYTES): boolean {
+  return responseSizeWithinLimit(response, maximumBytes);
 }
 
 export async function readBoundedJson<T>(
   response: Response,
   maximumBytes = DISCOVERY_RESPONSE_LIMIT_BYTES,
 ): Promise<T> {
-  if (!responseSizeAllowed(response, maximumBytes)) {
-    await cancelResponseBody(response);
-    throw new Error("Discovery response is too large.");
-  }
-  const body = response.body;
-  if (!body) return JSON.parse("") as T;
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      total += next.value.byteLength;
-      if (total > maximumBytes) throw new Error("Discovery response is too large.");
-      chunks.push(next.value);
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => undefined);
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
-  return JSON.parse(Buffer.concat(chunks, total).toString("utf8")) as T;
+  const body = await readBoundedResponseBody(response, maximumBytes, {
+    tooLargeMessage: "Discovery response is too large.",
+  });
+  if (body === null) return JSON.parse("") as T;
+  return JSON.parse(body) as T;
 }
 
 export function validateDebuggerSocketUrl(value: string, port: number): string {

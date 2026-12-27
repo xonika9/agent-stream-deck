@@ -8,7 +8,8 @@ public `#codex`, `#opencode`, `#t3code`, `#agents`, `#stream-deck`, and `#usage`
 `agents` owns pure task types, identity, selection, and queue rules; the task
 sources do not import each other. OpenCode separates protected discovery, SSH,
 authenticated requests, external session data, and process-local revision state.
-Only shared state paths and local host identity remain under `src/runtime`.
+Only shared state paths, local host identity, and the shared bounded HTTP body
+reader (`src/runtime/http.ts`) remain under `src/runtime`.
 The launcher imports the SDK-free Codex entry. Its Windows runtime bundles
 internal code while retaining the explicitly allowlisted `ws` dependency.
 
@@ -106,8 +107,9 @@ connections, with at most three collections and two SSH discoveries in flight.
 One collection place prefers a waiting local job; the other places use FIFO.
 Remote jobs can borrow all three places when no local job is waiting, and an
 already running job is not preempted. Failed SSH discovery diagnostics may
-remain outside the admitted 17. A single request timeout does not bound the
-duration of a complete collection or its admission wait.
+remain outside the admitted 17. Unadmitted remote connections beyond the
+17-connection cap do not open SSH tunnels. A single request timeout does not
+bound the duration of a complete collection or its admission wait.
 
 The controller's existing 1200-ms clock independently triggers Codex, local
 quota and T3 work. T3 owns configuration reconciliation and a non-overlapping
@@ -206,10 +208,12 @@ owning host. Pinned and unpinned tasks share the full catalog in this view.
 A missing projected task renders as a black no-op key while the relevant host is
 healthy. Connecting, degraded, and offline states continue through the normal
 diagnostic rendering path. Completion freshness remains bounded by the existing
-upstream structural-event window and acknowledgement behavior: the projection
-adds no task database, durable queue, or restart persistence.
+upstream structural-event window and acknowledgement behavior:
+`LocalActivityIndex.acknowledgedCompletions` is bounded to 2,048 entries with
+LRU eviction, and the projection adds no task database, durable queue, or
+restart persistence.
 
-Local snapshot activity, exact task identity, and timestamps live in `src/agents/local-state.ts`, independently of network transport. Only a trusted local rollout owner contributes the atomic `workStartedAt` / `workStartRevision` pair; temporary task aliases do not borrow it. Agent key-down saves the exact assignment or empty position by action context. Queue changes and duplicate instances of the same slot cannot change the corresponding release. Repeated downs before the matching release keep the first press and enqueue no duplicate; a later down after release captures the assignment current at that key-down. Press and release are serialized per action context, so a delayed native refresh cannot send release first; other buttons remain independent. Disappearance cancels that context's pending work. Reasoning holds also keep their own context and generation, retaining the initial 500 ms and subsequent 300 ms repeat intervals.
+Local snapshot activity, exact task identity, and timestamps live in `src/agents/local-state.ts`, independently of network transport. Only a trusted local rollout owner contributes the atomic `workStartedAt` / `workStartRevision` pair; temporary task aliases do not borrow it. Agent key-down saves the exact assignment or empty position by action context. Queue changes and duplicate instances of the same slot cannot change the corresponding release. Repeated downs before the matching release keep the first press and enqueue no duplicate; a later down after release captures the assignment current at that key-down. Press and release are serialized per action context, so a delayed native refresh cannot send release first; other buttons remain independent. Disappearance cancels any pending or unsent press, while an already-dispatched native Codex press still sends its matching release (`act: 0`). Reasoning holds also keep their own context and generation, retaining the initial 500 ms and subsequent 300 ms repeat intervals.
 
 
 Usage data remains local and account-scoped. On macOS, quota windows come from the newest valid CodexBar `widget-snapshot.json` Codex entry and expire after five minutes; when no fresh entry exists, the automatic Codex source falls back to windows from the already-attached local Codex bridge without starting the app, while the pinned CodexBar and app sources show no windows instead. Reset-credit counters may still be overlaid from the bridge. When local health explicitly reports `codex-not-running`, stale bridge windows and reset-credit values are excluded while fresh CodexBar windows and the renderer theme remain; a recovered bridge restores them. The `#t3code` usage reader polls `server.getConfig` over the local loopback WebSocket at most once a minute and only while a usage key selects a T3 source; it keeps the last good snapshot for five minutes on timeouts or unrecognized responses, then shows no windows. Stopping the controller aborts a pending ticket fetch, socket, or SSH request and discards late health, log, and snapshot updates from the retired generation. The same poll asks each saved T3 SSH environment for its account limits and uses them for providers the local server reports without windows, or for all providers when the local server is unreachable. Windows retains the local renderer-owned usage query, and any saved T3 source resolves to the automatic Codex source there. Window identity is derived from duration rather than primary/secondary ordering, with the Claude Fable weekly window kept separate from the plain weekly window. Antigravity reports a 5-hour and a weekly window per model family; the reader maps the Gemini windows (`gemini-*`, excluding the Argon and Carbon families) to the plain 5-hour and weekly kinds and the shared Claude & GPT windows (`3p-*`) to separate kinds, keeping the most used window if several share a kind. A missing 5-hour window is unavailable, and Automatic mode falls back to weekly. Usage controls display and fill the consumed percentage while retaining warning colors derived from remaining capacity. Without a renderer theme, usage controls use the same light fallback as OpenCode Agent keys.

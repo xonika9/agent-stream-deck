@@ -1,6 +1,7 @@
 import WebSocket from "ws";
 import type { HostHealth, T3UsageSource, UsageSnapshot, UsageWindow, UsageWindowKind } from "#agents";
 import { clampPercent, usageWindowKind } from "#usage";
+import { readBoundedResponseBody } from "../runtime/http.js";
 import {
   defaultT3ConfigPath,
   type LocalConnection,
@@ -276,7 +277,12 @@ export class T3UsageReader {
     if (!response.ok) throw new Error("Ticket request failed");
     let body: unknown;
     try {
-      body = await readBoundedJson(response, MAX_TICKET_BYTES);
+      const text = await readBoundedResponseBody(response, MAX_TICKET_BYTES, {
+        checkContentLength: false,
+        tooLargeMessage: "Ticket response too large",
+      });
+      if (text === null) throw new Error("Empty ticket response");
+      body = JSON.parse(text);
     } catch (error) {
       if (isTimeout(error)) throw timeoutError();
       throw new Error("Ticket request failed");
@@ -414,28 +420,6 @@ export class T3UsageReader {
 
 class T3UsageCredentialError extends Error {
   override name = "T3UsageCredentialError";
-}
-
-async function readBoundedJson(response: Response, limit: number): Promise<unknown> {
-  if (!response.body) throw new Error("Empty ticket response");
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > limit) throw new Error("Ticket response too large");
-      chunks.push(value);
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => {});
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
-  return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
 }
 
 function timeoutError(): Error {

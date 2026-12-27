@@ -23,7 +23,10 @@ function fakeSelect(): FakeSelect {
 }
 
 async function loadInspector(page: string, ids: string[]) {
-  const html = await readFile(new URL(`../static/property-inspector/${page}`, import.meta.url), "utf8");
+  const [html, sharedScript] = await Promise.all([
+    readFile(new URL(`../static/property-inspector/${page}`, import.meta.url), "utf8"),
+    readFile(new URL("../static/property-inspector/shared.js", import.meta.url), "utf8"),
+  ]);
   const script = html.match(/<script>([\s\S]*)<\/script>/)?.[1];
   assert.ok(script, `${page} inspector script`);
   const elements = new Map<string, FakeSelect>();
@@ -63,11 +66,13 @@ async function loadInspector(page: string, ids: string[]) {
       actionInfo: string,
     ) => void;
   } = {};
-  runInNewContext(script, {
+  const context = {
     window,
     WebSocket: FakeWebSocket,
     document: { getElementById: (id: string) => elements.get(id) ?? null },
-  });
+  };
+  runInNewContext(sharedScript, context);
+  runInNewContext(script, context);
   const element = (id: string): FakeSelect => elements.get(id)!;
   const connect = (settings: Record<string, unknown> = {}, platform = "mac"): FakeWebSocket => {
     window.connectElgatoStreamDeckSocket?.(

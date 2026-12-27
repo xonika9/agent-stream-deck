@@ -25,7 +25,10 @@ const INSPECTOR_IDS = [
 ] as const;
 
 async function loadInspector() {
-  const html = await readFile(new URL("../static/property-inspector/agent.html", import.meta.url), "utf8");
+  const [html, sharedScript] = await Promise.all([
+    readFile(new URL("../static/property-inspector/agent.html", import.meta.url), "utf8"),
+    readFile(new URL("../static/property-inspector/shared.js", import.meta.url), "utf8"),
+  ]);
   const script = html.match(/<script>([\s\S]*)<\/script>/)?.[1];
   assert.ok(script, "agent inspector script");
   const elements = new Map<string, FakeElement>();
@@ -68,11 +71,13 @@ async function loadInspector() {
   const window: {
     connectElgatoStreamDeckSocket?: (port: number, uuid: string, registerEvent: string, info?: unknown) => void;
   } = {};
-  runInNewContext(script, {
+  const context = {
     window,
     WebSocket: FakeWebSocket,
     document: { getElementById: (id: string) => elements.get(id) ?? null },
-  });
+  };
+  runInNewContext(sharedScript, context);
+  runInNewContext(script, context);
   const element = (id: (typeof INSPECTOR_IDS)[number]): FakeElement => elements.get(id)!;
   const connect = (info?: unknown): FakeWebSocket => {
     window.connectElgatoStreamDeckSocket?.(28196, "inspector-context", "registerPropertyInspector", info);

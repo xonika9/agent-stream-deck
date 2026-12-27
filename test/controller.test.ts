@@ -1157,16 +1157,44 @@ for (const disappear of [false, true]) {
     assert.equal(keyLabel(second.images.at(-1)), "Task 2", "the queue now holds the replacement task");
     await action.onKeyDown(second.event);
     await action.onKeyUp(first.event);
-    assert.equal(deck.codex.sends.length, disappear ? 2 : 3, "only the captured instance may release its own task");
+    assert.equal(deck.codex.sends.length, 3, "only the captured instance may release its own task");
     await action.onKeyUp(second.event);
     assert.deepEqual(deck.codex.sends, [
       [0, 1, originalKey],
+      ...(disappear ? [[0, 0, originalKey]] : []),
       [1, 1, replacementKey],
       ...(disappear ? [] : [[0, 0, originalKey]]),
       [1, 0, replacementKey],
     ]);
   });
 }
+
+test("a pending Agent press cancelled by disappearance sends neither press nor release", async (context) => {
+  const deck = createDeck();
+  deck.codex.localSnapshot = { host, snapshot, observedAt: 1_000 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck);
+  const gate = defer();
+  context.mock.method(
+    deck.codex.microBridge,
+    "sendAgent",
+    async (slot: number, act: 0 | 1, threadKey?: string, signal?: AbortSignal) => {
+      await gate.promise;
+      if (signal?.aborted) return;
+      deck.codex.sends.push([slot, act, threadKey]);
+    },
+  );
+  const action = new Agent1(deck.controller);
+  const key = fakeKey("pending-disappear");
+  action.onWillAppear(key.event);
+  const down = action.onKeyDown(key.event);
+  await drain();
+  action.onWillDisappear(key.event);
+  gate.resolve();
+  await down;
+  await drain();
+  assert.deepEqual(deck.codex.sends, []);
+});
 
 test("startup and legacy host action use the local bridge while preserving old private selection files", async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-local-startup-"));

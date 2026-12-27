@@ -103,8 +103,9 @@ discoveries: one place conditionally prefers waiting local work, while the
 remaining places preserve FIFO progress for remote work. Running remote work
 is not cancelled to make room for a later local job. The first 17 admitted
 connections prefer sorted local registrations; they may all be local. Saved SSH
-settings still allow up to 16 profiles, and failed discovery diagnostics can
-appear beyond the admitted slice. Protected registration replacement or removal
+settings still allow up to 16 profiles. Unadmitted remote connections beyond the
+17-connection cap do not open SSH tunnels; failed discovery diagnostics for
+connections that already began discovery can appear beyond the admitted slice. Protected registration replacement or removal
 invalidates only its own work; late results cannot restore it or an acknowledged
 terminal revision. Pending snapshots retain their original observation time.
 

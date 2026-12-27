@@ -510,7 +510,11 @@ syncBuiltinESMExports();
       assert.equal(shellRequests, before + 1, `${name} must fail at the configuration, not before it`);
       assert.doesNotMatch(result.output, /private-config-fixture|access-fixture|pairing-fixture/u);
       assert.equal(await readFile(configPath, "utf8"), expected, name);
-      assert.deepEqual(await readdir(root), ["t3code.json"], `${name} must leave no temporary or lock file`);
+      assert.deepEqual(
+        (await readdir(root)).sort(),
+        ["t3code-connect.lock", "t3code.json"],
+        `${name} must leave no temporary file`,
+      );
     };
 
     await writeFile(configPath, original);
@@ -742,26 +746,33 @@ test("T3 connector waits for the configuration lock before consuming a one-time 
   assert.ok(address && typeof address !== "string");
   const origin = `http://127.0.0.1:${address.port}`;
   const base = await mkdtemp(join(tmpdir(), "deck-t3-connect-pairing-lock-"));
+  const holderScript = join(base, "holder.mjs");
+  await writeFile(
+    holderScript,
+    `import { writeFileSync } from "node:fs";
+import { withT3ConfigLock } from ${JSON.stringify(new URL("../scripts/t3-config-lock.mjs", import.meta.url).href)};
+await withT3ConfigLock(async () => {
+  writeFileSync(process.env.T3_HOLD_MARKER, "");
+  await new Promise(() => {});
+});
+`,
+  );
   const preload = join(base, "lock-marker.mjs");
   await writeFile(
     preload,
-    `import { writeFileSync } from "node:fs";
-import fsp from "node:fs/promises";
+    `import childProcess from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-const realNow = Date.now.bind(Date);
-let expire = false;
-Date.now = () => realNow() + (expire ? 3_600_000 : 0);
-const { open } = fsp;
-fsp.open = async (path, ...rest) => {
-  try {
-    return await open(path, ...rest);
-  } catch (error) {
-    if (error.code === "EEXIST" && String(path).endsWith("t3code-connect.lock")) {
-      writeFileSync(process.env.T3_LOCK_MARKER, "");
-      if (process.env.T3_LOCK_EXPIRE === "1") expire = true;
-    }
-    throw error;
+const realSetTimeout = globalThis.setTimeout;
+if (process.env.T3_SPEED_TIMEOUT === "1") {
+  globalThis.setTimeout = (callback, delay, ...rest) => realSetTimeout(callback, delay >= 1000 ? 50 : delay, ...rest);
+}
+const originalExecFile = childProcess.execFile;
+childProcess.execFile = (command, ...rest) => {
+  if (String(command).includes("python3") && process.env.T3_LOCK_MARKER) {
+    writeFileSync(process.env.T3_LOCK_MARKER, "");
   }
+  return originalExecFile(command, ...rest);
 };
 syncBuiltinESMExports();
 `,
@@ -775,15 +786,18 @@ syncBuiltinESMExports();
     );
     const root = join(home, "Library", "Application Support", "AgentDeck");
     await mkdir(root, { recursive: true, mode: 0o700 });
-    const lockPath = join(root, "t3code-connect.lock");
-    const lock = JSON.stringify({ pid: process.pid, token: "b".repeat(32) });
-    await writeFile(lockPath, lock, { mode: 0o600 });
-    await chmod(lockPath, 0o600);
-    return { home, root, lockPath, lock };
+    return { home, root, lockPath: join(root, "t3code-connect.lock") };
+  };
+  const launchHolder = (home: string, marker: string) => {
+    const child = spawn(process.execPath, [holderScript], {
+      env: { ...process.env, HOME: home, T3_HOLD_MARKER: marker },
+      stdio: "ignore",
+    });
+    return child;
   };
   const run = (home: string, marker: string, expire: boolean) => {
     const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, connector.pathname], {
-      env: { ...process.env, HOME: home, T3_LOCK_MARKER: marker, T3_LOCK_EXPIRE: expire ? "1" : "" },
+      env: { ...process.env, HOME: home, T3_LOCK_MARKER: marker, T3_SPEED_TIMEOUT: expire ? "1" : "" },
       stdio: "pipe",
     });
     let output = "";
@@ -800,35 +814,48 @@ syncBuiltinESMExports();
     child.stdin.end(JSON.stringify({ credential: "pairing-fixture" }));
     return { child, done, output: () => output };
   };
+  let holder: ReturnType<typeof spawn> | undefined;
   let firstChild: ReturnType<typeof spawn> | undefined;
   let timedOutChild: ReturnType<typeof spawn> | undefined;
   try {
     const waiting = await prepare("waiting");
-    const waitingMarker = join(base, "waiting-lock-marker");
-    const waitingRun = run(waiting.home, waitingMarker, false);
-    firstChild = waitingRun.child;
+    const waitingMarker = join(base, "waiting-hold-marker");
+    const waitingAttemptMarker = join(base, "waiting-attempt-marker");
+    holder = launchHolder(waiting.home, waitingMarker);
     await waitForFile(waitingMarker);
+    const waitingRun = run(waiting.home, waitingAttemptMarker, false);
+    firstChild = waitingRun.child;
+    await waitForFile(waitingAttemptMarker);
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(exchangeRequests, 0, "pairing exchange must wait for the configuration lock");
-    await rm(waiting.lockPath);
+    const holderPid = holder.pid;
+    holder.kill("SIGKILL");
+    await new Promise<void>((resolve) => holder?.once("close", () => resolve()));
+    holder = undefined;
     assert.equal(await waitingRun.done, 0, waitingRun.output());
     assert.equal(exchangeRequests, 1);
     const saved = JSON.parse(await readFile(join(waiting.root, "t3code.json"), "utf8"));
     assert.deepEqual(saved, { origin, token: "access-fixture" });
-    await assert.rejects(access(waiting.lockPath), { code: "ENOENT" });
+    assert.equal(await readFile(waiting.lockPath, "utf8"), "");
+    assert.deepEqual((await readdir(waiting.root)).sort(), ["t3code-connect.lock", "t3code.json"]);
+    assert.ok(holderPid);
 
     const timedOut = await prepare("timed-out");
-    const timedOutMarker = join(base, "timed-out-lock-marker");
+    const timedOutHolderMarker = join(base, "timed-out-hold-marker");
+    const timedOutAttemptMarker = join(base, "timed-out-attempt-marker");
+    holder = launchHolder(timedOut.home, timedOutHolderMarker);
+    await waitForFile(timedOutHolderMarker);
     const beforeRequests = exchangeRequests;
-    const timedOutRun = run(timedOut.home, timedOutMarker, true);
+    const timedOutRun = run(timedOut.home, timedOutAttemptMarker, true);
     timedOutChild = timedOutRun.child;
     assert.equal(await timedOutRun.done, 1, timedOutRun.output());
-    await waitForFile(timedOutMarker);
+    await waitForFile(timedOutAttemptMarker);
     assert.equal(exchangeRequests, beforeRequests, "a timed-out lock must not consume the one-time code");
     assert.doesNotMatch(timedOutRun.output(), /pairing-fixture|access-fixture/u);
-    assert.equal(await readFile(timedOut.lockPath, "utf8"), timedOut.lock);
+    assert.equal(JSON.parse(await readFile(timedOut.lockPath, "utf8")).pid, holder.pid);
     assert.deepEqual(await readdir(timedOut.root), ["t3code-connect.lock"]);
   } finally {
+    holder?.kill("SIGKILL");
     firstChild?.kill();
     timedOutChild?.kill();
     server.closeAllConnections();

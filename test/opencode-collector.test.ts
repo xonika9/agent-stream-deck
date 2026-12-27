@@ -157,8 +157,9 @@ function fixture(input: {
     async waitForLoopbackPort() {
       return input.waitForTunnel !== false;
     },
-    // Fake tunnels have no real listener for lsof to find.
+    // Fake tunnels and local services have no real listener for lsof to find.
     verifyTunnelListener: async () => true,
+    verifyLocalPortOwner: async () => true,
     async terminateProcessGroup(process) {
       terminated.push(process.pid);
       process.kill("SIGTERM");
@@ -700,6 +701,65 @@ test("does not send a local service credential before the authentication boundar
     setup.requests.map((request) => request.authorization),
     [undefined],
   );
+});
+
+test("sends local credentials only after verifying the loopback port belongs to the current user", async () => {
+  const setup = fixture({
+    files: { [`${STATE}/service.json`]: { body: localRegistration() } },
+    routes: basicRoutes(),
+  });
+  const verified: Array<[number, number | undefined]> = [];
+  setup.dependencies.verifyLocalPortOwner = async (port, uid) => {
+    verified.push([port, uid]);
+    return true;
+  };
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+
+  try {
+    const snapshot = await startAndRefresh(collector);
+    assert.equal(snapshot.connections[0]!.health, "ready");
+    assert.ok(verified.length > 0);
+    assert.ok(verified.every(([port, uid]) => port === 4096 && uid === 501));
+    assert.ok(
+      setup.requests.some(
+        (request) => request.authorization === `Basic ${Buffer.from("opencode:fixture-password").toString("base64")}`,
+      ),
+    );
+  } finally {
+    await collector.stop();
+  }
+});
+
+test("a local port owned by another user never receives Basic credentials", async () => {
+  for (const failure of ["foreign", "missing", "reject"] as const) {
+    const setup = fixture({
+      files: { [`${STATE}/service.json`]: { body: localRegistration() } },
+      routes: basicRoutes(),
+    });
+    const verified: number[] = [];
+    setup.dependencies.verifyLocalPortOwner = async (port) => {
+      verified.push(port);
+      if (failure === "reject") throw new Error("lsof-failed");
+      return false;
+    };
+    const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+    try {
+      const snapshot = await startAndRefresh(collector);
+      assert.equal(snapshot.connections[0]?.health, "unavailable", failure);
+      assert.ok(verified.length > 0, failure);
+      assert.ok(
+        verified.every((port) => port === 4096),
+        failure,
+      );
+      assert.equal(
+        setup.requests.some((request) => request.authorization !== undefined),
+        false,
+        `${failure}: no Basic credential left the collector`,
+      );
+    } finally {
+      await collector.stop();
+    }
+  }
 });
 
 test("maps active child and descendant sessions to their root task", async () => {
@@ -2794,9 +2854,10 @@ function remoteFixture(files: Record<string, FileEntry>, routes: Record<string, 
   let port = 4_400;
   let pid = 10_000;
   setup.dependencies.reserveLoopbackPort = async () => port++;
-  setup.dependencies.spawn = async (_command, args) => {
+  setup.dependencies.spawn = async (_command, args, options) => {
     const processes = sshProcesses(pid++, pid++);
     if (args.includes("unreachable") && !args.includes("-N")) processes[0]!.exited = Promise.resolve(1);
+    setup.spawnCalls.push({ command: _command, args: [...args], env: { ...options.env }, detached: options.detached });
     return processes[args.includes("-N") ? 1 : 0]!;
   };
   routes["/api/info"] = ({ authorization, url }) =>
@@ -2806,7 +2867,7 @@ function remoteFixture(files: Record<string, FileEntry>, routes: Record<string, 
   return setup;
 }
 
-test("admits seventeen sorted locals and retains SSH diagnostics beyond the connection slice", async () => {
+test("admits seventeen sorted locals and skips SSH beyond the connection slice", async () => {
   const files: Record<string, FileEntry> = {};
   for (let index = 0; index < 18; index++) {
     files[`${STATE}/service.${String(index).padStart(2, "0")}.json`] = {
@@ -2827,8 +2888,8 @@ test("admits seventeen sorted locals and retains SSH diagnostics beyond the conn
   try {
     const snapshot = await startAndRefresh(collector);
     assert.equal(snapshot.connections.filter((item) => item.health === "ready").length, 17);
-    assert.equal(snapshot.connections.filter((item) => item.health === "unavailable").length, 1);
-    assert.equal(snapshot.connections.length, 18);
+    assert.equal(snapshot.connections.length, 17);
+    assert.equal(setup.spawnCalls.length, 0, "unadmitted SSH connections spawn neither discovery nor tunnels");
     assert.deepEqual(
       setup.requests
         .filter((request) => new URL(request.url).pathname === "/api/session/active")
@@ -2836,6 +2897,65 @@ test("admits seventeen sorted locals and retains SSH diagnostics beyond the conn
         .sort((a, b) => a - b),
       [4096, 4097, 4098, 4099, 4100, 4101, 4102, 4103, 4104, 4105, 4106, 4107, 4108, 4109, 4110, 4111, 4112],
     );
+  } finally {
+    await collector.stop();
+  }
+});
+
+test("seventeen admitted locals do not spawn an added SSH connection", async () => {
+  const files: Record<string, FileEntry> = { [SETTINGS]: { body: { "ssh.servers": [] } } };
+  for (let index = 0; index < 17; index++) {
+    files[`${STATE}/service.${String(index).padStart(2, "0")}.json`] = {
+      body: localRegistration({ id: `local-${index}`, url: `http://127.0.0.1:${4_096 + index}` }),
+    };
+  }
+  const setup = remoteFixture(files, basicRoutes());
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const initial = await startAndRefresh(collector);
+    assert.equal(initial.connections.length, 17);
+    assert.ok(initial.connections.every((item) => item.health === "ready"));
+    files[SETTINGS] = { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } };
+    const updated = await collector.refresh();
+    assert.equal(updated.connections.length, 17);
+    assert.ok(updated.connections.every((item) => item.health === "ready"));
+    assert.equal(setup.spawnCalls.length, 0, "an unadmitted remote never spawns SSH discovery or a tunnel");
+    assert.equal(setup.terminated.length, 0);
+  } finally {
+    await collector.stop();
+  }
+});
+
+test("two locals and fifteen SSH connections fill admission and skip a sixteenth SSH connection", async () => {
+  const servers = Array.from({ length: 15 }, (_, index) => ({
+    id: `remote-${index}`,
+    target: `fixture-${index}`,
+    name: "Fixture",
+  }));
+  const files: Record<string, FileEntry> = {
+    [SETTINGS]: { body: { "ssh.servers": servers } },
+    [`${STATE}/service.one.json`]: { body: localRegistration({ id: "one", url: "http://127.0.0.1:4096" }) },
+    [`${STATE}/service.two.json`]: { body: localRegistration({ id: "two", url: "http://127.0.0.1:4097" }) },
+  };
+  const setup = remoteFixture(files, basicRoutes());
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const initial = await startAndRefresh(collector);
+    assert.equal(initial.connections.length, 17);
+    assert.ok(initial.connections.every((item) => item.health === "ready"));
+    const spawns = setup.spawnCalls.length;
+    const tunnels = setup.spawnCalls.filter((call) => call.args.includes("-N")).length;
+    assert.equal(tunnels, 15);
+    files[SETTINGS] = {
+      body: {
+        "ssh.servers": [...servers, { id: "remote-15", target: "fixture-15", name: "Fixture" }],
+      },
+    };
+    const updated = await collector.refresh();
+    assert.equal(updated.connections.length, 17);
+    assert.ok(updated.connections.every((item) => item.health === "ready"));
+    assert.equal(setup.spawnCalls.length, spawns, "the extra SSH connection spawns no discovery or tunnel");
+    assert.equal(setup.spawnCalls.filter((call) => call.args.includes("-N")).length, 15);
   } finally {
     await collector.stop();
   }

@@ -38,6 +38,9 @@ await cp(
   resolve(output, "static/property-inspector/usage-overview.html"),
 );
 await cp(resolve("static/property-inspector/agent.html"), resolve(output, "static/property-inspector/agent.html"));
+for (const filename of ["shared.css", "shared.js"]) {
+  await cp(resolve("static/property-inspector", filename), resolve(output, "static/property-inspector", filename));
+}
 
 await build({
   ...buildOptions("plugin", process.argv.includes("--release")),

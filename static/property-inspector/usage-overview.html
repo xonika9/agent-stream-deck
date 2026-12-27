@@ -4,15 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Usage Overview</title>
-  <style>
-    :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    body { margin: 0; padding: 14px; color: #d8d8d8; background: #2d2d2d; font-size: 12px; }
-    label { display: grid; grid-template-columns: 92px 1fr; align-items: center; gap: 8px; margin-top: 10px; }
-    label:first-of-type { margin-top: 0; }
-    select { width: 100%; min-height: 28px; color: #efefef; background: #3b3b3b; border: 1px solid #555; border-radius: 4px; padding: 3px 7px; }
-    input { width: 17px; height: 17px; margin: 0; accent-color: #1683ff; }
-    p { margin: 12px 0 0 100px; color: #a9a9a9; line-height: 1.35; }
-  </style>
+  <link rel="stylesheet" href="shared.css">
 </head>
 <body>
   <label>
@@ -37,21 +29,14 @@
     <input id="remaining" type="checkbox">
   </label>
   <p>Shows how much quota is left instead of the amount used.</p>
+  <script src="shared.js"></script>
   <script>
+    const { platformFromInfo, parseJson, openSocket, send, availableSources, optionHtml } = window.StreamDeckInspector;
     let websocket;
     let context;
     let settings = {};
     let platform = "mac";
 
-    const SOURCE_OPTIONS = [
-      ["codex-auto", "Codex · Automatic"],
-      ["codex-bar", "Codex · CodexBar"],
-      ["codex-app", "Codex · App"],
-      ["t3-codex", "T3 · Codex"],
-      ["t3-claude", "T3 · Claude"],
-      ["t3-opencode", "T3 · OpenCode"],
-      ["t3-antigravity", "T3 · Antigravity"],
-    ];
     const BAR_OPTIONS = {
       codex: [["five-hour", "5 hours"], ["weekly", "Weekly"]],
       "t3-claude": [["five-hour", "5 hours"], ["weekly", "Weekly"], ["weekly-fable", "Weekly · Fable"]],
@@ -68,20 +53,8 @@
       return source === "t3-claude" || source === "t3-opencode" || source === "t3-antigravity" ? source : "codex";
     }
 
-    function availableSources() {
-      return platform === "windows" ? SOURCE_OPTIONS.filter(([value]) => !value.startsWith("t3-")) : SOURCE_OPTIONS;
-    }
-
-    function optionHtml(options, selected) {
-      return options
-        .map(([value, label]) => `<option value="${value}"${value === selected ? " selected" : ""}>${label}</option>`)
-        .join("");
-    }
-
     function save() {
-      if (websocket?.readyState === WebSocket.OPEN) {
-        websocket.send(JSON.stringify({ event: "setSettings", context, payload: settings }));
-      }
+      send(websocket, "setSettings", context, settings);
     }
 
     function normalizeBar(bars, value, fallback) {
@@ -93,7 +66,7 @@
     }
 
     function normalize() {
-      const sources = availableSources().map(([value]) => value);
+      const sources = availableSources(platform).map(([value]) => value);
       const source = sources.includes(settings.source) ? settings.source : "codex-auto";
       const bars = BAR_OPTIONS[barGroup(source)].map(([value]) => value);
       const topWindow = normalizeBar(bars, settings.topWindow, "five-hour");
@@ -107,7 +80,7 @@
     }
 
     function render() {
-      document.getElementById("source").innerHTML = optionHtml(availableSources(), settings.source);
+      document.getElementById("source").innerHTML = optionHtml(availableSources(platform), settings.source);
       document.getElementById("source").value = settings.source;
       const layout = normalizeLayout(settings.overviewLayout);
       document.getElementById("layout").innerHTML = optionHtml(LAYOUT_OPTIONS, layout);
@@ -120,15 +93,6 @@
       document.getElementById("remaining").checked = settings.showRemaining === true;
     }
 
-    // Stream Deck passes the info argument as a JSON string; accept an object too.
-    function platformFromInfo(info) {
-      let parsed = info;
-      if (typeof info === "string") {
-        try { parsed = JSON.parse(info); } catch { parsed = undefined; }
-      }
-      return parsed?.application?.platform === "windows" ? "windows" : "mac";
-    }
-
     window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, info, actionInfo) => {
       const action = JSON.parse(actionInfo);
       // Stream Deck accepts a property inspector's commands only under its own UUID, not the action context.
@@ -137,20 +101,22 @@
       platform = platformFromInfo(info);
       const changed = normalize();
       render();
-      websocket = new WebSocket(`ws://127.0.0.1:${port}`);
-      websocket.addEventListener("open", () => {
-        websocket.send(JSON.stringify({ event: registerEvent, uuid }));
-        if (changed) save();
-      });
-      websocket.addEventListener("message", (message) => {
-        let event;
-        try { event = JSON.parse(message.data); } catch { return; }
-        if (event?.event !== "didReceiveSettings" || event.context !== action.context) return;
-        const received = event.payload?.settings;
-        if (typeof received !== "object" || received === null || Array.isArray(received)) return;
-        settings = received;
-        normalize();
-        render();
+      websocket = openSocket({
+        port,
+        uuid,
+        registerEvent,
+        onOpen: () => {
+          if (changed) save();
+        },
+        onMessage: (message) => {
+          const event = parseJson(message.data);
+          if (event?.event !== "didReceiveSettings" || event.context !== action.context) return;
+          const received = event.payload?.settings;
+          if (typeof received !== "object" || received === null || Array.isArray(received)) return;
+          settings = received;
+          normalize();
+          render();
+        },
       });
     };
 

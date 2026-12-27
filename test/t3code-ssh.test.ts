@@ -625,7 +625,26 @@ test("T3 SSH setup preserves unrelated configuration and rejects non-object root
     assert.equal(await readFile(configPath, "utf8"), saved, "the pairing lands in the moved state root");
     assert.equal((await stat(configPath)).mode & 0o777, 0o600);
     await assert.rejects(stat(legacyRoot), { code: "ENOENT" });
-    await assert.rejects(stat(join(root, "t3code-connect.lock")), { code: "ENOENT" });
+    const lockPath = join(root, "t3code-connect.lock");
+    const lockInfo = await stat(lockPath);
+    assert.equal(lockInfo.isFile(), true);
+    assert.equal(lockInfo.mode & 0o777, 0o600);
+    assert.equal(await readFile(lockPath, "utf8"), "", "the lock helper clears the permanent lock file");
+    const unlockProbe = await new Promise<number | null>((resolve, reject) => {
+      const child = childProcess.spawn(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { withT3ConfigLock } from ${JSON.stringify(new URL("../scripts/t3-config-lock.mjs", import.meta.url).href)};
+await withT3ConfigLock(async () => {}, { timeoutMs: 2_000 });`,
+        ],
+        { env: { ...process.env, HOME: home }, stdio: "ignore" },
+      );
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+    assert.equal(unlockProbe, 0, "the migrated lock file is unlocked after setup");
 
     const damaged = { host: "damaged-host", environmentId: "damaged-environment", token: "private damaged token" };
     await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [damaged, remote] }));

@@ -1,36 +1,12 @@
-import { constants } from "node:fs";
-import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readT3Config, writeT3Config } from "./t3-config-file.mjs";
 import { t3StateRoot, withT3ConfigLock } from "./t3-config-lock.mjs";
+import { isT3Token, readLocalRuntime } from "./t3-validation.mjs";
 
-const TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]{1,8192}={0,2}$/u;
 const SHELL_PATH = "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1";
 const MAX_STDIN_BYTES = 16 * 1024;
 const REQUIRED_SCOPE = "orchestration:read";
-const MAX_RUNTIME_BYTES = 16_384;
-const MAX_PID = 2_147_483_647;
-
-async function readRuntime(path) {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const info = await file.stat();
-    if (!info.isFile() || info.uid !== process.getuid() || info.size > MAX_RUNTIME_BYTES)
-      throw new Error("A running local T3 Code server is required.");
-    const buffer = Buffer.alloc(MAX_RUNTIME_BYTES + 1);
-    let length = 0;
-    while (length <= MAX_RUNTIME_BYTES) {
-      const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
-      if (bytesRead === 0) break;
-      length += bytesRead;
-    }
-    if (length > MAX_RUNTIME_BYTES) throw new Error("A running local T3 Code server is required.");
-    return JSON.parse(buffer.subarray(0, length).toString("utf8"));
-  } finally {
-    await file.close();
-  }
-}
 
 function isReadOnlyScopes(scopes) {
   return Array.isArray(scopes) && scopes.length === 1 && scopes[0] === REQUIRED_SCOPE;
@@ -39,25 +15,19 @@ function isReadOnlyScopes(scopes) {
 function parseStdin(raw) {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("{")) {
-    if (!TOKEN_PATTERN.test(trimmed)) throw new Error("Expected a T3 session or pairing credential on stdin.");
+    if (!isT3Token(trimmed)) throw new Error("Expected a T3 session or pairing credential on stdin.");
     return { kind: "pairing", credential: trimmed };
   }
   const parsed = JSON.parse(trimmed);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     throw new Error("Expected a T3 session or pairing credential on stdin.");
   if ("token" in parsed && !("credential" in parsed)) {
-    if (
-      parsed.method !== "bearer-access-token" ||
-      !isReadOnlyScopes(parsed.scopes) ||
-      typeof parsed.token !== "string" ||
-      !TOKEN_PATTERN.test(parsed.token)
-    )
+    if (parsed.method !== "bearer-access-token" || !isReadOnlyScopes(parsed.scopes) || !isT3Token(parsed.token))
       throw new Error("Expected a read-only bearer session JSON on stdin.");
     return { kind: "session", token: parsed.token };
   }
   if ("credential" in parsed && !("token" in parsed)) {
-    if (typeof parsed.credential !== "string" || !TOKEN_PATTERN.test(parsed.credential))
-      throw new Error("Expected a T3 pairing credential on stdin.");
+    if (!isT3Token(parsed.credential)) throw new Error("Expected a T3 pairing credential on stdin.");
     return { kind: "pairing", credential: parsed.credential };
   }
   throw new Error("Expected a T3 session or pairing credential on stdin.");
@@ -99,12 +69,7 @@ async function exchangePairing(origin, credential) {
   if (!exchange.ok) throw new Error("T3 Code rejected pairing; configuration was not changed.");
   const session = await exchange.json();
   const token = session.access_token;
-  if (
-    session.token_type !== "Bearer" ||
-    session.scope !== REQUIRED_SCOPE ||
-    typeof token !== "string" ||
-    !TOKEN_PATTERN.test(token)
-  )
+  if (session.token_type !== "Bearer" || session.scope !== REQUIRED_SCOPE || !isT3Token(token))
     throw new Error("T3 Code did not issue a read-only session.");
   return token;
 }
@@ -130,28 +95,14 @@ async function resolveConnection() {
     chunks.push(bytes);
   }
   const credentialInput = parseStdin(Buffer.concat(chunks, inputBytes).toString("utf8"));
-  const runtime = await readRuntime(join(homedir(), ".t3", "userdata", "server-runtime.json"));
-  if (!runtime || typeof runtime !== "object" || Array.isArray(runtime))
-    throw new Error("A running local T3 Code server is required.");
-  const url = new URL(runtime.origin);
-  if (
-    runtime.version !== 1 ||
-    typeof runtime.pid !== "number" ||
-    !Number.isSafeInteger(runtime.pid) ||
-    runtime.pid <= 0 ||
-    runtime.pid > MAX_PID ||
-    url.protocol !== "http:" ||
-    !["127.0.0.1", "[::1]"].includes(url.hostname) ||
-    url.origin !== runtime.origin
-  )
-    throw new Error("A running local T3 Code server is required.");
+  const runtime = await readLocalRuntime(join(homedir(), ".t3", "userdata", "server-runtime.json"));
   process.kill(runtime.pid, 0);
   if (credentialInput.kind === "session") {
-    await verifySession(url.origin, credentialInput.token);
-    await verifyShell(url.origin, credentialInput.token);
-    return { kind: "session", origin: url.origin, token: credentialInput.token };
+    await verifySession(runtime.origin, credentialInput.token);
+    await verifyShell(runtime.origin, credentialInput.token);
+    return { kind: "session", origin: runtime.origin, token: credentialInput.token };
   }
-  return { kind: "pairing", origin: url.origin, credential: credentialInput.credential };
+  return { kind: "pairing", origin: runtime.origin, credential: credentialInput.credential };
 }
 
 async function saveConnection({ origin, token }) {

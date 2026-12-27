@@ -368,6 +368,41 @@ export async function verifyLoopbackListenerPid(pid: number, port: number, signa
   });
 }
 
+// The local registration names a loopback port, but a different local account can take over a stale one.
+export async function verifyLoopbackPortOwner(
+  port: number,
+  uid: number | undefined,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (process.platform !== "darwin") return true;
+  if (uid === undefined || signal?.aborted) return false;
+  const output = await new Promise<string>((resolve) => {
+    execFile(
+      "/usr/sbin/lsof",
+      ["-nP", "-a", "-Fpun", `-iTCP:${port}`, "-sTCP:LISTEN"],
+      { timeout: 3_000, signal, env: { PATH: "/usr/bin:/bin:/usr/sbin", LC_ALL: "C" } },
+      (error, stdout) => resolve(error ? "" : stdout),
+    );
+  });
+  const records: Array<{ uid?: number; listening: boolean }> = [];
+  let current: { uid?: number; listening: boolean } | undefined;
+  for (const line of output.split("\n")) {
+    const field = line.slice(0, 1);
+    const value = line.slice(1);
+    if (field === "p") {
+      current = { listening: false };
+      records.push(current);
+    } else if (field === "u" && current) {
+      current.uid = Number(value);
+    } else if (field === "n" && current) {
+      const match = /:(\d+)$/u.exec(value);
+      if (match && Number(match[1]) === port) current.listening = true;
+    }
+  }
+  const listeners = records.filter((record) => record.listening);
+  return listeners.length > 0 && listeners.every((listener) => listener.uid === uid);
+}
+
 export async function terminateProcessGroup(child: OpenCodeProcess): Promise<void> {
   try {
     if (process.platform !== "win32") process.kill(-child.pid, "SIGTERM");

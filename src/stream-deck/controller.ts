@@ -79,6 +79,10 @@ type AgentPress = {
   failed: boolean;
   /** Codex may have received the press even if it failed afterwards, so its release is still owed. */
   dispatched: boolean;
+  /** The press attempt finished or failed; before this it may still be cancelled before reaching Codex. */
+  settled: boolean;
+  /** A release has been queued or sent, so disappearance does not queue a second one. */
+  releaseQueued: boolean;
 };
 type AgentButton = { press?: AgentPress; active: Set<AgentPress>; tail?: Promise<void> };
 type DisplayPass = { promise: Promise<void>; resolve(): void; reject(error: unknown): void };
@@ -302,7 +306,19 @@ export class DeckController {
 
   unregisterAgent(action: ActionIdentity): void {
     const button = this.agentButtons.get(action.id);
-    if (button) for (const press of button.active) press.abort.abort();
+    if (button) {
+      button.press = undefined;
+      for (const press of [...button.active]) {
+        if (!press.dispatched || !press.settled) {
+          press.abort.abort();
+          continue;
+        }
+        if (press.releaseQueued) continue;
+        void this.releaseAgentPress(action.id, button, press).catch((error) =>
+          streamDeck.logger.error(`Agent release after disappear failed: ${String(error)}`),
+        );
+      }
+    }
     this.agentButtons.delete(action.id);
     this.unregister(action, this.agents);
   }
@@ -421,30 +437,8 @@ export class DeckController {
       const press = button?.press;
       if (!button || !press) return Promise.resolve();
       button.press = undefined;
-      return this.enqueueAgent(action.id, button, async () => {
-        try {
-          try {
-            await press.down;
-          } catch {
-            /* The native owner may already have delivered the press. */
-          }
-          if (
-            press.abort.signal.aborted ||
-            !press.assignment ||
-            (press.assignment.taskSource && press.assignment.taskSource !== "codex")
-          )
-            return;
-          await this.codex.microBridge.sendAgent(
-            press.assignment.sourceSlot,
-            0,
-            press.assignment.threadKey!,
-            press.abort.signal,
-          );
-          void this.refresh();
-        } finally {
-          button.active.delete(press);
-        }
-      });
+      if (press.releaseQueued) return Promise.resolve();
+      return this.releaseAgentPress(action.id, button, press);
     }
     const existing = this.agentButtons.get(action.id);
     if (existing?.press && (!existing.press.failed || existing.press.dispatched)) return existing.press.down;
@@ -457,7 +451,15 @@ export class DeckController {
     const assignment = displayed && this.isAssignmentSourceEnabled(displayed) ? displayed : undefined;
     const emptyAllowed = this.effectiveActiveQueueEnabled();
     const abort = new AbortController();
-    const press: AgentPress = { assignment, down: Promise.resolve(), abort, failed: false, dispatched: false };
+    const press: AgentPress = {
+      assignment,
+      down: Promise.resolve(),
+      abort,
+      failed: false,
+      dispatched: false,
+      settled: false,
+      releaseQueued: false,
+    };
     const down = this.enqueueAgent(action.id, button, async () => {
       if (abort.signal.aborted) return;
       const current = press.assignment;
@@ -479,12 +481,46 @@ export class DeckController {
       await this.codex.microBridge.sendAgent(current.sourceSlot, 1, current.threadKey, abort.signal);
     });
     press.down = down;
-    void down.catch(() => {
-      press.failed = true;
-    });
+    void down.then(
+      () => {
+        press.settled = true;
+      },
+      () => {
+        press.failed = true;
+        press.settled = true;
+      },
+    );
     button.press = press;
     button.active.add(press);
     return down;
+  }
+
+  private releaseAgentPress(id: string, button: AgentButton, press: AgentPress): Promise<void> {
+    press.releaseQueued = true;
+    return this.enqueueAgent(id, button, async () => {
+      try {
+        try {
+          await press.down;
+        } catch {
+          /* The native owner may already have delivered the press. */
+        }
+        if (
+          press.abort.signal.aborted ||
+          !press.assignment ||
+          (press.assignment.taskSource && press.assignment.taskSource !== "codex")
+        )
+          return;
+        await this.codex.microBridge.sendAgent(
+          press.assignment.sourceSlot,
+          0,
+          press.assignment.threadKey!,
+          press.abort.signal,
+        );
+        void this.refresh();
+      } finally {
+        button.active.delete(press);
+      }
+    });
   }
 
   private enqueueAgent(id: string, button: AgentButton, operation: () => Promise<void>): Promise<void> {

@@ -304,6 +304,26 @@ test("host target and affected agent keys expose degraded and offline state", ()
   assert.doesNotMatch(offlineAgent, /data-agent-motion=/);
 });
 
+test("light host target status colors meet accessible contrast while dark colors stay unchanged", () => {
+  const light = { ready: "#126B34", degraded: "#8A3E00", offline: "#B91C1C" } as const;
+  const dark = { ready: "#35D86B", degraded: "#FF9A3D", offline: "#FF4B61" } as const;
+  for (const health of ["ready", "degraded", "offline"] as const) {
+    const decode = (theme: "light" | "dark") =>
+      decodeURIComponent(renderHostTargetKey("MAC", health, theme).replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+    const lightSvg = decode("light");
+    const lightSignal = new RegExp(`data-host-health="${health}"[^>]*stroke="(#[0-9A-F]{6})"`, "i").exec(lightSvg)?.[1];
+    assert.equal(lightSignal?.toUpperCase(), light[health]);
+    for (const stop of keycapStops(lightSvg)) {
+      const ratio = contrast(lightSignal!, stop);
+      assert.ok(ratio >= 4.5, `${health} light status ${lightSignal} on ${stop} has contrast ${ratio.toFixed(2)}`);
+    }
+    const darkSvg = decode("dark");
+    const darkSignal = new RegExp(`data-host-health="${health}"[^>]*stroke="(#[0-9A-F]{6})"`, "i").exec(darkSvg)?.[1];
+    assert.equal(darkSignal?.toUpperCase(), dark[health]);
+    assert.notEqual(lightSignal, darkSignal);
+  }
+});
+
 function agentTitleLines(title: string): string[] {
   const svg = decodeURIComponent(
     renderAgentKey(0, title, "idle", false, 0, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
@@ -370,4 +390,51 @@ test("imported SVG preserves comments, CDATA, and processing instructions untouc
   );
   assert.ok(output.includes(rawBlocks));
   assert.ok(output.includes('<path d="M2 2h20v20H2z" fill="#F2F2EE"/>'));
+});
+
+test("imported SVGs strip scripting elements and inline event handlers", () => {
+  const decode = (icon: string, theme: "light" | "dark" = "dark") =>
+    decodeURIComponent(renderImportedKeycap(icon, theme).replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" onload="alert(1)">' +
+    '<script>alert("script")</script>' +
+    '<script src="https://example.test/x.js" />' +
+    "<SCRIPT>alert('upper')</SCRIPT>" +
+    '<foreignObject width="10" height="10"><div onclick="alert(2)">foreign</div></foreignObject>' +
+    '<foreignObject><svg><path d="M0 0h1v1H0z"/></svg></foreignObject>' +
+    '<foreignObject width="2" height="2"/>' +
+    '<path d="M2 2h20v20H2z" onclick="alert(3)" onclick=alert(4) fill="#000"/>' +
+    '<circle cx="12" cy="12" r="5" fill="currentColor"/>' +
+    "</svg>";
+  for (const theme of ["light", "dark"] as const) {
+    const output = decode(icon, theme);
+    assert.doesNotMatch(output, /script|foreignobject|onload|onclick|alert\(/i);
+    assert.doesNotMatch(output, /foreign/);
+    assert.match(output, new RegExp(`<path d="M2 2h20v20H2z" fill="${theme === "dark" ? "#F2F2EE" : "#24292D"}"/>`));
+    assert.match(
+      output,
+      new RegExp(`<circle cx="12" cy="12" r="5" fill="${theme === "dark" ? "#F2F2EE" : "#24292D"}"/>`),
+    );
+  }
+});
+
+test("imported SVGs strip dangerous links while keeping safe references and shapes", () => {
+  const decode = (icon: string) =>
+    decodeURIComponent(renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    '<defs><path id="shape" d="M1 1h4"/></defs>' +
+    '<use href="javascript:alert(1)"/>' +
+    '<use xlink:href="  JavaScript:alert(2)"/>' +
+    '<use href="vbscript:msgbox(1)"/>' +
+    '<use xlink:href=" DATA:text/html,<script>alert(3)</script>"/>' +
+    '<a xlink:href="https://example.test"><rect width="4" height="4"/></a>' +
+    '<use href="#shape" fill="#000"/>' +
+    "</svg>";
+  const output = decode(icon);
+  assert.doesNotMatch(output, /javascript:|vbscript:|data:text\/html/i);
+  assert.doesNotMatch(output, /<script>/i);
+  assert.match(output, /<use href="#shape" fill="#F2F2EE"\/>/);
+  assert.match(output, /<a xlink:href="https:\/\/example\.test"><rect width="4" height="4"\/><\/a>/);
+  assert.match(output, /<path id="shape" d="M1 1h4"\/>/);
 });

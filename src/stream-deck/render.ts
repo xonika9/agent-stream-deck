@@ -2,7 +2,7 @@ import type { AgentVisualStatus, HostHealthState, ThemeMode, UsageSource, UsageW
 import { clampPercent, usageLabel } from "#usage";
 import type { UsageOverviewLayout } from "#usage";
 import { providerMarkForSource, renderProviderMark } from "./provider-marks.js";
-import { findMarkupTagEnd, MONOCHROME_PAINT, recolorPaintMarkup } from "./svg-recolor.js";
+import { findMarkupTagEnd, MONOCHROME_PAINT, recolorPaintMarkup, sanitizeSvgMarkup } from "./svg-recolor.js";
 
 export type BuiltinIconName = "back" | "forward" | "sidebar";
 
@@ -252,14 +252,15 @@ function rootPresentation(attributes: string, name: string): string | undefined 
 }
 
 export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): string {
-  const rootOpen = /<svg\b/i.exec(svg);
-  const rootTagEnd = rootOpen ? findMarkupTagEnd(svg, rootOpen.index + rootOpen[0].length) : -1;
+  const sanitized = sanitizeSvgMarkup(svg);
+  const rootOpen = /<svg\b/i.exec(sanitized);
+  const rootTagEnd = rootOpen ? findMarkupTagEnd(sanitized, rootOpen.index + rootOpen[0].length) : -1;
   if (!rootOpen || rootTagEnd < 0) throw new Error("The imported SVG has no usable viewBox.");
-  const rootAttributes = svg.slice(rootOpen.index + rootOpen[0].length, rootTagEnd);
+  const rootAttributes = sanitized.slice(rootOpen.index + rootOpen[0].length, rootTagEnd);
   const viewBox = rootAttributes.match(/\bviewBox\s*=\s*["']([^"']+)["']/i)?.[1];
   const bodyStart = rootTagEnd + 1;
-  const closeMatch = /<\/svg\s*>/i.exec(svg.slice(bodyStart));
-  const body = closeMatch ? svg.slice(bodyStart, bodyStart + closeMatch.index) : "";
+  const closeMatch = /<\/svg\s*>/i.exec(sanitized.slice(bodyStart));
+  const body = closeMatch ? sanitized.slice(bodyStart, bodyStart + closeMatch.index) : "";
   if (!viewBox || !body || !/^[\d.\s-]+$/.test(viewBox)) throw new Error("The imported SVG has no usable viewBox.");
   if (/<svg\b/i.test(body)) throw new Error("The imported SVG contains nested SVG content.");
   const values = viewBox.trim().split(/\s+/).map(Number);
@@ -325,16 +326,24 @@ export function renderFallbackKeycap(keycapId: string, theme: ThemeMode = "light
   </svg>`);
 }
 
+const LIGHT_HOST_STATUS_SIGNALS = {
+  ready: "#126B34",
+  degraded: "#8A3E00",
+  offline: "#B91C1C",
+} as const;
+
 export function renderHostTargetKey(label: "WIN" | "MAC", health: HostHealthState, theme: ThemeMode = "dark"): string {
   const surface = SURFACES[theme];
   const signal =
-    health === "ready"
-      ? "#35D86B"
-      : health === "degraded"
-        ? SIGNAL_COLORS[theme].input
-        : health === "offline"
-          ? SIGNAL_COLORS[theme].error
-          : SIGNAL_COLORS[theme].empty;
+    theme === "light" && health !== "connecting"
+      ? LIGHT_HOST_STATUS_SIGNALS[health]
+      : health === "ready"
+        ? "#35D86B"
+        : health === "degraded"
+          ? SIGNAL_COLORS[theme].input
+          : health === "offline"
+            ? SIGNAL_COLORS[theme].error
+            : SIGNAL_COLORS[theme].empty;
   const status =
     health === "ready" ? "READY" : health === "degraded" ? "DEGRADED" : health === "offline" ? "OFFLINE" : "CONNECT";
   const glow = health === "degraded" || health === "offline";
