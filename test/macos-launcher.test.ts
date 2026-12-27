@@ -29,6 +29,7 @@ import {
   buildCodexLaunchSpec,
   buildLaunchAgentPlist,
   buildWatcherLaunchScript,
+  hasLoopbackDebugAddress,
   parseDebugPort,
 } from "../launcher/macos/agent-deck-macos.js";
 import { readHostIdentity } from "../src/runtime/host-identity.js";
@@ -90,6 +91,28 @@ test("macOS launcher validates ports and parses both supported flag forms", () =
   assert.equal(parseDebugPort("Codex --remote-debugging-port=43123"), 43123);
   assert.equal(parseDebugPort("Codex --remote-debugging-port 43124"), 43124);
   assert.equal(parseDebugPort("Codex --remote-debugging-port=70000"), null);
+});
+
+test("macOS launcher requires every debug address argument to be loopback", () => {
+  assert.equal(
+    hasLoopbackDebugAddress("Codex --remote-debugging-address=127.0.0.1 --remote-debugging-port=43123"),
+    true,
+  );
+  assert.equal(hasLoopbackDebugAddress("Codex --remote-debugging-address 127.0.0.1"), true);
+  assert.equal(hasLoopbackDebugAddress(`Codex "--remote-debugging-address=127.0.0.1"`), true);
+  assert.equal(hasLoopbackDebugAddress(`Codex --remote-debugging-address="127.0.0.1"`), true);
+  assert.equal(hasLoopbackDebugAddress(`Codex --remote-debugging-address "127.0.0.1"`), true);
+  assert.equal(
+    hasLoopbackDebugAddress("Codex --remote-debugging-address=127.0.0.1 --remote-debugging-address=0.0.0.0"),
+    false,
+  );
+  assert.equal(
+    hasLoopbackDebugAddress("Codex --remote-debugging-address=0.0.0.0 --remote-debugging-address=127.0.0.1"),
+    false,
+  );
+  assert.equal(hasLoopbackDebugAddress("Codex --remote-debugging-address=0.0.0.0"), false);
+  assert.equal(hasLoopbackDebugAddress("Codex --remote-debugging-address"), false);
+  assert.equal(hasLoopbackDebugAddress("Codex"), false);
 });
 
 test("bridge and user icon state use the native macOS Application Support root", () => {

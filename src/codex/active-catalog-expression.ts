@@ -48,8 +48,13 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
             resolversReady = true;
           }
         } catch {}
-      } else {
+      }
+      if (!resolversReady) {
+        const hadUsableCache = resolverCache && resolverCache.failure !== true;
         try {
+          allSidebar = null;
+          readable = null;
+          semanticFamilies = [];
           const appInitialNamespace = await loadActiveCatalogModule(appInitialUrl);
           const initialValues = Object.values(appInitialNamespace);
           const initialResolvers = initialValues.filter((candidate) =>
@@ -88,12 +93,14 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
           globalThis[activeCatalogResolverCacheKey] = resolverCache;
           resolversReady = true;
         } catch {
-          globalThis[activeCatalogResolverCacheKey] = {
-            url: appInitialUrl,
-            format: activeCatalogResolverFormat,
-            failure: true,
-            retryAt: Date.now() + ${ACTIVE_CATALOG_RETRY_DELAY_MS}
-          };
+          if (!hadUsableCache) {
+            globalThis[activeCatalogResolverCacheKey] = {
+              url: appInitialUrl,
+              format: activeCatalogResolverFormat,
+              failure: true,
+              retryAt: Date.now() + ${ACTIVE_CATALOG_RETRY_DELAY_MS}
+            };
+          }
         }
       }
 

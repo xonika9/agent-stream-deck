@@ -63,23 +63,23 @@ function parseStdin(raw) {
   throw new Error("Expected a T3 session or pairing credential on stdin.");
 }
 
-async function resolveToken(origin, input) {
-  if (input.kind === "session") {
-    const check = await fetch(`${origin}/api/auth/session`, {
-      headers: { authorization: `Bearer ${input.token}` },
-      redirect: "error",
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!check.ok) throw new Error("T3 Code rejected the session; configuration was not changed.");
-    const verified = await check.json();
-    if (
-      verified?.authenticated !== true ||
-      verified?.sessionMethod !== "bearer-access-token" ||
-      !isReadOnlyScopes(verified?.scopes)
-    )
-      throw new Error("T3 Code session is not a read-only bearer token.");
-    return input.token;
-  }
+async function verifySession(origin, token) {
+  const check = await fetch(`${origin}/api/auth/session`, {
+    headers: { authorization: `Bearer ${token}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!check.ok) throw new Error("T3 Code rejected the session; configuration was not changed.");
+  const verified = await check.json();
+  if (
+    verified?.authenticated !== true ||
+    verified?.sessionMethod !== "bearer-access-token" ||
+    !isReadOnlyScopes(verified?.scopes)
+  )
+    throw new Error("T3 Code session is not a read-only bearer token.");
+}
+
+async function exchangePairing(origin, credential) {
   const exchange = await fetch(`${origin}/oauth/token`, {
     method: "POST",
     redirect: "error",
@@ -87,7 +87,7 @@ async function resolveToken(origin, input) {
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-      subject_token: input.credential,
+      subject_token: credential,
       subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
       requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
       scope: REQUIRED_SCOPE,
@@ -107,6 +107,16 @@ async function resolveToken(origin, input) {
   )
     throw new Error("T3 Code did not issue a read-only session.");
   return token;
+}
+
+async function verifyShell(origin, token) {
+  const response = await fetch(`${origin}${SHELL_PATH}`, {
+    headers: { authorization: `Bearer ${token}`, "x-t3-orchestration-protocol": "2" },
+    redirect: "error",
+    signal: AbortSignal.timeout(4000),
+  });
+  await response.body?.cancel();
+  if (!response.ok) throw new Error("T3 Code rejected the connection; configuration was not changed.");
 }
 
 async function resolveConnection() {
@@ -136,15 +146,12 @@ async function resolveConnection() {
   )
     throw new Error("A running local T3 Code server is required.");
   process.kill(runtime.pid, 0);
-  const token = await resolveToken(url.origin, credentialInput);
-  const response = await fetch(`${url.origin}${SHELL_PATH}`, {
-    headers: { authorization: `Bearer ${token}`, "x-t3-orchestration-protocol": "2" },
-    redirect: "error",
-    signal: AbortSignal.timeout(4000),
-  });
-  await response.body?.cancel();
-  if (!response.ok) throw new Error("T3 Code rejected the connection; configuration was not changed.");
-  return { origin: url.origin, token };
+  if (credentialInput.kind === "session") {
+    await verifySession(url.origin, credentialInput.token);
+    await verifyShell(url.origin, credentialInput.token);
+    return { kind: "session", origin: url.origin, token: credentialInput.token };
+  }
+  return { kind: "pairing", origin: url.origin, credential: credentialInput.credential };
 }
 
 async function saveConnection({ origin, token }) {
@@ -161,7 +168,15 @@ async function saveConnection({ origin, token }) {
 
 try {
   const connection = await resolveConnection();
-  await withT3ConfigLock(() => saveConnection(connection));
+  if (connection.kind === "pairing") {
+    await withT3ConfigLock(async () => {
+      const token = await exchangePairing(connection.origin, connection.credential);
+      await verifyShell(connection.origin, token);
+      await saveConnection({ origin: connection.origin, token });
+    });
+  } else {
+    await withT3ConfigLock(() => saveConnection(connection));
+  }
   console.log("T3 Code connected. Select T3 Code or All in any Agent key's settings.");
 } catch {
   console.error(

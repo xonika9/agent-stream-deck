@@ -3,9 +3,20 @@ import { open, rename, rm } from "node:fs/promises";
 
 const MAX_CONFIG_BYTES = 16384;
 
+async function readBounded(file, limit) {
+  const buffer = Buffer.alloc(limit + 1);
+  let length = 0;
+  while (length <= limit) {
+    const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
+    if (bytesRead === 0) break;
+    length += bytesRead;
+  }
+  return length > limit ? undefined : buffer.subarray(0, length);
+}
+
 export async function readT3Config(path) {
   try {
-    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const info = await file.stat();
       if (
@@ -15,7 +26,9 @@ export async function readT3Config(path) {
         info.size > MAX_CONFIG_BYTES
       )
         throw new Error("Unprotected configuration");
-      const parsed = JSON.parse(await file.readFile("utf8"));
+      const contents = await readBounded(file, MAX_CONFIG_BYTES);
+      if (contents === undefined) throw new Error("Unprotected configuration");
+      const parsed = JSON.parse(contents.toString("utf8"));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid configuration");
       return parsed;
     } finally {

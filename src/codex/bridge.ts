@@ -519,18 +519,90 @@ export function hasMacCodexExecutable(commands: Iterable<string>, executablePath
   return false;
 }
 
-function hasLoopbackDebugAddress(command: string): boolean {
-  return (
-    /(?:^|\s)--remote-debugging-address(?:=|\s+)127\.0\.0\.1(?:\s|$)/.test(command) &&
-    !/(?:^|\s)--remote-debugging-address(?:=|\s+)(?!127\.0\.0\.1(?:\s|$))/.test(command)
-  );
+export function hasLoopbackDebugAddress(command: string): boolean {
+  const args: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let tokenStarted = false;
+  for (const character of command) {
+    if (quote) {
+      if (character === quote) quote = null;
+      else current += character;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      tokenStarted = true;
+      continue;
+    }
+    if (/\s/.test(character)) {
+      if (tokenStarted) {
+        args.push(current);
+        current = "";
+        tokenStarted = false;
+      }
+      continue;
+    }
+    current += character;
+    tokenStarted = true;
+  }
+  if (tokenStarted) args.push(current);
+  let hasLoopback = false;
+  for (let index = 0; index < args.length; index++) {
+    const argument = args[index]!;
+    let value: string | undefined;
+    if (argument === "--remote-debugging-address") {
+      value = args[index + 1];
+      index++;
+    } else if (argument.startsWith("--remote-debugging-address=")) {
+      value = argument.slice("--remote-debugging-address=".length);
+    } else {
+      continue;
+    }
+    if (value !== "127.0.0.1") return false;
+    hasLoopback = true;
+  }
+  return hasLoopback;
 }
 
-async function probeCodexDebugPort(port: number, signal: AbortSignal): Promise<CodexDebugTarget | undefined> {
-  if (!(await isDebugPort(port, signal))) return undefined;
-  const targets = await fetchDiscoveryJson<DebugTarget[]>(`http://127.0.0.1:${port}/json/list`, signal);
-  const target = selectCodexMainTarget(targets);
-  return target?.webSocketDebuggerUrl ? { ...target, webSocketDebuggerUrl: target.webSocketDebuggerUrl } : undefined;
+type DebugProbeOutcome = { target?: CodexDebugTarget; error?: unknown };
+
+async function probeCodexDebugPort(port: number, signal: AbortSignal): Promise<DebugProbeOutcome> {
+  try {
+    if (!(await isDebugPort(port, signal))) {
+      signal?.throwIfAborted();
+      return {};
+    }
+    const targets = await fetchDiscoveryJson<unknown>(`http://127.0.0.1:${port}/json/list`, signal);
+    if (!Array.isArray(targets)) return {};
+    const candidates: DebugTarget[] = [];
+    for (const candidate of targets) {
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+      const target = candidate as Partial<DebugTarget>;
+      if (typeof target.type !== "string" || typeof target.url !== "string") continue;
+      if (typeof target.webSocketDebuggerUrl === "string") {
+        try {
+          validateDebuggerSocketUrl(target.webSocketDebuggerUrl, port);
+        } catch {
+          continue;
+        }
+      }
+      candidates.push({
+        type: target.type,
+        url: target.url,
+        ...(typeof target.webSocketDebuggerUrl === "string"
+          ? { webSocketDebuggerUrl: target.webSocketDebuggerUrl }
+          : {}),
+      });
+    }
+    const target = selectCodexMainTarget(candidates);
+    return target?.webSocketDebuggerUrl
+      ? { target: { ...target, webSocketDebuggerUrl: target.webSocketDebuggerUrl } }
+      : {};
+  } catch (error) {
+    signal?.throwIfAborted();
+    return { error };
+  }
 }
 
 export function retainEvaluationPromise(expression: string, id: string | number): string {
@@ -545,9 +617,16 @@ export function retainEvaluationPromise(expression: string, id: string | number)
 }
 
 async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCache): Promise<DebugDiscovery> {
+  let lastProbeError: unknown;
+  const probe = async (port: number): Promise<CodexDebugTarget | undefined> => {
+    const outcome = await probeCodexDebugPort(port, signal);
+    if (outcome.target) return outcome.target;
+    if (outcome.error !== undefined) lastProbeError = outcome.error;
+    return undefined;
+  };
   const fromFile = await readPortFile();
   if (fromFile) {
-    const target = await probeCodexDebugPort(fromFile, signal);
+    const target = await probe(fromFile);
     if (target) {
       windowsScan.failure = undefined;
       return { port: fromFile, target };
@@ -558,36 +637,47 @@ async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCa
     const executablePath = await readMacCodexExecutablePath();
     signal.throwIfAborted();
     if (executablePath === null) throw new CodexNotRunningError();
-    if (executablePath === undefined) throw new Error("Codex launcher state is unavailable.");
+    if (executablePath === undefined) throw lastProbeError ?? new Error("Codex launcher state is unavailable.");
     const { stdout } = await execFileAsync("/bin/ps", ["-axo", "command="], { timeout: 4000, signal });
     const commands = stdout.split("\n");
     for (const line of commands) {
       if (!hasMacCodexExecutable([line], executablePath) || !hasLoopbackDebugAddress(line)) continue;
       const port = Number.parseInt(line.match(/--remote-debugging-port(?:=|\s+)(\d+)/)?.[1] ?? "", 10);
       if (Number.isInteger(port)) {
-        const target = await probeCodexDebugPort(port, signal);
+        const target = await probe(port);
         if (target) return { port, target };
       }
     }
-    throw new Error("Codex wurde nicht über den macOS-Micro-Aktivierungsstarter geöffnet.");
+    throw lastProbeError ?? new Error("Codex wurde nicht über den macOS-Micro-Aktivierungsstarter geöffnet.");
   }
   if (process.platform !== "win32")
-    throw new Error("Die native Codex-Micro-Brücke wird auf dieser Plattform nicht unterstützt.");
+    throw lastProbeError ?? new Error("Die native Codex-Micro-Brücke wird auf dieser Plattform nicht unterstützt.");
 
   const recent = windowsScan.failure;
   if (recent && Date.now() - recent.at < WINDOWS_PROCESS_SCAN_INTERVAL_MS) throw recent.error;
   try {
-    const discovered = await scanWindowsDebugPort(signal);
+    const discovered = await scanWindowsDebugPort(signal, probe);
     windowsScan.failure = undefined;
     return discovered;
   } catch (error) {
     signal.throwIfAborted();
-    windowsScan.failure = { at: Date.now(), error: error instanceof Error ? error : new Error(String(error)) };
-    throw error;
+    const failure =
+      lastProbeError !== undefined
+        ? lastProbeError instanceof Error
+          ? lastProbeError
+          : new Error(String(lastProbeError))
+        : error instanceof Error
+          ? error
+          : new Error(String(error));
+    windowsScan.failure = { at: Date.now(), error: failure };
+    throw failure;
   }
 }
 
-async function scanWindowsDebugPort(signal: AbortSignal): Promise<DebugDiscovery> {
+async function scanWindowsDebugPort(
+  signal: AbortSignal,
+  probe: (port: number) => Promise<CodexDebugTarget | undefined>,
+): Promise<DebugDiscovery> {
   const command =
     "$processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -notmatch '--type=' }); if ($processes.Count -eq 0) { '__CODEX_DECK_NOT_RUNNING__' } else { $processes | Where-Object { $_.CommandLine -match '--remote-debugging-port=(\\d+)' -and $_.CommandLine -match '(?:^|\\s)--remote-debugging-address(?:=|\\s+)127\\.0\\.0\\.1(?:\\s|$)' -and $_.CommandLine -notmatch '(?:^|\\s)--remote-debugging-address(?:=|\\s+)(?!127\\.0\\.0\\.1(?:\\s|$))' } | ForEach-Object { $_.CommandLine } }";
   const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
@@ -600,7 +690,7 @@ async function scanWindowsDebugPort(signal: AbortSignal): Promise<DebugDiscovery
     if (!hasLoopbackDebugAddress(line)) continue;
     const port = Number.parseInt(line.match(/--remote-debugging-port(?:=|\s+)(\d+)/)?.[1] ?? "", 10);
     if (Number.isInteger(port)) {
-      const target = await probeCodexDebugPort(port, signal);
+      const target = await probe(port);
       if (target) return { port, target };
     }
   }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   access,
   chmod,
@@ -17,6 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { readT3Config } from "../scripts/t3-config-file.mjs";
 import { t3StateRoot, withT3ConfigLock } from "../scripts/t3-config-lock.mjs";
 
 const macOnly = { skip: process.platform !== "darwin" };
@@ -155,7 +156,7 @@ test("stale T3 lock from a dead owner is reclaimed with recorded ownership", mac
   }
 });
 
-test("stale T3 reclaim guard from a dead reclaimer is recovered", macOnly, async () => {
+test("stale T3 reclaim guard from a dead reclaimer is never stolen", macOnly, async (t) => {
   const { home, path } = await lockFixture();
   const guardPath = `${path}.reclaim`;
   const deadPid = 424242;
@@ -166,18 +167,19 @@ test("stale T3 reclaim guard from a dead reclaimer is recovered", macOnly, async
     if (pid === deadPid) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
     return originalKill(pid, signal);
   }) as typeof process.kill;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   try {
     await withHome(home, async () => {
-      let observed: { pid?: unknown } = {};
-      await withT3ConfigLock(async () => {
-        observed = JSON.parse(await readFile(path, "utf8"));
-        assert.equal((await stat(path)).mode & 0o777, 0o600);
+      let entered = false;
+      await assertLockedWithoutRunning(t, async () => {
+        entered = true;
       });
-      assert.equal(observed.pid, process.pid);
+      assert.equal(entered, false);
     });
-    await assert.rejects(access(path), { code: "ENOENT" });
-    await assert.rejects(access(guardPath), { code: "ENOENT" });
+    assert.equal(await readFile(path, "utf8"), lockContents(deadPid, TOKEN_A));
+    assert.equal(await readFile(guardPath, "utf8"), lockContents(deadPid, TOKEN_B));
   } finally {
+    t.mock.timers.reset();
     process.kill = originalKill;
     await rm(home, { recursive: true, force: true });
   }
@@ -449,6 +451,52 @@ test("malformed or unprotected T3 locks are never stolen", macOnly, async (t) =>
     });
   } finally {
     process.kill = originalKill;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("T3 config and lock readers reject FIFOs and oversized files without blocking", macOnly, async (t) => {
+  const { home, root, path } = await lockFixture();
+  try {
+    const fifoConfig = join(root, "fifo-config.json");
+    execFileSync("/usr/bin/mkfifo", [fifoConfig]);
+    await assert.rejects(readT3Config(fifoConfig), /Unprotected configuration/u);
+    const oversizedConfig = join(root, "oversized-config.json");
+    await writePrivateFile(oversizedConfig, JSON.stringify({ payload: "x".repeat(17_000) }));
+    await assert.rejects(readT3Config(oversizedConfig), /Unprotected configuration/u);
+
+    execFileSync("/usr/bin/mkfifo", [path]);
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    let entered = false;
+    try {
+      await withHome(home, async () => {
+        await assertLockedWithoutRunning(t, async () => {
+          entered = true;
+        });
+      });
+    } finally {
+      t.mock.timers.reset();
+    }
+    assert.equal(entered, false);
+    assert.equal((await stat(path)).isFIFO(), true);
+    await rm(path, { force: true });
+
+    const oversizedLock = JSON.stringify({ padding: "x".repeat(1100) });
+    await writePrivateFile(path, oversizedLock);
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    entered = false;
+    try {
+      await withHome(home, async () => {
+        await assertLockedWithoutRunning(t, async () => {
+          entered = true;
+        });
+      });
+    } finally {
+      t.mock.timers.reset();
+    }
+    assert.equal(entered, false);
+    assert.equal(await readFile(path, "utf8"), oversizedLock);
+  } finally {
     await rm(home, { recursive: true, force: true });
   }
 });

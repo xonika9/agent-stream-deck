@@ -56,13 +56,25 @@ async function readLockFile(path) {
   try {
     const info = await file.stat();
     if (!isPrivateLockFile(info)) return { kind: "unsafe" };
-    if (info.size === 0) return { kind: "empty", info };
-    return { ...parseOwner(await file.readFile("utf8")), info };
+    const raw = await readBounded(file, LOCK_FILE_LIMIT);
+    if (raw === undefined) return { kind: "unsafe" };
+    return { ...parseOwner(raw.toString("utf8")), info };
   } catch {
     return { kind: "unsafe" };
   } finally {
     await file.close().catch(() => {});
   }
+}
+
+async function readBounded(file, limit) {
+  const buffer = Buffer.alloc(limit + 1);
+  let length = 0;
+  while (length <= limit) {
+    const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
+    if (bytesRead === 0) break;
+    length += bytesRead;
+  }
+  return length > limit ? undefined : buffer.subarray(0, length);
 }
 
 function ownerIsDead(pid) {
@@ -86,7 +98,9 @@ async function removeIfUnchanged(path, info, token) {
     const current = await file.stat();
     if (!isSameFile(current, info) || !isPrivateLockFile(current)) return;
     if (token !== undefined) {
-      const owner = parseOwner(await file.readFile("utf8"));
+      const raw = await readBounded(file, LOCK_FILE_LIMIT);
+      if (raw === undefined) return;
+      const owner = parseOwner(raw.toString("utf8"));
       if (owner.kind !== "owned" || owner.token !== token) return;
     }
   } catch {
@@ -102,21 +116,15 @@ async function removeIfUnchanged(path, info, token) {
 }
 
 async function openReclaimGuard(guardPath) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      return await open(
-        guardPath,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-        0o600,
-      );
-    } catch (error) {
-      if (error?.code !== "EEXIST" || attempt > 0) return undefined;
-    }
-    const state = await readLockFile(guardPath);
-    if (state.kind !== "owned" || !ownerIsDead(state.pid)) return undefined;
-    await removeIfUnchanged(guardPath, state.info, state.token);
+  try {
+    return await open(
+      guardPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
+  } catch {
+    return undefined;
   }
-  return undefined;
 }
 
 async function reclaimDeadLock(path) {
@@ -141,7 +149,9 @@ async function reclaimDeadLock(path) {
     try {
       const info = await file.stat();
       if (!isSameFile(info, state.info) || !isPrivateLockFile(info)) return false;
-      const owner = parseOwner(await file.readFile("utf8"));
+      const raw = await readBounded(file, LOCK_FILE_LIMIT);
+      if (raw === undefined) return false;
+      const owner = parseOwner(raw.toString("utf8"));
       if (owner.kind !== "owned" || owner.token !== state.token || owner.pid !== state.pid) return false;
       if (!ownerIsDead(owner.pid)) return false;
       const current = await lstat(path);

@@ -151,6 +151,7 @@ export class DeckController {
   private showContextRings = true;
   private activeQueueEnabled = false;
   private taskSource: TaskSourceSet = new Set(["Codex"]);
+  private settingsRevision = 0;
 
   constructor(
     private readonly sources: DeckControllerDependencies,
@@ -229,38 +230,47 @@ export class DeckController {
   }
 
   private async loadAgentDisplaySettings(generation: number): Promise<void> {
-    const settings = await new Promise<AgentDisplaySettings | undefined>((resolve) => {
+    const revisionAtStart = this.settingsRevision;
+    await new Promise<void>((resolve) => {
       let timer: NodeJS.Timeout | undefined;
-      let settled = false;
+      let waitSettled = false;
       let cancel = () => {};
-      const settle = (value: AgentDisplaySettings | undefined, warning?: string) => {
-        if (settled) return;
-        settled = true;
+      const unblock = (warning?: string) => {
+        if (waitSettled) return;
+        waitSettled = true;
         if (timer) clearTimeout(timer);
         if (this.settingsWait === cancel) this.settingsWait = undefined;
         if (warning && this.isCurrentGeneration(generation)) streamDeck.logger.warn(warning);
-        resolve(value);
+        resolve();
       };
-      cancel = () => settle(undefined);
+      cancel = () => unblock();
       this.settingsWait = cancel;
       timer = setTimeout(
-        () =>
-          settle(undefined, `Agent display settings timed out after ${GLOBAL_SETTINGS_TIMEOUT_MS}ms; using defaults.`),
+        () => unblock(`Agent display settings timed out after ${GLOBAL_SETTINGS_TIMEOUT_MS}ms; using defaults.`),
         GLOBAL_SETTINGS_TIMEOUT_MS,
       );
+      const applyResolved = (settings: AgentDisplaySettings) => {
+        if (!this.isCurrentGeneration(generation) || this.settingsRevision !== revisionAtStart) {
+          if (!waitSettled) unblock();
+          return;
+        }
+        if (waitSettled) {
+          this.setAgentDisplaySettings(settings);
+          return;
+        }
+        this.showContextRings = settings.showContextRings !== false;
+        this.activeQueueEnabled = settings.activeQueueEnabled === true;
+        this.taskSource = parseTaskSources(settings, this.platform);
+        unblock();
+      };
+      const unavailable = (error: unknown) =>
+        unblock(`Agent display settings were unavailable; using defaults: ${String(error)}`);
       try {
-        streamDeck.settings.getGlobalSettings<AgentDisplaySettings>().then(
-          (value) => settle(value),
-          (error) => settle(undefined, `Agent display settings were unavailable; using defaults: ${String(error)}`),
-        );
+        streamDeck.settings.getGlobalSettings<AgentDisplaySettings>().then(applyResolved, unavailable);
       } catch (error) {
-        settle(undefined, `Agent display settings were unavailable; using defaults: ${String(error)}`);
+        unavailable(error);
       }
     });
-    if (!this.isCurrentGeneration(generation) || settings === undefined) return;
-    this.showContextRings = settings.showContextRings !== false;
-    this.activeQueueEnabled = settings.activeQueueEnabled === true;
-    this.taskSource = parseTaskSources(settings, this.platform);
   }
 
   onStop(listener: () => void): () => void {
@@ -298,6 +308,7 @@ export class DeckController {
   }
 
   setAgentDisplaySettings(settings: AgentDisplaySettings): void {
+    this.settingsRevision++;
     const showContextRings = settings.showContextRings !== false;
     const activeQueueEnabled = settings.activeQueueEnabled === true;
     const taskSource = parseTaskSources(settings, this.platform);

@@ -4161,6 +4161,96 @@ test("startup times out a stalled global settings read, starts Codex, and applie
   assert.doesNotMatch(key.images.at(-1)!, /data-context-used/, "late settings events still apply");
 });
 
+test("startup applies a global settings response that arrives after the timeout", async (context) => {
+  const deck = createDeck();
+  const gate = defer<AgentDisplaySettings>();
+  context.after(() => gate.resolve({}));
+  context.mock.method(streamDeck.settings, "getGlobalSettings", (() => gate.promise) as never);
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  await isolateHome(context);
+  context.after(() => deck.controller.stop());
+  deck.codex.localSnapshot = { host, snapshot: createMicroSnapshot(), observedAt: Date.now() };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  deck.openCode.syncDemand = async () => {};
+  deck.openCode.openCodeHealth = { state: "ready", changedAt: 1 };
+  deck.openCode.openCodeSlots = [
+    {
+      id: 0,
+      sourceSlot: 0,
+      taskSource: "opencode",
+      host,
+      threadKey: "connection\0session",
+      title: "OpenCode task",
+      status: "complete",
+      selected: false,
+      activityAt: 200,
+      observedAt: Date.now(),
+    },
+  ];
+  const key = fakeKey("late-global-settings");
+  deck.controller.registerAgent(0, key.action);
+
+  const starting = deck.controller.start();
+  await drain();
+  context.mock.timers.tick(2_000);
+  await starting;
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Task 1");
+
+  gate.resolve({ taskSource: "OpenCode" });
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "OpenCode task", "late settings apply without a settings event");
+});
+
+test("a newer display settings update wins over an older late global settings response", async (context) => {
+  const deck = createDeck();
+  const gate = defer<AgentDisplaySettings>();
+  context.after(() => gate.resolve({}));
+  context.mock.method(streamDeck.settings, "getGlobalSettings", (() => gate.promise) as never);
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  await isolateHome(context);
+  context.after(() => deck.controller.stop());
+  const input = createMicroSnapshot();
+  input.slots[0]!.contextUsedPercent = 42;
+  deck.codex.localSnapshot = { host, snapshot: input, observedAt: Date.now() };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  deck.openCode.syncDemand = async () => {};
+  deck.openCode.openCodeHealth = { state: "ready", changedAt: 1 };
+  deck.openCode.openCodeSlots = [
+    {
+      id: 0,
+      sourceSlot: 0,
+      taskSource: "opencode",
+      host,
+      threadKey: "connection\0session",
+      title: "OpenCode task",
+      status: "complete",
+      selected: false,
+      activityAt: 200,
+      observedAt: Date.now(),
+    },
+  ];
+  const key = fakeKey("newer-settings-win");
+  deck.controller.registerAgent(0, key.action);
+
+  const starting = deck.controller.start();
+  await drain();
+  context.mock.timers.tick(2_000);
+  await starting;
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Task 1");
+  assert.match(key.images.at(-1)!, /data-context-used="42"/);
+
+  deck.controller.setAgentDisplaySettings({ taskSource: "Codex", showContextRings: false });
+  await drain();
+  assert.doesNotMatch(key.images.at(-1)!, /data-context-used/);
+
+  gate.resolve({ taskSource: "OpenCode", showContextRings: true });
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Task 1", "older late settings are ignored");
+  assert.doesNotMatch(key.images.at(-1)!, /data-context-used/, "newer ring setting stays in effect");
+});
+
 test("stopping during a stalled startup settings read cancels the timeout timer", async (context) => {
   const deck = createDeck();
   const gate = defer<AgentDisplaySettings>();

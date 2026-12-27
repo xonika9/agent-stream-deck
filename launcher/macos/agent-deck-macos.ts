@@ -19,7 +19,7 @@ import { createServer } from "node:net";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { applyRuntimeOverride, fetchDiscoveryJson, verifyMicroRuntime } from "#codex";
+import { applyRuntimeOverride, fetchDiscoveryJson, hasLoopbackDebugAddress, verifyMicroRuntime } from "#codex";
 import { agentDeckStateRoot, stateRoots } from "../../src/runtime/paths.js";
 import {
   createWatcherPolicyState,
@@ -327,9 +327,7 @@ export function parseDebugPort(command: string): number | null {
   return isValidPort(port) ? port : null;
 }
 
-function hasLoopbackDebugAddress(command: string): boolean {
-  return /(?:^|\s)--remote-debugging-address(?:=|\s+)127\.0\.0\.1(?:\s|$)/.test(command);
-}
+export { hasLoopbackDebugAddress };
 
 async function healthyDebugPort(main: MainProcess | null): Promise<number | null> {
   if (!main || !hasLoopbackDebugAddress(main.command)) return null;

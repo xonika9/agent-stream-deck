@@ -240,6 +240,102 @@ test("Windows discovery rejects a stale state-file port without a Codex target a
   assert.equal(await readFile(scans, "utf8"), "scan\n");
 });
 
+test("Windows discovery continues past candidates whose debug target list is invalid", {
+  skip: process.platform === "win32" ? "a shell script stands in for powershell.exe" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-windows-invalid-list-"));
+  const originalDirectory = process.cwd();
+  const originalPlatform = process.platform;
+  const originalPath = process.env.PATH;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  let realPort = 0;
+  let badPort = 0;
+  let listMode: "404" | "html" | "invalid-json" = "404";
+  const realServer = createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      request.url === "/json/list"
+        ? JSON.stringify([
+            { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${realPort}/main` },
+          ])
+        : "{}",
+    );
+  });
+  const realSockets = new WebSocketServer({ server: realServer });
+  let evaluations = 0;
+  realSockets.on("connection", (socket) =>
+    socket.on("message", (raw) => {
+      evaluations++;
+      socket.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { result: { value: true } } }));
+    }),
+  );
+  const badServer = createServer((request, response) => {
+    if (request.url === "/json/version") {
+      response.setHeader("Content-Type", "application/json");
+      response.end("{}");
+      return;
+    }
+    if (listMode === "404") {
+      response.statusCode = 404;
+      response.end("Not found");
+      return;
+    }
+    if (listMode === "html") {
+      response.setHeader("Content-Type", "text/html");
+      response.end("<!doctype html><title>Not Codex</title>");
+      return;
+    }
+    response.setHeader("Content-Type", "application/json");
+    response.end("{not json");
+  });
+  const bridges: CodexMicroRendererBridge[] = [];
+  context.after(async () => {
+    for (const bridge of bridges) bridge.close();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    process.chdir(originalDirectory);
+    process.env.PATH = originalPath;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    for (const socket of realSockets.clients) socket.terminate();
+    realSockets.close();
+    realServer.close();
+    badServer.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  realServer.listen(0, "127.0.0.1");
+  await once(realServer, "listening");
+  realPort = (realServer.address() as AddressInfo).port;
+  badServer.listen(0, "127.0.0.1");
+  await once(badServer, "listening");
+  badPort = (badServer.address() as AddressInfo).port;
+
+  const scans = join(directory, "scans");
+  await writeFile(scans, "");
+  await writeFile(
+    join(directory, "powershell.exe"),
+    `#!/bin/sh\necho scan >> "${scans}"\necho "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=${badPort}"\necho "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=${realPort}"\n`,
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${directory}${delimiter}${originalPath}`;
+  process.chdir(directory);
+  process.env.LOCALAPPDATA = "state";
+  Object.defineProperty(process, "platform", { value: "win32" });
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  const portFile = join(stateRoot, "codex-micro-bridge.json");
+  for (const mode of ["404", "html", "invalid-json"] as const) {
+    listMode = mode;
+    await writeFile(portFile, JSON.stringify({ port: badPort }));
+    const bridge = new CodexMicroRendererBridge(() => {});
+    bridges.push(bridge);
+    const before = evaluations;
+    await bridge.sendEncoder(1);
+    assert.equal(evaluations, before + 1, `${mode} /json/list should fall through to a valid candidate`);
+    bridge.close();
+  }
+  assert.equal((await readFile(scans, "utf8")).trim().split("\n").length, 3);
+});
+
 test("Windows process scanning adopts only loopback-bound debug commands", {
   skip: process.platform === "win32" ? "a shell script stands in for powershell.exe" : false,
 }, async (context) => {
@@ -603,6 +699,44 @@ test("resolver failure retries after the deadline and success clears the failure
   assert.ok(result.activeCatalog);
   const cache = harness.context[Symbol.for("codex-deck-active-catalog-resolvers")] as { failure?: boolean };
   assert.notEqual(cache.failure, true);
+});
+
+test("a failing cached resolver falls back to another resolver in the same module", async () => {
+  const key = catalogKey(1);
+  for (const failure of ["throw", "invalid"] as const) {
+    const harness = createCatalogHarness([key]);
+    let failing = false;
+    const firstResolver = {
+      resolve: () => {
+        if (!failing) return "all-sidebar";
+        if (failure === "throw") throw new Error("cached resolver failed");
+        return "unexpected-sidebar";
+      },
+      createSubscriberAtom: () => null,
+    };
+    const secondResolver = {
+      resolve: () => "all-sidebar",
+      createSubscriberAtom: () => null,
+    };
+    const readableFamily = {
+      resolve: (_node: unknown, _chain: unknown, keyName: string) => ({
+        resolve: () => (keyName === "codex" ? "readable" : "missing"),
+      }),
+    };
+    const taskFamily = {
+      resolve: (_node: unknown, _chain: unknown, taskKey: string) => ({ resolve: () => `task:${taskKey}` }),
+    };
+    harness.setNamespace({ firstResolver, secondResolver, readableFamily, taskFamily });
+    for (let poll = 0; poll < 3; poll += 1) {
+      if (poll === 1) failing = true;
+      const result = (await harness.poll()) as {
+        activeCatalog?: { complete?: boolean; candidates?: unknown[] };
+      };
+      assert.equal(result.activeCatalog?.complete, true, `${failure} poll ${poll}`);
+      assert.equal(result.activeCatalog?.candidates?.length, 1);
+    }
+    assert.equal(harness.context.loaderCalls, 2, `${failure} rediscovery updates the resolver cache once`);
+  }
 });
 
 test("a transient descriptor miss omits one poll, retains success cache, and retries immediately", async () => {
