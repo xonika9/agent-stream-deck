@@ -233,6 +233,30 @@ test("imported SVGs preserve non-monochrome root fills and escape attribute valu
   assert.match(importedGlyph(' fill=" none "', "light"), / fill="none" /);
 });
 
+test("imported SVGs ignore spoofed root paint inside other attributes or CSS strings", () => {
+  const inAriaLabel = importedGlyph(` aria-label=' fill="url(https://evil.test/x#a)"'`, "dark");
+  assert.match(inAriaLabel, / fill="#F2F2EE" /);
+  assert.doesNotMatch(inAriaLabel, /evil\.test/i);
+
+  const inDataAttr = importedGlyph(` data-meta=' style="fill:url(https://evil.test/x)"'`, "dark");
+  assert.match(inDataAttr, / fill="#F2F2EE" /);
+  assert.doesNotMatch(inDataAttr, /evil\.test/i);
+
+  const inCssString = importedGlyph(` style="--x: ';fill:url(https://evil.test/x);'"`, "dark");
+  assert.match(inCssString, / fill="#F2F2EE" /);
+  assert.doesNotMatch(inCssString, /evil\.test/i);
+});
+
+test("imported SVGs decode XML entities in root fill and style without double-escaping or truncation", () => {
+  assert.match(importedGlyph(' fill="url(&quot;#grad&quot;)"', "dark"), / fill="url\(&quot;#grad&quot;\)" /);
+  assert.match(importedGlyph(' style="fill:url(&quot;#grad&quot;)"', "dark"), / fill="url\(&quot;#grad&quot;\)" /);
+  assert.match(importedGlyph(` style="fill:url('#grad'); /* c */"`, "dark"), / fill="url\(&apos;#grad&apos;\)" /);
+  assert.match(importedGlyph(' fill="&#35;000"', "dark"), / fill="#F2F2EE" /);
+  assert.match(importedGlyph(' fill="&#110;one"', "dark"), / fill="none" /);
+  assert.match(importedGlyph(' style="fill:#f00;fill:#00f"', "dark"), / fill="#00f" /);
+  assert.match(importedGlyph(' style="fill:#f00 !important;fill:#00f"', "dark"), / fill="#f00" /);
+});
+
 test("imported SVGs reject nested SVG content and use only the root viewBox", () => {
   const nested =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg><path d="M2 2h20v20H2z"/></svg>';

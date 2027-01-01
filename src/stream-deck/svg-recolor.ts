@@ -434,37 +434,42 @@ function isDangerousCssDeclaration(declaration: string): boolean {
   return containsDangerousCssValue(declaration);
 }
 
+function scanCssStatementEnd(css: string, start: number, allowBlocks: boolean): number {
+  let index = start;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  while (index < css.length) {
+    const character = css[index]!;
+    if (character === '"' || character === "'") {
+      index = scanCssString(css, index);
+      continue;
+    }
+    if (character === "\\") {
+      index += 2;
+      continue;
+    }
+    if (character === "(") parenDepth++;
+    else if (character === ")" && parenDepth > 0) parenDepth--;
+    else if (character === "[") bracketDepth++;
+    else if (character === "]" && bracketDepth > 0) bracketDepth--;
+    else if (parenDepth === 0 && bracketDepth === 0) {
+      if (character === ";" || (allowBlocks && (character === "{" || character === "}"))) {
+        return index;
+      }
+    }
+    index++;
+  }
+  return index;
+}
+
 function sanitizeCssBlock(css: string, allowBlocks: boolean, depth = 0): string {
   if (depth > MAX_CSS_NESTING_DEPTH) return "";
   let output = "";
   let index = 0;
   while (index < css.length) {
     const itemStart = index;
-    let parenDepth = 0;
-    let bracketDepth = 0;
-    let found = "";
-    while (index < css.length) {
-      const character = css[index]!;
-      if (character === '"' || character === "'") {
-        index = scanCssString(css, index);
-        continue;
-      }
-      if (character === "\\") {
-        index += 2;
-        continue;
-      }
-      if (character === "(") parenDepth++;
-      else if (character === ")" && parenDepth > 0) parenDepth--;
-      else if (character === "[") bracketDepth++;
-      else if (character === "]" && bracketDepth > 0) bracketDepth--;
-      else if (parenDepth === 0 && bracketDepth === 0) {
-        if (character === ";" || (allowBlocks && (character === "{" || character === "}"))) {
-          found = character;
-          break;
-        }
-      }
-      index++;
-    }
+    index = scanCssStatementEnd(css, index, allowBlocks);
+    const found = css[index] ?? "";
     if (found === "{") {
       const prelude = css.slice(itemStart, index);
       const closeBrace = scanBalancedBrace(css, index);
@@ -750,6 +755,94 @@ export function sanitizeSvgMarkup(markup: string): string {
 
 function recolorStyleBlock(css: string, glyphColor: string): string {
   return css.replace(/\{([^{}]*)\}/g, (_match, declarations: string) => `{${recolorStyle(declarations, glyphColor)}}`);
+}
+
+function parseStyleDeclarations(style: string, wanted: ReadonlySet<string>): Map<string, string> {
+  const css = stripCssComments(style);
+  const resolved = new Map<string, { value: string; important: boolean }>();
+  let index = 0;
+  while (index < css.length) {
+    const itemStart = index;
+    index = scanCssStatementEnd(css, index, false);
+    const declaration = css.slice(itemStart, index);
+    if (css[index] === ";") index++;
+    const colon = findTopLevelColon(declaration);
+    if (colon < 0) continue;
+    const property = decodeCssEscapes(declaration.slice(0, colon), false).trim().toLowerCase();
+    if (!wanted.has(property) || DANGEROUS_CSS_PROPERTIES.has(property)) continue;
+    const rawValue = declaration.slice(colon + 1).trim();
+    if (!rawValue || containsDangerousCssValue(rawValue)) continue;
+    const importantMatch = /^([\s\S]*?)\s*!\s*important$/i.exec(rawValue);
+    const value = (importantMatch ? importantMatch[1]! : rawValue).trim();
+    const important = importantMatch !== null;
+    if (!value) continue;
+    const previous = resolved.get(property);
+    if (!previous || important || !previous.important) {
+      resolved.set(property, { value, important });
+    }
+  }
+  const result = new Map<string, string>();
+  for (const [key, entry] of resolved) result.set(key, entry.value);
+  return result;
+}
+
+/**
+ * Extracts decoded root presentation properties using XML attribute and CSS declaration
+ * tokenization so text inside other attributes or CSS strings cannot masquerade as paint.
+ */
+export function readRootPresentation(
+  rootAttributes: string,
+  properties: readonly string[],
+): Partial<Record<string, string>> {
+  const wanted = new Set(properties.map((name) => name.toLowerCase()));
+  const attributes = new Map<string, string>();
+  let styleValue: string | undefined;
+  let index = 0;
+  while (index < rootAttributes.length) {
+    const character = rootAttributes[index]!;
+    if (character === ">" || character === "/") break;
+    if (/\s/.test(character)) {
+      index++;
+      continue;
+    }
+    const nameStart = index;
+    while (index < rootAttributes.length && !/[\s=/>]/.test(rootAttributes[index]!)) index++;
+    const lowerName = rootAttributes.slice(nameStart, index).toLowerCase();
+    while (index < rootAttributes.length && /\s/.test(rootAttributes[index]!)) index++;
+    if (rootAttributes[index] !== "=") continue;
+    index++;
+    while (index < rootAttributes.length && /\s/.test(rootAttributes[index]!)) index++;
+    let value = "";
+    const quote = rootAttributes[index];
+    if (quote === '"' || quote === "'") {
+      index++;
+      const valueStart = index;
+      while (index < rootAttributes.length && rootAttributes[index] !== quote) index++;
+      value = rootAttributes.slice(valueStart, index);
+      if (rootAttributes[index] === quote) index++;
+    } else {
+      const valueStart = index;
+      while (index < rootAttributes.length && !/[\s/>]/.test(rootAttributes[index]!)) index++;
+      value = rootAttributes.slice(valueStart, index);
+    }
+    const decoded = decodeXmlCharacterReferences(value);
+    if (lowerName === "style") {
+      if (styleValue === undefined) styleValue = decoded;
+      continue;
+    }
+    if (!wanted.has(lowerName) || attributes.has(lowerName)) continue;
+    if (CSS_URL_ATTRIBUTES.has(lowerName) && containsDangerousCssValue(stripCssComments(decoded))) continue;
+    const trimmed = decoded.trim();
+    if (trimmed) attributes.set(lowerName, trimmed);
+  }
+  const declared = styleValue === undefined ? new Map<string, string>() : parseStyleDeclarations(styleValue, wanted);
+  const result: Partial<Record<string, string>> = {};
+  for (const name of properties) {
+    const lowerName = name.toLowerCase();
+    const resolved = declared.get(lowerName) ?? attributes.get(lowerName);
+    if (resolved !== undefined) result[name] = resolved;
+  }
+  return result;
 }
 
 export function recolorPaintMarkup(markup: string, glyphColor: string): string {

@@ -2,7 +2,13 @@ import type { AgentVisualStatus, HostHealthState, ThemeMode, UsageSource, UsageW
 import { clampPercent, usageLabel } from "#usage";
 import type { UsageOverviewLayout } from "#usage";
 import { providerMarkForSource, renderProviderMark } from "./provider-marks.js";
-import { findMarkupTagEnd, MONOCHROME_PAINT, recolorPaintMarkup, sanitizeSvgMarkup } from "./svg-recolor.js";
+import {
+  findMarkupTagEnd,
+  MONOCHROME_PAINT,
+  readRootPresentation,
+  recolorPaintMarkup,
+  sanitizeSvgMarkup,
+} from "./svg-recolor.js";
 
 export type BuiltinIconName = "back" | "forward" | "sidebar";
 
@@ -240,17 +246,6 @@ function keycapSheen(surface: SurfacePalette, theme: ThemeMode): string {
   return `<path d="M16 18C45 8 101 8 128 20" fill="none" stroke="${surface.sheen}" stroke-width="6" stroke-linecap="round" opacity="${theme === "dark" ? "0" : ".72"}"/>`;
 }
 
-/** An inline style declaration overrides the matching presentation attribute, as in a browser. */
-function rootPresentation(attributes: string, name: string): string | undefined {
-  const attribute = (key: string) =>
-    new RegExp(`(?:^|\\s)${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i")
-      .exec(attributes)
-      ?.slice(1)
-      .find((v) => v !== undefined);
-  const declared = new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;!]+)`, "i").exec(attribute("style") ?? "")?.[1];
-  return (declared ?? attribute(name))?.trim();
-}
-
 export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): string {
   const sanitized = sanitizeSvgMarkup(svg);
   const rootOpen = /<svg\b/i.exec(sanitized);
@@ -276,8 +271,15 @@ export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): s
   const x = 18 + (size - width * scale) / 2 - minX * scale;
   const y = 18 + (size - height * scale) / 2 - minY * scale;
   const glyph = recolorPaintMarkup(body, glyphColor);
+  const rootPresentation = readRootPresentation(rootAttributes, [
+    "fill",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+  ]);
   // SVG paints an unspecified fill black, which is a monochrome glyph.
-  const rootFill = rootPresentation(rootAttributes, "fill") || "black";
+  const rootFill = rootPresentation.fill || "black";
   const inheritedFill = MONOCHROME_PAINT.test(rootFill)
     ? glyphColor
     : /^none$/i.test(rootFill)
@@ -285,7 +287,7 @@ export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): s
       : escapeXml(rootFill);
   const inheritedStroke = ["stroke", "stroke-width", "stroke-linecap", "stroke-linejoin"]
     .map((name) => {
-      const value = rootPresentation(rootAttributes, name);
+      const value = rootPresentation[name];
       if (value === undefined) return "";
       const painted = name === "stroke" && MONOCHROME_PAINT.test(value) ? glyphColor : value;
       return ` ${name}="${escapeXml(painted)}"`;
