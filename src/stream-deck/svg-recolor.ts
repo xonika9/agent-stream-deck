@@ -112,7 +112,7 @@ const NAMED_CHARACTER_REFERENCES: Record<string, string> = {
 };
 const SAFE_DATA_IMAGE_HREF = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon)[;,]/;
 const DANGEROUS_CSS_PROPERTIES = new Set(["behavior", "-moz-binding", "-o-link", "-o-link-source"]);
-const DANGEROUS_CSS_FUNCTIONS = new Set(["expression", "image-set", "-webkit-image-set"]);
+const DANGEROUS_CSS_FUNCTIONS = new Set(["expression", "image", "image-set", "-webkit-image-set", "-moz-image-set"]);
 const URL_CSS_FUNCTIONS = new Set(["url", "src"]);
 const CSS_URL_ATTRIBUTES = new Set([
   "fill",
@@ -499,9 +499,11 @@ function sanitizeCssBlock(css: string, allowBlocks: boolean, depth = 0): string 
 function extractStyleText(body: string): string {
   let output = "";
   let index = 0;
+  let commentStart = body.indexOf("<!--");
+  let cdataStart = body.indexOf("<![CDATA[");
   while (index < body.length) {
-    const commentStart = body.indexOf("<!--", index);
-    const cdataStart = body.indexOf("<![CDATA[", index);
+    if (commentStart >= 0 && commentStart < index) commentStart = body.indexOf("<!--", index);
+    if (cdataStart >= 0 && cdataStart < index) cdataStart = body.indexOf("<![CDATA[", index);
     const nextSpecial =
       commentStart < 0 ? cdataStart : cdataStart < 0 ? commentStart : Math.min(commentStart, cdataStart);
     if (nextSpecial < 0) return output + decodeXmlCharacterReferences(body.slice(index));
@@ -646,6 +648,7 @@ function findStyleClose(
   start: number,
   name: string,
 ): { bodyEnd: number; closeEnd: number } | undefined {
+  const closeTag = /<\s*\/\s*([A-Za-z][\w:.-]*)\s*>/y;
   let index = start;
   while (index < markup.length) {
     const tagStart = markup.indexOf("<", index);
@@ -657,7 +660,8 @@ function findStyleClose(
       index = end + raw.terminator.length;
       continue;
     }
-    const closeMatch = /^<\s*\/\s*([A-Za-z][\w:.-]*)\s*>/.exec(markup.slice(tagStart));
+    closeTag.lastIndex = tagStart;
+    const closeMatch = closeTag.exec(markup);
     if (closeMatch && closeMatch[1]!.toLowerCase() === name) {
       return { bodyEnd: tagStart, closeEnd: tagStart + closeMatch[0].length };
     }

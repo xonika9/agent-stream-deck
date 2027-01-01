@@ -540,19 +540,19 @@ test("imported SVGs strip dangerous style vectors while preserving legitimate SV
     ".bad-expr { width: expression(alert(3)); color: #fff; }" +
     ".bad-expr-esc { width: expr/*c*/\\65 ssion(alert(4)); }" +
     ".bad-ie { behavior: url(xss.htc); -moz-binding: url(xss.xml#x); }" +
-    '.bad-set { background: image-set("https://evil.test/x.png" 1x); }' +
+    '.bad-set { background: image-set("https://evil.test/x.png" 1x); background-image: -moz-image-set("https://evil.test/m.png" 1x); list-style-image: image("https://evil.test/i.png"); }' +
     "@media screen { .m { fill: #000; background: url(javascript:alert(5)); } }" +
     ".safe { fill: url(#grad); stroke: #000; stroke-width: 2; transform: translate(1px, 2px); color: #1683FF; }" +
     ".safe-quoted { clip-path: url(\"#clip-1\"); filter: url('#fx'); }" +
     "</style>" +
     '<style><![CDATA[@import url("https://evil.test/cdata.css"); .cdata-bad{fill:url(javascript:alert(6))} .cdata-safe{fill:#000}]]></style>' +
     '<path class="safe" d="M2 2h20v20H2z" fill="url(#grad)"/>' +
-    '<path d="M1 1h2" fill="url(javascript:alert(7))" style="fill: #000; width: expression(alert(8)); background: url(&#106;avascript:alert(9))"/>' +
+    '<path d="M1 1h2" fill="url(javascript:alert(7))" style="fill: #000; width: expression(alert(8)); background: url(&#106;avascript:alert(9)); background-image: image(\'https://evil.test/inline-img.png\'); list-style-image: -moz-image-set(\'https://evil.test/inline-moz.png\' 1x)"/>' +
     "</svg>";
   const output = decode(icon);
   assert.doesNotMatch(
     output,
-    /@import|evil\.test|javascript:|expression|alert\(|behavior|-moz-binding|image-set|xss\.htc|xss\.xml|image\/svg\+xml/i,
+    /@import|evil\.test|javascript:|expression|alert\(|behavior|-moz-binding|image-set|image\(|xss\.htc|xss\.xml|image\/svg\+xml/i,
   );
   assert.match(output, /\.bad-js\s*\{\s*stroke:\s*#F2F2EE;\s*\}/);
   assert.match(output, /\.bad-expr\s*\{\s*color:\s*#F2F2EE;\s*\}/);
