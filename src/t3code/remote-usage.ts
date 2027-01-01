@@ -37,11 +37,15 @@ def read_usage_config(token):
   ticket = json.loads(raw)["ticket"]
  if not isinstance(ticket, str) or not ticket: raise ValueError("ticket")
  url = urllib.parse.urlsplit(origin)
- connection = socket.create_connection((url.hostname, url.port), timeout=7)
+ if not url.hostname: raise ValueError("origin")
+ port = 80 if url.port is None else url.port
+ host = "[" + url.hostname + "]" if ":" in url.hostname else url.hostname
+ host_header = host if port == 80 else host + ":" + str(port)
+ connection = socket.create_connection((url.hostname, port), timeout=7)
  try:
   key = base64.b64encode(os.urandom(16)).decode()
   path = "/ws?" + urllib.parse.urlencode({"orchestrationProtocol": "2", "wsTicket": ticket})
-  connection.sendall(("GET " + path + " HTTP/1.1\r\nHost: " + url.netloc + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+  connection.sendall(("GET " + path + " HTTP/1.1\r\nHost: " + host_header + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
   buffer = bytearray()
   while b"\r\n\r\n" not in buffer:
    chunk = connection.recv(4096)

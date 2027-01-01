@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { type Duplex, PassThrough } from "node:stream";
 import test from "node:test";
 import { WebSocketServer } from "ws";
 import { T3UsageReader, t3SshRequest } from "#t3code";
@@ -234,6 +234,7 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
     state.wsTickets.push(url.searchParams.get("wsTicket") ?? "");
     const wsPingPayload = Buffer.from("01027f80ff", "hex");
     let pendingFragment: string | undefined;
+    let pendingExitAfterPong: (() => void) | undefined;
     socket.on("close", () => {
       state.wsClosed++;
     });
@@ -254,6 +255,9 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
       }
       if (frame?._tag === "Pong") {
         state.pongs++;
+        const send = pendingExitAfterPong;
+        pendingExitAfterPong = undefined;
+        send?.();
         return;
       }
       if (frame?.tag !== "server.getConfig") return;
@@ -265,8 +269,8 @@ async function startUsageServer(sample: unknown): Promise<UsageServer> {
         }
       };
       if (state.wsMode === "ping-then-sample" && socket.readyState === socket.OPEN) {
+        pendingExitAfterPong = sendExit;
         socket.send(JSON.stringify({ _tag: "Ping" }));
-        setTimeout(sendExit, 20);
       } else if (state.wsMode === "ws-ping-fragmented" && socket.readyState === socket.OPEN) {
         const text = JSON.stringify(exitFrame());
         const cut = Math.floor(text.length / 2);
@@ -1684,6 +1688,258 @@ test("T3 usage reader resets SSH failure reporting when saved connections are re
     syncBuiltinESMExports();
     await local.close();
     await remote.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 usage reader terminates a socket whose server suppresses its WebSocket Close frame", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+  timeout: 5_000,
+}, async (context) => {
+  const exitPayload = Buffer.from(JSON.stringify(await sampleFor("codex")));
+  const sockets = new Set<Duplex>();
+  let sawClientClose = false;
+  let resolveClientDisconnected!: () => void;
+  const clientDisconnected = new Promise<void>((resolve) => {
+    resolveClientDisconnected = resolve;
+  });
+  const server = createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/api/auth/websocket-ticket") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ticket: "fixture-ticket" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.on("upgrade", (req, socket, head) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    // Node's HTTP server keeps upgraded sockets half-open on peer FIN; destroy on EOF so the test observes client termination.
+    socket.on("end", () => {
+      resolveClientDisconnected();
+      socket.destroy();
+    });
+    socket.on("close", () => {
+      sockets.delete(socket);
+      resolveClientDisconnected();
+    });
+    const key = String(req.headers["sec-websocket-key"] ?? "");
+    const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    let buffer = Buffer.from(head);
+    const sendTextFrame = (payload: Buffer) => {
+      const header =
+        payload.length < 126
+          ? Buffer.from([0x81, payload.length])
+          : (() => {
+              const out = Buffer.alloc(4);
+              out[0] = 0x81;
+              out[1] = 126;
+              out.writeUInt16BE(payload.length, 2);
+              return out;
+            })();
+      socket.write(Buffer.concat([header, payload]));
+    };
+    const consumeFrames = () => {
+      while (buffer.length >= 2) {
+        const opcode = buffer[0]! & 0x0f;
+        const masked = (buffer[1]! & 0x80) !== 0;
+        let length = buffer[1]! & 0x7f;
+        let offset = 2;
+        if (length === 126) {
+          if (buffer.length < 4) return;
+          length = buffer.readUInt16BE(2);
+          offset = 4;
+        } else if (length === 127) {
+          if (buffer.length < 10) return;
+          length = Number(buffer.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLength = masked ? 4 : 0;
+        if (buffer.length < offset + maskLength + length) return;
+        const mask = masked ? buffer.subarray(offset, offset + 4) : undefined;
+        const payload = Buffer.from(buffer.subarray(offset + maskLength, offset + maskLength + length));
+        buffer = buffer.subarray(offset + maskLength + length);
+        if (mask)
+          for (let index = 0; index < payload.length; index++) payload[index] = payload[index]! ^ mask[index % 4]!;
+        if (opcode === 1) {
+          const frame = JSON.parse(payload.toString("utf8")) as { tag?: string };
+          if (frame.tag === "server.getConfig") sendTextFrame(exitPayload);
+        } else if (opcode === 8) {
+          // Deliberately suppress the server Close frame so only the client's bounded fallback closes the socket.
+          sawClientClose = true;
+        }
+      }
+    };
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      consumeFrames();
+    });
+    consumeFrames();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-close-fallback-"));
+  context.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+  const { configPath, runtimePath } = await writeConnection(root, `http://127.0.0.1:${address.port}`);
+  const reader = new T3UsageReader(() => {}, { configPath, runtimePath });
+  await reader.refresh();
+  assert.equal(reader.health.state, "ready");
+  assert.equal(reader.snapshots["t3-codex"]?.windows[0]?.usedPercent, 13);
+  await clientDisconnected;
+  assert.equal(sawClientClose, true, "the client must send a Close frame before terminating");
+});
+
+test("T3 usage reader cancels unread error bodies on rejected or failed ticket responses", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-cancel-body-"));
+  try {
+    const { configPath, runtimePath } = await writeConnection(root, "http://127.0.0.1:3773");
+    let status = 401;
+    let cancelled = false;
+    context.mock.method(globalThis, "fetch", async () => {
+      cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"error":"rejected"}'));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body, { status });
+    });
+    for (const [code, expectedHealth] of [
+      [401, "offline"],
+      [403, "offline"],
+      [500, "degraded"],
+    ] as const) {
+      status = code;
+      const reader = new T3UsageReader(() => {}, { configPath, runtimePath });
+      await reader.refresh();
+      assert.equal(reader.health.state, expectedHealth);
+      assert.equal(cancelled, true, `HTTP ${code} ticket error body must be cancelled`);
+    }
+  } finally {
+    context.mock.restoreAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3 remote usage reader resolves default port 80 and formats Host headers when origin omits a port", {
+  skip: process.platform === "win32" ? "T3 usage reader is macOS-only" : false,
+}, async (context) => {
+  const sample = await sampleFor("codex");
+  const wsHosts: string[] = [];
+  const server = createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/api/auth/websocket-ticket") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ticket: "fixture-ticket" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const wss = new WebSocketServer({ server });
+  wss.on("connection", (socket, req) => {
+    wsHosts.push(String(req.headers.host ?? ""));
+    socket.on("message", (raw) => {
+      const frame = JSON.parse(String(raw)) as { tag?: string };
+      if (frame.tag === "server.getConfig") socket.send(JSON.stringify(sample));
+    });
+  });
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-usage-port80-"));
+  const remoteHome = join(root, "remote-home");
+  const remoteRoot = join(remoteHome, ".t3", "userdata");
+  await mkdir(remoteRoot, { recursive: true });
+  await writeFile(join(remoteRoot, "environment-id"), "fixture-environment");
+  const logPath = join(root, "connect.jsonl");
+  await writeFile(
+    join(root, "sitecustomize.py"),
+    `import json, os, socket
+target = os.environ.get("T3_PY_PORT80_TARGET")
+log_path = os.environ.get("T3_PY_CONNECT_LOG")
+if target and log_path:
+    target_port = int(target)
+    real_create_connection = socket.create_connection
+    def hooked_create_connection(address, *args, **kwargs):
+        host, port = address
+        with open(log_path, "a") as file:
+            file.write(json.dumps([host, port]) + "\\n")
+        if port == 80 and host in ("127.0.0.1", "::1"):
+            return real_create_connection(("127.0.0.1", target_port), *args, **kwargs)
+        return real_create_connection(address, *args, **kwargs)
+    socket.create_connection = hooked_create_connection
+`,
+  );
+  const spawn = childProcess.spawn;
+  context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
+    assert.equal(command, "/usr/bin/ssh");
+    return spawn("/bin/sh", ["-c", args.at(-1)!], {
+      ...options,
+      env: {
+        ...process.env,
+        HOME: remoteHome,
+        PYTHONPATH: root,
+        PYTHONDONTWRITEBYTECODE: "1",
+        T3_PY_PORT80_TARGET: String(address.port),
+        T3_PY_CONNECT_LOG: logPath,
+      },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+  });
+  syncBuiltinESMExports();
+  const connection = { host: "fixture-host", environmentId: "fixture-environment", token: "fixture-token" };
+  try {
+    for (const [origin, expectedHost, expectedHeader] of [
+      ["http://127.0.0.1", "127.0.0.1", "127.0.0.1"],
+      ["http://[::1]", "::1", "[::1]"],
+      ["http://127.0.0.1:80", "127.0.0.1", "127.0.0.1"],
+    ] as const) {
+      await rm(logPath, { force: true });
+      wsHosts.length = 0;
+      await writeFile(
+        join(remoteRoot, "server-runtime.json"),
+        JSON.stringify({ version: 1, pid: process.pid, origin }),
+      );
+      const compact = (await t3SshRequest(
+        "fixture-host",
+        { ...connection, usage: true },
+        new AbortController().signal,
+      )) as { providers: Array<{ driver: string }> };
+      assert.deepEqual(
+        compact.providers.map((provider) => provider.driver),
+        ["codex"],
+      );
+      const connections = (await readFile(logPath, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as [string, unknown]);
+      assert.deepEqual(connections, [
+        [expectedHost, 80],
+        [expectedHost, 80],
+      ]);
+      assert.deepEqual(wsHosts, [expectedHeader]);
+    }
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    wss.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -1939,3 +1939,54 @@ test("T3 local source rejects invalid runtime inputs before HTTP or probing and 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("T3 local source cancels unread error bodies on rejected or failed shell responses", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-cancel-body-"));
+  const origin = "http://127.0.0.1:3773";
+  const configPath = join(root, "config.json");
+  const runtimePath = join(root, "runtime.json");
+  await writeFile(configPath, JSON.stringify({ origin, token: "fixture-token" }), { mode: 0o600 });
+  await writeFile(runtimePath, JSON.stringify({ version: 1, pid: process.pid, origin }));
+  let status = 401;
+  let cancelled = false;
+  context.mock.method(globalThis, "fetch", async () => {
+    cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":"unavailable"}'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return new Response(body, { status });
+  });
+  const sources: T3CodeSource[] = [];
+  try {
+    for (const code of [401, 403, 500] as const) {
+      status = code;
+      const source = new T3CodeSource(() => {}, { configPath, runtimePath, foreground: async () => {} });
+      sources.push(source);
+      const degraded = new Promise<void>((resolve) => {
+        const unsubscribe = source.subscribe(() => {
+          if (source.health.state === "degraded") {
+            unsubscribe();
+            resolve();
+          }
+        });
+      });
+      source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
+      await degraded;
+      assert.equal(source.health.state, "degraded");
+      assert.deepEqual(source.slots, []);
+      assert.equal(cancelled, true, `HTTP ${code} shell error body must be cancelled`);
+      source.stop();
+    }
+  } finally {
+    for (const source of sources) source.stop();
+    context.mock.restoreAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});

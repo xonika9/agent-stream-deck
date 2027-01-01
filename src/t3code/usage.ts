@@ -1,7 +1,7 @@
 import WebSocket from "ws";
 import type { HostHealth, T3UsageSource, UsageSnapshot, UsageWindow, UsageWindowKind } from "#agents";
 import { clampPercent, usageWindowKind } from "#usage";
-import { readBoundedResponseBody } from "../runtime/http.js";
+import { cancelResponseBody, readBoundedResponseBody } from "../runtime/http.js";
 import {
   defaultT3ConfigPath,
   type LocalConnection,
@@ -12,6 +12,7 @@ import {
 import { readSavedSshConnections, type T3SshConnection, T3CredentialRejectedError, t3SshRequest } from "./ssh.js";
 
 const REQUEST_TIMEOUT_MS = 5_000;
+const SOCKET_CLOSE_TIMEOUT_MS = 500;
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_TICKET_BYTES = 16 * 1024;
 const FRESH_MS = 5 * 60_000;
@@ -273,8 +274,14 @@ export class T3UsageReader {
       if (isTimeout(error)) throw timeoutError();
       throw new Error("Ticket request failed");
     }
-    if (response.status === 401 || response.status === 403) throw new T3UsageCredentialError();
-    if (!response.ok) throw new Error("Ticket request failed");
+    if (response.status === 401 || response.status === 403) {
+      await cancelResponseBody(response);
+      throw new T3UsageCredentialError();
+    }
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      throw new Error("Ticket request failed");
+    }
     let body: unknown;
     try {
       const text = await readBoundedResponseBody(response, MAX_TICKET_BYTES, {
@@ -359,9 +366,7 @@ export class T3UsageReader {
         if (frame._tag !== "Exit" || frame.requestId !== "1") return;
         settled = true;
         cleanup();
-        try {
-          socket?.close();
-        } catch {}
+        closeSocket(socket);
         const exit = (frame as { exit?: unknown }).exit;
         if (!exit || typeof exit !== "object" || (exit as { _tag?: unknown })._tag !== "Success") {
           reject(new Error("Usage request failed"));
@@ -420,6 +425,31 @@ export class T3UsageReader {
 
 class T3UsageCredentialError extends Error {
   override name = "T3UsageCredentialError";
+}
+
+function closeSocket(socket: WebSocket | undefined): void {
+  if (!socket || socket.readyState === WebSocket.CLOSED) return;
+  if (socket.readyState === WebSocket.OPEN) {
+    const closeTimer = setTimeout(() => {
+      try {
+        socket.terminate();
+      } catch {}
+    }, SOCKET_CLOSE_TIMEOUT_MS);
+    closeTimer.unref?.();
+    socket.once("close", () => clearTimeout(closeTimer));
+    try {
+      socket.close();
+    } catch {
+      clearTimeout(closeTimer);
+      try {
+        socket.terminate();
+      } catch {}
+    }
+    return;
+  }
+  try {
+    socket.terminate();
+  } catch {}
 }
 
 function timeoutError(): Error {

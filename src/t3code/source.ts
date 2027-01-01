@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import type { CodexHost, HostHealth, RoutedAgentSlot, TaskSourceSet } from "#agents";
+import { cancelResponseBody } from "../runtime/http.js";
 import {
   asRecord,
   defaultT3ConfigPath,
@@ -326,9 +327,14 @@ export class T3CodeSource {
       if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) throw error;
       throw new LocalRuntimeUnavailableError("Local server unreachable");
     });
-    if (response.status === 401 || response.status === 403)
+    if (response.status === 401 || response.status === 403) {
+      await cancelResponseBody(response);
       throw new T3CredentialRejectedError("Shell credential rejected");
-    if (!response.ok || !response.body) throw new Error("Shell unavailable");
+    }
+    if (!response.ok || !response.body) {
+      await cancelResponseBody(response);
+      throw new Error("Shell unavailable");
+    }
     const now = Date.now();
     return readShell(response.body, (thread) => this.taskSlot(thread, 0, now) !== null);
   }
