@@ -499,14 +499,16 @@ export class DeckController {
         }
         if (
           press.abort.signal.aborted ||
+          !press.dispatched ||
           !press.assignment ||
+          !press.assignment.threadKey ||
           (press.assignment.taskSource && press.assignment.taskSource !== "codex")
         )
           return;
         await this.codex.microBridge.sendAgent(
           press.assignment.sourceSlot,
           0,
-          press.assignment.threadKey!,
+          press.assignment.threadKey,
           press.abort.signal,
         );
         void this.refresh();

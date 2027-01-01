@@ -2801,6 +2801,57 @@ test("duplicate downs on an empty active queue position stay a no-op until relea
   ]);
 });
 
+test("releasing an unassigned Codex slot skips bridge release and refresh", async (context) => {
+  const unassigned = createMicroSnapshot();
+  unassigned.slots[0] = { id: 0, threadKey: null, title: null, status: "off", selected: false };
+  const assigned = createMicroSnapshot();
+  assigned.slots[0] = { id: 0, threadKey: "thread-assigned", title: "Assigned", status: "idle", selected: false };
+  const deck = createDeck();
+  deck.codex.localSnapshot = { host, snapshot: unassigned, observedAt: 1_000 };
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck, { settings: { activeQueueEnabled: false }, mockTimers: true });
+
+  const key = fakeKey("unassigned-codex");
+  deck.controller.registerAgent(0, key.action);
+  await drain();
+  assert.equal(keyLabel(key.images.at(-1)), "Not assigned");
+
+  const refreshesBefore = deck.codex.refreshes;
+  const down = deck.controller.sendAgent(0, 1, key.action);
+  const up = deck.controller.sendAgent(0, 0, key.action);
+  await assert.rejects(down, /The selected Codex task has no stable thread identity\./);
+  await up;
+  await drain();
+
+  assert.deepEqual(deck.codex.sends, []);
+  assert.equal(deck.codex.refreshes, refreshesBefore);
+
+  await assert.rejects(
+    deck.controller.sendAgent(0, 1, key.action),
+    /The selected Codex task has no stable thread identity\./,
+  );
+  await deck.controller.sendAgent(0, 0, key.action);
+  await drain();
+
+  assert.deepEqual(deck.codex.sends, []);
+  assert.equal(deck.codex.refreshes, refreshesBefore);
+
+  deck.codex.localSnapshot = { host, snapshot: assigned, observedAt: 2_000 };
+  await poll(context, deck);
+  assert.equal(keyLabel(key.images.at(-1)), "Assigned");
+
+  const refreshesBeforeAssigned = deck.codex.refreshes;
+  await deck.controller.sendAgent(0, 1, key.action);
+  await deck.controller.sendAgent(0, 0, key.action);
+  await drain();
+
+  assert.deepEqual(deck.codex.sends, [
+    [0, 1, "thread-assigned"],
+    [0, 0, "thread-assigned"],
+  ]);
+  assert.equal(deck.codex.refreshes, refreshesBeforeAssigned + 1);
+});
+
 function idleMicroSnapshot() {
   const input = createMicroSnapshot();
   for (const slot of input.slots) {
