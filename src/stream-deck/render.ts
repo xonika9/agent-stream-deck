@@ -277,8 +277,12 @@ export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): s
   const y = 18 + (size - height * scale) / 2 - minY * scale;
   const glyph = recolorPaintMarkup(body, glyphColor);
   // SVG paints an unspecified fill black, which is a monochrome glyph.
-  const rootFill = rootPresentation(rootAttributes, "fill") ?? "black";
-  const inheritedFill = MONOCHROME_PAINT.test(rootFill) ? glyphColor : "none";
+  const rootFill = rootPresentation(rootAttributes, "fill") || "black";
+  const inheritedFill = MONOCHROME_PAINT.test(rootFill)
+    ? glyphColor
+    : /^none$/i.test(rootFill)
+      ? "none"
+      : escapeXml(rootFill);
   const inheritedStroke = ["stroke", "stroke-width", "stroke-linecap", "stroke-linejoin"]
     .map((name) => {
       const value = rootPresentation(rootAttributes, name);

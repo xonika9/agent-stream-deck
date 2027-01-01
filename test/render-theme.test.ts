@@ -209,6 +209,30 @@ test("imported outline SVGs keep the stroke presentation of their root element",
   assert.match(quoted, / stroke-width="1&quot;/, "a quote cannot end the attribute early");
 });
 
+test("imported SVGs preserve non-monochrome root fills and escape attribute values", () => {
+  assert.match(importedGlyph(' fill="#3186FF"', "dark"), / fill="#3186FF" /);
+  assert.match(importedGlyph(' fill="#3186FF"', "light"), / fill="#3186FF" /);
+  assert.match(importedGlyph(' style="fill:#f00"', "dark"), / fill="#f00" /);
+  assert.match(importedGlyph(' fill="#000" style="fill:#f00"', "dark"), / fill="#f00" /);
+  assert.match(importedGlyph(' fill="rgb(49, 134, 255)"', "dark"), / fill="rgb\(49, 134, 255\)" /);
+  assert.match(importedGlyph(' fill="url(#grad)"', "dark"), / fill="url\(#grad\)" /);
+  assert.match(
+    importedGlyph(` fill='rgb(1,2,3)" data-injected="1'`, "light"),
+    / fill="rgb\(1,2,3\)&quot; data-injected=&quot;1" /,
+    "a quote in root fill cannot break out of the fill attribute",
+  );
+  assert.match(importedGlyph(' fill="url(javascript:alert(1))"', "dark"), / fill="#F2F2EE" /);
+  assert.match(importedGlyph(' style="fill:url(https://evil.test/p.svg)"', "dark"), / fill="#F2F2EE" /);
+  assert.doesNotMatch(importedGlyph(' fill="url(javascript:alert(1))"', "dark"), /javascript:/i);
+  assert.doesNotMatch(importedGlyph(' style="fill:url(https://evil.test/p.svg)"', "dark"), /evil\.test/i);
+  assert.match(importedGlyph(' fill=""', "dark"), / fill="#F2F2EE" /);
+  assert.match(importedGlyph(' fill="   "', "dark"), / fill="#F2F2EE" /);
+  assert.match(importedGlyph(' fill="currentColor"', "dark"), / fill="#F2F2EE" /);
+  assert.match(importedGlyph(' fill="#000"', "dark"), / fill="#F2F2EE" /);
+  assert.match(importedGlyph(' fill="NONE"', "dark"), / fill="none" /);
+  assert.match(importedGlyph(' fill=" none "', "light"), / fill="none" /);
+});
+
 test("imported SVGs reject nested SVG content and use only the root viewBox", () => {
   const nested =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg><path d="M2 2h20v20H2z"/></svg>';
