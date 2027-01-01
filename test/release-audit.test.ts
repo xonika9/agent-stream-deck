@@ -7,6 +7,7 @@ import test from "node:test";
 import { crc32, deflateRawSync } from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { OFFICIAL_KEYCAP_IDS } from "#codex";
+import { auditReleaseRoots } from "../scripts/audit-release.mjs";
 
 const auditScript = fileURLToPath(new URL("../scripts/audit-release.mjs", import.meta.url));
 
@@ -71,13 +72,12 @@ test("release audit accepts explicit clean roots and rejects private state", asy
     await mkdir(join(clean, "static", "property-inspector"), { recursive: true });
     await writeFile(join(clean, "static", "property-inspector", "shared.css"), "body { color: #fff; }\n", "utf8");
     await writeFile(join(clean, "static", "property-inspector", "shared.js"), "window.shared = {};\n", "utf8");
-    const inspectorResult = spawnSync(process.execPath, [auditScript, clean], { encoding: "utf8" });
-    assert.equal(inspectorResult.status, 0, inspectorResult.stderr);
+    assert.deepEqual(await auditReleaseRoots([clean]), []);
 
     await writeFile(join(clean, "._manifest.json"), "local metadata\n", "utf8");
-    const metadataResult = spawnSync(process.execPath, [auditScript, clean], { encoding: "utf8" });
-    assert.equal(metadataResult.status, 1);
-    assert.match(metadataResult.stderr, /platform metadata must not be packaged/);
+    const metadataFailures = await auditReleaseRoots([clean]);
+    assert.ok(metadataFailures.length > 0);
+    assert.match(metadataFailures.join("\n"), /platform metadata must not be packaged/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -87,22 +87,22 @@ test("release audit rejects every official Codex keycap SVG, regardless of case"
   const root = await mkdtemp(join(tmpdir(), "codex-deck-keycap-audit-"));
   try {
     await writeFile(join(root, "category-icon.svg"), "<svg/>\n", "utf8");
-    const publicResult = spawnSync(process.execPath, [auditScript, root], { encoding: "utf8" });
-    assert.equal(publicResult.status, 0, publicResult.stderr);
+    assert.deepEqual(await auditReleaseRoots([root]), []);
     for (const [index, id] of OFFICIAL_KEYCAP_IDS.entries()) {
       await writeFile(join(root, `${index % 2 ? id.toLowerCase() : id}.svg`), "<svg/>\n", "utf8");
     }
-    const result = spawnSync(process.execPath, [auditScript, root], { encoding: "utf8" });
-    assert.equal(result.status, 1);
+    const failures = await auditReleaseRoots([root]);
+    assert.ok(failures.length > 0);
+    const failureText = failures.join("\n");
     for (const id of OFFICIAL_KEYCAP_IDS) {
       const escaped = id.replace(/[+]/g, "\\+");
       assert.match(
-        result.stderr,
+        failureText,
         new RegExp(`[\\\\/]${escaped}\\.svg: protected Codex keycap SVG must not be packaged`, "i"),
         id,
       );
     }
-    assert.doesNotMatch(result.stderr, /category-icon\.svg/);
+    assert.doesNotMatch(failureText, /category-icon\.svg/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -113,34 +113,33 @@ test("release audit inspects supported archives and rejects unsafe entry paths",
   try {
     const archive = join(root, "release.zip");
     await writeFile(archive, buildZip([["bundle/relay-client.json", "{}\n"]]));
-    const privateResult = spawnSync(process.execPath, [auditScript, archive], { encoding: "utf8" });
-    assert.equal(privateResult.status, 1);
-    assert.match(privateResult.stderr, /private runtime state must not be packaged/);
-    assert.match(privateResult.stderr, /release\.zip!\/bundle\/relay-client\.json/);
+    const privateFailures = await auditReleaseRoots([archive]);
+    assert.ok(privateFailures.length > 0);
+    const privateText = privateFailures.join("\n");
+    assert.match(privateText, /private runtime state must not be packaged/);
+    assert.match(privateText, /release\.zip!\/bundle\/relay-client\.json/);
 
     await writeFile(archive, buildZip([["../relay-client.json", "{}\n"]]));
-    const traversalResult = spawnSync(process.execPath, [auditScript, archive], { encoding: "utf8" });
-    assert.equal(traversalResult.status, 1);
-    assert.match(traversalResult.stderr, /unsafe archive entry path/);
+    const traversalFailures = await auditReleaseRoots([archive]);
+    assert.ok(traversalFailures.length > 0);
+    assert.match(traversalFailures.join("\n"), /unsafe archive entry path/);
 
     const plugin = join(root, "clean.streamDeckPlugin");
     await writeFile(plugin, buildZip([["plugin/manifest.json", '{"Name":"Public"}\n']]));
-    const cleanResult = spawnSync(process.execPath, [auditScript, plugin], { encoding: "utf8" });
-    assert.equal(cleanResult.status, 0, cleanResult.stderr);
+    assert.deepEqual(await auditReleaseRoots([plugin]), []);
 
     const corrupt = buildZip([["plugin/manifest.json", '{"Name":"Public"}\n']]);
     const payloadOffset = 30 + Buffer.byteLength("plugin/manifest.json");
     corrupt[payloadOffset] = corrupt[payloadOffset]! ^ 0xff;
     await writeFile(plugin, corrupt);
-    const corruptResult = spawnSync(process.execPath, [auditScript, plugin], { encoding: "utf8" });
-    assert.equal(corruptResult.status, 1);
-    assert.match(corruptResult.stderr, /CRC-32 mismatch/);
+    const corruptFailures = await auditReleaseRoots([plugin]);
+    assert.ok(corruptFailures.length > 0);
+    assert.match(corruptFailures.join("\n"), /CRC-32 mismatch/);
 
     const falseEndSignature = Buffer.alloc(30);
     falseEndSignature.writeUInt32LE(0x06054b50, 0);
     await writeFile(plugin, buildZip([["plugin/manifest.json", "{}\n"]], falseEndSignature));
-    const commentResult = spawnSync(process.execPath, [auditScript, plugin], { encoding: "utf8" });
-    assert.equal(commentResult.status, 0, commentResult.stderr);
+    assert.deepEqual(await auditReleaseRoots([plugin]), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -171,23 +170,26 @@ test("release audit rejects current private state by basename in trees, ZIPs, an
       const dir = join(root, `tree-${index}`);
       await mkdir(dir);
       await writeFile(join(dir, name), "fixture\n", "utf8");
-      const treeResult = spawnSync(process.execPath, [auditScript, dir], { encoding: "utf8" });
-      assert.equal(treeResult.status, 1, `${name} in tree`);
-      assert.ok(treeResult.stderr.includes(`${name}: private runtime state must not be packaged`), treeResult.stderr);
+      const treeFailures = (await auditReleaseRoots([dir])).join("\n");
+      assert.ok(
+        treeFailures.includes(`${name}: private runtime state must not be packaged`),
+        `${name} in tree: ${treeFailures}`,
+      );
 
       const zip = join(root, `archive-${index}.zip`);
       await writeFile(zip, buildZip([[`bundle/${name}`, "fixture\n"]]));
-      const zipResult = spawnSync(process.execPath, [auditScript, zip], { encoding: "utf8" });
-      assert.equal(zipResult.status, 1, `${name} in ZIP`);
-      assert.ok(zipResult.stderr.includes(`${name}: private runtime state must not be packaged`), zipResult.stderr);
+      const zipFailures = (await auditReleaseRoots([zip])).join("\n");
+      assert.ok(
+        zipFailures.includes(`${name}: private runtime state must not be packaged`),
+        `${name} in ZIP: ${zipFailures}`,
+      );
 
       const plugin = join(root, `archive-${index}.streamDeckPlugin`);
       await writeFile(plugin, buildZip([[`plugin/${name}`, "fixture\n"]]));
-      const pluginResult = spawnSync(process.execPath, [auditScript, plugin], { encoding: "utf8" });
-      assert.equal(pluginResult.status, 1, `${name} in plugin`);
+      const pluginFailures = (await auditReleaseRoots([plugin])).join("\n");
       assert.ok(
-        pluginResult.stderr.includes(`${name}: private runtime state must not be packaged`),
-        pluginResult.stderr,
+        pluginFailures.includes(`${name}: private runtime state must not be packaged`),
+        `${name} in plugin: ${pluginFailures}`,
       );
     }
 
@@ -199,8 +201,7 @@ test("release audit rejects current private state by basename in trees, ZIPs, an
       "utf8",
     );
     await writeFile(join(publicRoot, "provider-mark.svg"), "<svg/>\n", "utf8");
-    const publicResult = spawnSync(process.execPath, [auditScript, publicRoot], { encoding: "utf8" });
-    assert.equal(publicResult.status, 0, publicResult.stderr);
+    assert.deepEqual(await auditReleaseRoots([publicRoot]), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -213,24 +214,30 @@ test("release audit rejects symlinks and nested archives inside ZIPs and plugins
       const archive = join(root, `release${extension}`);
       const audit = async (entries: Array<[string, string, number?]>) => {
         await writeFile(archive, buildZip(entries));
-        return spawnSync(process.execPath, [auditScript, archive], { encoding: "utf8" });
+        return auditReleaseRoots([archive]);
       };
 
-      const link = await audit([["bundle/linked.txt", "../../outside", 0o120777]]);
-      assert.equal(link.status, 1);
-      assert.ok(link.stderr.includes("!/bundle/linked.txt: symbolic links must not be packaged"), link.stderr);
+      const linkFailures = await audit([["bundle/linked.txt", "../../outside", 0o120777]]);
+      assert.ok(linkFailures.length > 0);
+      assert.ok(
+        linkFailures.join("\n").includes("!/bundle/linked.txt: symbolic links must not be packaged"),
+        linkFailures.join("\n"),
+      );
 
       for (const nested of ["bundle/inner.zip", "bundle/Inner.streamDeckPlugin"]) {
-        const result = await audit([[nested, "opaque", 0o100644]]);
-        assert.equal(result.status, 1, nested);
-        assert.ok(result.stderr.includes(`!/${nested}: nested archive must not be packaged`), result.stderr);
+        const nestedFailures = await audit([[nested, "opaque", 0o100644]]);
+        assert.ok(nestedFailures.length > 0, nested);
+        assert.ok(
+          nestedFailures.join("\n").includes(`!/${nested}: nested archive must not be packaged`),
+          nestedFailures.join("\n"),
+        );
       }
 
-      const regular = await audit([
+      const regularFailures = await audit([
         ["bundle/", "", 0o040755],
         ["bundle/run.sh", "exit 0\n", 0o100755],
       ]);
-      assert.equal(regular.status, 0, regular.stderr);
+      assert.deepEqual(regularFailures, []);
     }
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -248,28 +255,24 @@ test("release audit rejects filesystem symlinks without traversing them", async 
     await mkdir(join(tree, "nested"), { recursive: true });
 
     await symlink(join(outside, "private.txt"), join(tree, "linked.txt"));
-    const fileLink = spawnSync(process.execPath, [auditScript, tree], { encoding: "utf8" });
-    assert.equal(fileLink.status, 1);
-    assert.ok(fileLink.stderr.includes("linked.txt: symbolic links must not be packaged"), fileLink.stderr);
-    assert.doesNotMatch(fileLink.stderr, /private-owner/);
+    const fileLinkFailures = (await auditReleaseRoots([tree])).join("\n");
+    assert.ok(fileLinkFailures.includes("linked.txt: symbolic links must not be packaged"), fileLinkFailures);
+    assert.doesNotMatch(fileLinkFailures, /private-owner/);
 
     await rm(join(tree, "linked.txt"));
     await symlink(outside, join(tree, "linked-dir"));
-    const directoryLink = spawnSync(process.execPath, [auditScript, tree], { encoding: "utf8" });
-    assert.equal(directoryLink.status, 1);
-    assert.ok(directoryLink.stderr.includes("linked-dir: symbolic links must not be packaged"), directoryLink.stderr);
-    assert.doesNotMatch(directoryLink.stderr, /watcher-ready\.json|private-owner/);
+    const directoryLinkFailures = (await auditReleaseRoots([tree])).join("\n");
+    assert.ok(directoryLinkFailures.includes("linked-dir: symbolic links must not be packaged"), directoryLinkFailures);
+    assert.doesNotMatch(directoryLinkFailures, /watcher-ready\.json|private-owner/);
 
     await rm(join(tree, "linked-dir"));
     await symlink(tree, join(tree, "nested", "loop"));
-    const cycle = spawnSync(process.execPath, [auditScript, tree], { encoding: "utf8" });
-    assert.equal(cycle.status, 1);
-    assert.ok(cycle.stderr.includes("loop: symbolic links must not be packaged"), cycle.stderr);
-    assert.doesNotMatch(cycle.stderr, /ELOOP|too many symbolic links/);
+    const cycleFailures = (await auditReleaseRoots([tree])).join("\n");
+    assert.ok(cycleFailures.includes("loop: symbolic links must not be packaged"), cycleFailures);
+    assert.doesNotMatch(cycleFailures, /ELOOP|too many symbolic links/);
 
     await rm(join(tree, "nested", "loop"));
-    const clean = spawnSync(process.execPath, [auditScript, tree], { encoding: "utf8" });
-    assert.equal(clean.status, 0, clean.stderr);
+    assert.deepEqual(await auditReleaseRoots([tree]), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -282,13 +285,13 @@ test("release audit handles deflated CRC integrity and rejects oversized input b
     const archive = join(root, "deflated.zip");
     const clean = buildZip([["public.txt", "public compressed content"]], Buffer.alloc(0), 8);
     await writeFile(archive, clean);
-    assert.equal(spawnSync(process.execPath, [auditScript, archive], { encoding: "utf8" }).status, 0);
+    assert.deepEqual(await auditReleaseRoots([archive]), []);
     const central = clean.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
     clean.writeUInt32LE(0, central + 16);
     await writeFile(archive, clean);
-    const corrupt = spawnSync(process.execPath, [auditScript, archive], { encoding: "utf8" });
-    assert.equal(corrupt.status, 1);
-    assert.match(corrupt.stderr, /CRC-32 mismatch/);
+    const corruptFailures = await auditReleaseRoots([archive]);
+    assert.ok(corruptFailures.length > 0);
+    assert.match(corruptFailures.join("\n"), /CRC-32 mismatch/);
     const handle = await open(archive, "w");
     await handle.truncate(512 * 1024 * 1024 + 1);
     await handle.close();

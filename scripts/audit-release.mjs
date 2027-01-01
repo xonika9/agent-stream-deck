@@ -1,14 +1,16 @@
+import { realpathSync } from "node:fs";
 import { lstat, open, readFile, readdir } from "node:fs/promises";
 import { basename, extname, isAbsolute, posix, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { crc32, inflateRawSync } from "node:zlib";
 
-const roots = process.argv.slice(2).length
-  ? process.argv.slice(2).map((path) => resolve(path))
-  : [
-      resolve("com.xonika9.codex-deck.streamDeckPlugin"),
-      resolve("release/agent-deck-launcher"),
-      resolve("release/agent-deck-launcher-macos"),
-    ];
+function defaultArtifactRoots() {
+  return [
+    resolve("com.xonika9.codex-deck.streamDeckPlugin"),
+    resolve("release/agent-deck-launcher"),
+    resolve("release/agent-deck-launcher-macos"),
+  ];
+}
 
 const forbiddenFiles = new Set([
   "codex-micro-bridge.json",
@@ -46,15 +48,17 @@ const protectedKeycaps = new Set(
     " ",
   ),
 );
-const forbiddenText = [
-  /[A-Z]:\\Users\\(?!Public\\|Default\\|tester\\)[^\\/\s]+/iu,
-  /\/Users\/(?!Shared\/|tester\/)[^/\s]+/iu,
-  /\b100\.(?:\d{1,3}\.){2}\d{1,3}\b(?!\/10)/u,
-  ...String(process.env.CODEX_DECK_PRIVATE_MARKERS ?? "")
-    .split("|")
-    .filter(Boolean)
-    .map((marker) => new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu")),
-];
+function buildForbiddenText() {
+  return [
+    /[A-Z]:\\Users\\(?!Public\\|Default\\|tester\\)[^\\/\s]+/iu,
+    /\/Users\/(?!Shared\/|tester\/)[^/\s]+/iu,
+    /\b100\.(?:\d{1,3}\.){2}\d{1,3}\b(?!\/10)/u,
+    ...String(process.env.CODEX_DECK_PRIVATE_MARKERS ?? "")
+      .split("|")
+      .filter(Boolean)
+      .map((marker) => new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu")),
+  ];
+}
 const textExtensions = new Set([
   ".cmd",
   ".command",
@@ -75,9 +79,8 @@ const maxArchiveBytes = 512 * 1024 * 1024;
 const maxEntryBytes = 64 * 1024 * 1024;
 const maxTotalUncompressedBytes = 512 * 1024 * 1024;
 const maxEntries = 20_000;
-const failures = [];
 
-function auditContents(path, contents) {
+function auditContents(path, contents, failures, forbiddenText) {
   const name = basename(path);
   if (name === ".DS_Store" || name.startsWith("._")) failures.push(`${path}: platform metadata must not be packaged`);
   if (forbiddenFiles.has(name.toLowerCase()) || forbiddenFilePatterns.some((pattern) => pattern.test(name)))
@@ -150,7 +153,7 @@ function zip64Values(extra, fields) {
   throw new Error("missing ZIP64 extra field");
 }
 
-function auditArchive(path, archive) {
+function auditArchive(path, archive, failures, forbiddenText) {
   if (archive.length > maxArchiveBytes) throw new Error(`archive exceeds ${maxArchiveBytes} bytes`);
   const endOffset = findEndOfCentralDirectory(archive);
   const entryCount = archive.readUInt16LE(endOffset + 10);
@@ -229,7 +232,7 @@ function auditArchive(path, archive) {
     if (actualTotal > maxTotalUncompressedBytes)
       throw new Error(`archive exceeds ${maxTotalUncompressedBytes} actual uncompressed bytes`);
     if (crc32(contents) !== expectedCrc) throw new Error(`${safeName}: ZIP entry CRC-32 mismatch`);
-    if (!safeName.endsWith("/")) auditContents(`${path}!/${safeName}`, contents);
+    if (!safeName.endsWith("/")) auditContents(`${path}!/${safeName}`, contents, failures, forbiddenText);
   }
   if (offset !== centralOffset + centralSize) throw new Error("ZIP central directory size mismatch");
 }
@@ -261,38 +264,61 @@ async function readBoundedArchive(path) {
   }
 }
 
-async function walk(path) {
+async function walk(path, failures, forbiddenText) {
   const info = await lstat(path);
   if (info.isSymbolicLink()) {
     failures.push(`${path}: symbolic links must not be packaged`);
     return;
   }
   if (info.isDirectory()) {
-    for (const entry of await readdir(path)) await walk(resolve(path, entry));
+    for (const entry of await readdir(path)) await walk(resolve(path, entry), failures, forbiddenText);
     return;
   }
   const extension = extname(path).toLowerCase();
   if (archiveExtensions.has(extension)) {
     try {
-      auditArchive(path, await readBoundedArchive(path));
+      auditArchive(path, await readBoundedArchive(path), failures, forbiddenText);
     } catch (error) {
       failures.push(`${path}: cannot audit archive (${String(error)})`);
     }
   }
   const contents = textExtensions.has(extension) && info.size <= 8 * 1024 * 1024 ? await readFile(path) : null;
-  auditContents(path, contents);
+  auditContents(path, contents, failures, forbiddenText);
 }
 
-for (const root of roots) {
+export async function auditReleaseRoots(roots = defaultArtifactRoots()) {
+  const resolvedRoots = roots.map((path) => resolve(path));
+  const forbiddenText = buildForbiddenText();
+  const failures = [];
+  for (const root of resolvedRoots) {
+    try {
+      await walk(root, failures, forbiddenText);
+    } catch (error) {
+      failures.push(`${root}: cannot audit (${String(error)})`);
+    }
+  }
+  return failures;
+}
+
+function realpathOrResolve(path) {
   try {
-    await walk(root);
-  } catch (error) {
-    failures.push(`${root}: cannot audit (${String(error)})`);
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
   }
 }
 
-if (failures.length) {
-  console.error(`Release audit failed:\n${failures.map((failure) => `- ${failure}`).join("\n")}`);
-  process.exit(1);
+const invokedAsScript =
+  process.argv[1] !== undefined &&
+  realpathOrResolve(process.argv[1]) === realpathOrResolve(fileURLToPath(import.meta.url));
+if (invokedAsScript) {
+  const roots = process.argv.slice(2).length
+    ? process.argv.slice(2).map((path) => resolve(path))
+    : defaultArtifactRoots();
+  const failures = await auditReleaseRoots(roots);
+  if (failures.length) {
+    console.error(`Release audit failed:\n${failures.map((failure) => `- ${failure}`).join("\n")}`);
+    process.exit(1);
+  }
+  console.log(`Release audit passed for ${roots.length} artifact roots.`);
 }
-console.log(`Release audit passed for ${roots.length} artifact roots.`);
