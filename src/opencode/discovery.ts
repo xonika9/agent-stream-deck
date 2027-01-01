@@ -37,10 +37,9 @@ export function parseRegistration(bytes: Buffer, remote = false): Registration |
 }
 
 export function parseRemoteRegistration(output: string): Registration | null {
-  const status = output
-    .split(/\r?\n/u)
-    .find((line) => line.startsWith("OPENCODE_SERVICE_STATUS="))
-    ?.slice("OPENCODE_SERVICE_STATUS=".length);
+  const statusLines = output.split(/\r?\n/u).filter((line) => line.startsWith("OPENCODE_SERVICE_STATUS="));
+  if (statusLines.length !== 1) return null;
+  const status = statusLines[0]?.slice("OPENCODE_SERVICE_STATUS=".length);
   if (!status || status === "stopped") return null;
   const expression = /OPENCODE_REGISTRATION_BEGIN\r?\n([\s\S]*?)\r?\nOPENCODE_REGISTRATION_END/gu;
   for (const match of output.matchAll(expression)) {
@@ -81,15 +80,23 @@ export function parseRemoteRegistration(output: string): Registration | null {
 }
 
 export function remoteBlock(output: string, name: string, maximumBytes: number): string | null {
-  const normalized = output.replace(/\r\n/gu, "\n");
-  const opening = `${name}_BEGIN\n`;
-  const closing = `\n${name}_END`;
-  const start = normalized.indexOf(opening);
-  if (start < 0 || normalized.indexOf(opening, start + opening.length) >= 0) return null;
-  const contentStart = start + opening.length;
-  const end = normalized.indexOf(closing, contentStart);
-  if (end < 0 || normalized.indexOf(closing, end + closing.length) >= 0) return null;
-  const content = normalized.slice(contentStart, end);
+  const lines = output.replace(/\r\n/gu, "\n").split("\n");
+  const opening = `${name}_BEGIN`;
+  const closing = `${name}_END`;
+  let start = -1;
+  let end = -1;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (line === opening) {
+      if (start >= 0) return null;
+      start = index;
+    } else if (line === closing) {
+      if (end >= 0) return null;
+      end = index;
+    }
+  }
+  if (start < 0 || end <= start + 1) return null;
+  const content = lines.slice(start + 1, end).join("\n");
   return Buffer.byteLength(content, "utf8") <= maximumBytes ? content : null;
 }
 

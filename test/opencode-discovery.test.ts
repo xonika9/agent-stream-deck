@@ -218,10 +218,161 @@ test("remoteBlock extracts uniquely delimited blocks with CRLF normalization and
     ["closing before opening", "\nOPENCODE_PAIR_END\nOPENCODE_PAIR_BEGIN\nbody"],
     ["duplicate opening marker", "OPENCODE_PAIR_BEGIN\na\nOPENCODE_PAIR_BEGIN\nb\nOPENCODE_PAIR_END"],
     ["duplicate closing marker", "OPENCODE_PAIR_BEGIN\na\nOPENCODE_PAIR_END\nb\nOPENCODE_PAIR_END"],
+    ["duplicate closing marker before opening", "OPENCODE_PAIR_END\nOPENCODE_PAIR_BEGIN\na\nOPENCODE_PAIR_END"],
+    ["adjacent markers without separator line", "OPENCODE_PAIR_BEGIN\nOPENCODE_PAIR_END"],
     ["different block name", "OTHER_BEGIN\nsecret\nOTHER_END"],
   ] as const) {
     assert.equal(remoteBlock(output, "OPENCODE_PAIR", 1024), null, label);
   }
+});
+
+test("remoteBlock requires whole-line begin and end markers and supports EOF closing", () => {
+  assert.equal(remoteBlock("OPENCODE_PAIR_BEGIN\nbody\nOPENCODE_PAIR_END", "OPENCODE_PAIR", 64), "body");
+  assert.equal(remoteBlock("OPENCODE_PAIR_BEGIN\nbody\nOPENCODE_PAIR_END\n", "OPENCODE_PAIR", 64), "body");
+  assert.equal(remoteBlock("OPENCODE_PAIR_BEGIN\r\nbody\r\nOPENCODE_PAIR_END", "OPENCODE_PAIR", 64), "body");
+  assert.equal(remoteBlock("OPENCODE_PAIR_BEGIN\n\nOPENCODE_PAIR_END", "OPENCODE_PAIR", 64), "");
+
+  for (const [label, output] of [
+    ["prefixed begin marker", "PREFIX_OPENCODE_PAIR_BEGIN\nbody\nOPENCODE_PAIR_END"],
+    ["suffixed begin marker", "OPENCODE_PAIR_BEGIN_SUFFIX\nbody\nOPENCODE_PAIR_END"],
+    ["prefixed end marker", "OPENCODE_PAIR_BEGIN\nbody\nPREFIX_OPENCODE_PAIR_END"],
+    ["suffixed end marker", "OPENCODE_PAIR_BEGIN\nbody\nOPENCODE_PAIR_END_SUFFIX"],
+    ["whitespace-padded markers", " OPENCODE_PAIR_BEGIN\nbody\nOPENCODE_PAIR_END "],
+  ] as const) {
+    assert.equal(remoteBlock(output, "OPENCODE_PAIR", 64), null, label);
+  }
+
+  assert.equal(
+    remoteBlock(
+      [
+        "PREFIX_OPENCODE_PAIR_BEGIN",
+        "fake",
+        "OPENCODE_PAIR_BEGIN",
+        "real body",
+        "OPENCODE_PAIR_END",
+        "OPENCODE_PAIR_END_SUFFIX",
+      ].join("\n"),
+      "OPENCODE_PAIR",
+      64,
+    ),
+    "real body",
+  );
+
+  const validStatus = JSON.stringify({ version: "2.0.6", pid: 88 });
+  assert.equal(
+    parseRemoteRegistration(
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "PREFIX_OPENCODE_PAIR_BEGIN",
+        "Password spoofed-password",
+        "OPENCODE_PAIR_END",
+        "OPENCODE_PAIR_STATUS_BEGIN",
+        validStatus,
+        "OPENCODE_PAIR_STATUS_END",
+      ].join("\n"),
+    ),
+    null,
+  );
+  assert.equal(
+    parseRemoteRegistration(
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_PAIR_BEGIN",
+        "Password real-password",
+        "OPENCODE_PAIR_END_SUFFIX",
+        "OPENCODE_PAIR_STATUS_BEGIN",
+        validStatus,
+        "OPENCODE_PAIR_STATUS_END",
+      ].join("\n"),
+    ),
+    null,
+  );
+  assert.deepEqual(
+    parseRemoteRegistration(
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "PREFIX_OPENCODE_PAIR_BEGIN",
+        "Password spoofed-password",
+        "OPENCODE_PAIR_END_SUFFIX",
+        "OPENCODE_PAIR_BEGIN",
+        "Password real-password",
+        "OPENCODE_PAIR_END",
+        "OPENCODE_PAIR_STATUS_BEGIN",
+        validStatus,
+        "OPENCODE_PAIR_STATUS_END",
+      ].join("\n"),
+    ),
+    {
+      id: undefined,
+      url: "http://127.0.0.1:4096",
+      password: "real-password",
+      version: "2.0.6",
+      pid: 88,
+    },
+  );
+});
+
+test("parseRemoteRegistration rejects duplicate OPENCODE_SERVICE_STATUS lines", () => {
+  const validStatus = JSON.stringify({ version: "2.0.6", pid: 88 });
+  const registration = JSON.stringify(validRegistration({ url: "http://127.0.0.1:4096", pid: 77 }));
+
+  for (const [label, statusLines] of [
+    [
+      "two different URLs",
+      ["OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096", "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4097"],
+    ],
+    [
+      "identical URL twice",
+      ["OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096", "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096"],
+    ],
+    ["stopped followed by URL", ["OPENCODE_SERVICE_STATUS=stopped", "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096"]],
+    ["URL followed by empty", ["OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096", "OPENCODE_SERVICE_STATUS="]],
+  ] as const) {
+    assert.equal(
+      parseRemoteRegistration(
+        [...statusLines, "OPENCODE_REGISTRATION_BEGIN", registration, "OPENCODE_REGISTRATION_END"].join("\n"),
+      ),
+      null,
+      `registration:${label}`,
+    );
+    assert.equal(
+      parseRemoteRegistration(
+        [
+          ...statusLines,
+          "OPENCODE_PAIR_BEGIN",
+          "Password secret",
+          "OPENCODE_PAIR_END",
+          "OPENCODE_PAIR_STATUS_BEGIN",
+          validStatus,
+          "OPENCODE_PAIR_STATUS_END",
+        ].join("\n"),
+      ),
+      null,
+      `pair:${label}`,
+    );
+  }
+
+  assert.deepEqual(
+    parseRemoteRegistration(
+      [
+        "PREFIX_OPENCODE_SERVICE_STATUS=http://127.0.0.1:4099",
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_PAIR_BEGIN",
+        "Password secret",
+        "OPENCODE_PAIR_END",
+        "OPENCODE_PAIR_STATUS_BEGIN",
+        validStatus,
+        "OPENCODE_PAIR_STATUS_END",
+      ].join("\n"),
+    ),
+    {
+      id: undefined,
+      url: "http://127.0.0.1:4096",
+      password: "secret",
+      version: "2.0.6",
+      pid: 88,
+    },
+  );
 });
 
 test("parseRemoteRegistration matches status URLs and prefers registration blocks over pair fallback", () => {
