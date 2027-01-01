@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { parseArguments, runPrepareRelease } from "../scripts/prepare-release.mjs";
+import { crc32 } from "node:zlib";
+import { parseArguments, runPrepareRelease, stageReleaseDirectory } from "../scripts/prepare-release.mjs";
 
 const VERSION = "26.12.8.2";
 const UUID = "com.xonika9.codex-deck";
@@ -188,6 +189,123 @@ test("release preparation names artifacts from the validated version and forward
     assert.equal(staged?.macArchiveName, `agent-deck-launcher-macos-v${VERSION}.zip`);
     assert.equal(staged?.suppliedMacArchive, resolve("launcher.zip"));
     assert.deepEqual(result, { kind: "release", version: VERSION, output });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function buildZip(
+  entries: Array<[string, string, number]>,
+  eocdOverrides: { disk?: number; centralDisk?: number; diskEntries?: number } = {},
+): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let localOffset = 0;
+  for (const [name, value, mode] of entries) {
+    const nameBytes = Buffer.from(name, "utf8");
+    const contents = Buffer.from(value, "utf8");
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc32(contents), 14);
+    local.writeUInt32LE(contents.length, 18);
+    local.writeUInt32LE(contents.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    localParts.push(local, nameBytes, contents);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(crc32(contents), 16);
+    central.writeUInt32LE(contents.length, 20);
+    central.writeUInt32LE(contents.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE((mode << 16) >>> 0, 38);
+    central.writeUInt32LE(localOffset, 42);
+    centralParts.push(central, nameBytes);
+    localOffset += local.length + nameBytes.length + contents.length;
+  }
+  const centralSize = centralParts.reduce((size, part) => size + part.length, 0);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(eocdOverrides.disk ?? 0, 4);
+  end.writeUInt16LE(eocdOverrides.centralDisk ?? 0, 6);
+  end.writeUInt16LE(eocdOverrides.diskEntries ?? entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralSize, 12);
+  end.writeUInt32LE(localOffset, 16);
+  return Buffer.concat([...localParts, ...centralParts, end]);
+}
+
+const VALID_MAC_ENTRIES: Array<[string, string, number]> = [
+  ["agent-deck-launcher-macos/agent-deck-macos.mjs", "export {};\n", 0o100644],
+  ["agent-deck-launcher-macos/start-agent-deck.sh", "#!/bin/sh\n", 0o100755],
+  ["agent-deck-launcher-macos/Start Agent Deck.command", "#!/bin/sh\n", 0o100755],
+];
+
+test("release staging validates valid macOS launcher archives and rejects multi-disk and oversized archives", async () => {
+  const root = await mkdtemp(join(tmpdir(), "deck-prepare-mac-zip-"));
+  try {
+    const pluginSource = join(root, `${UUID}.streamDeckPlugin`);
+    await writeFile(pluginSource, buildZip([["plugin/manifest.json", '{"Name":"Public"}\n', 0o100644]]));
+    const macArchiveName = `agent-deck-launcher-macos-v${VERSION}.zip`;
+    const baseOptions = {
+      pluginSource,
+      pluginName: `${UUID}.streamDeckPlugin`,
+      windowsArchiveName: `agent-deck-launcher-windows-v${VERSION}.zip`,
+      macArchiveName,
+      packageWindows: async (outputPath: string) => {
+        await writeFile(outputPath, buildZip([["launcher/run.cmd", "@echo off\n", 0o100644]]));
+      },
+      finalize: async () => {},
+      warn: () => {},
+    };
+
+    const validDestination = join(root, "outputs", "valid");
+    await stageReleaseDirectory({
+      ...baseOptions,
+      destination: validDestination,
+      packageMac: async (outputPath) => {
+        await writeFile(outputPath, buildZip(VALID_MAC_ENTRIES));
+        return true;
+      },
+    });
+
+    for (const [label, override] of [
+      ["non-zero disk", { disk: 1 }],
+      ["non-zero central directory disk", { centralDisk: 1 }],
+      ["mismatched disk entry count", { diskEntries: VALID_MAC_ENTRIES.length - 1 }],
+    ] as const) {
+      await assert.rejects(
+        stageReleaseDirectory({
+          ...baseOptions,
+          destination: join(root, "outputs", "multi-disk"),
+          packageMac: async (outputPath) => {
+            await writeFile(outputPath, buildZip(VALID_MAC_ENTRIES, override));
+            return true;
+          },
+        }),
+        /macOS launcher archive .* is unreadable: .*ZIP end-of-central-directory record not found/u,
+        label,
+      );
+    }
+
+    await assert.rejects(
+      stageReleaseDirectory({
+        ...baseOptions,
+        destination: join(root, "outputs", "oversized"),
+        packageMac: async (outputPath) => {
+          const handle = await open(outputPath, "w");
+          try {
+            await handle.truncate(512 * 1024 * 1024 + 1);
+          } finally {
+            await handle.close();
+          }
+          return true;
+        },
+      }),
+      /macOS launcher archive .* is unreadable: .*archive exceeds 536870912 bytes/u,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

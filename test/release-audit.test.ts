@@ -351,3 +351,74 @@ syncBuiltinESMExports();
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("release audit decodes UTF-8 vs latin1 entry names and ZIP64 extra fields", async () => {
+  const root = await mkdtemp(join(tmpdir(), "codex-zip-flags-audit-"));
+  try {
+    const archive = join(root, "flags.zip");
+    const utf8Name = Buffer.from("café/watcher-ready.json", "utf8");
+    const contents = Buffer.from("{}\n", "utf8");
+    const makeSingleEntryZip = (nameBytes: Buffer, flags: number, { zip64 = false, includeZip64Extra = true } = {}) => {
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt16LE(flags, 6);
+      local.writeUInt32LE(crc32(contents), 14);
+      local.writeUInt32LE(contents.length, 18);
+      local.writeUInt32LE(contents.length, 22);
+      local.writeUInt16LE(nameBytes.length, 26);
+      const extra =
+        zip64 && includeZip64Extra
+          ? (() => {
+              const buffer = Buffer.alloc(28);
+              buffer.writeUInt16LE(0x0001, 0);
+              buffer.writeUInt16LE(24, 2);
+              buffer.writeBigUInt64LE(BigInt(contents.length), 4);
+              buffer.writeBigUInt64LE(BigInt(contents.length), 12);
+              buffer.writeBigUInt64LE(0n, 20);
+              return buffer;
+            })()
+          : Buffer.alloc(0);
+      const central = Buffer.alloc(46);
+      central.writeUInt32LE(0x02014b50, 0);
+      central.writeUInt16LE(20, 4);
+      central.writeUInt16LE(20, 6);
+      central.writeUInt16LE(flags, 8);
+      central.writeUInt32LE(crc32(contents), 16);
+      central.writeUInt32LE(zip64 ? 0xffffffff : contents.length, 20);
+      central.writeUInt32LE(zip64 ? 0xffffffff : contents.length, 24);
+      central.writeUInt16LE(nameBytes.length, 28);
+      central.writeUInt16LE(extra.length, 30);
+      central.writeUInt32LE(zip64 ? 0xffffffff : 0, 42);
+      const localOffset = local.length + nameBytes.length + contents.length;
+      const centralSize = central.length + nameBytes.length + extra.length;
+      const end = Buffer.alloc(22);
+      end.writeUInt32LE(0x06054b50, 0);
+      end.writeUInt16LE(1, 8);
+      end.writeUInt16LE(1, 10);
+      end.writeUInt32LE(centralSize, 12);
+      end.writeUInt32LE(localOffset, 16);
+      return Buffer.concat([local, nameBytes, contents, central, nameBytes, extra, end]);
+    };
+
+    await writeFile(archive, makeSingleEntryZip(utf8Name, 0x800));
+    const utf8Failures = (await auditReleaseRoots([archive])).join("\n");
+    assert.ok(utf8Failures.includes("!/café/watcher-ready.json: private runtime state must not be packaged"));
+
+    const latin1Name = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74]);
+    await writeFile(archive, makeSingleEntryZip(latin1Name, 0));
+    assert.deepEqual(await auditReleaseRoots([archive]), []);
+
+    await writeFile(archive, makeSingleEntryZip(Buffer.from("public.txt", "utf8"), 0, { zip64: true }));
+    assert.deepEqual(await auditReleaseRoots([archive]), []);
+
+    await writeFile(
+      archive,
+      makeSingleEntryZip(Buffer.from("public.txt", "utf8"), 0, { zip64: true, includeZip64Extra: false }),
+    );
+    const missingZip64Failures = (await auditReleaseRoots([archive])).join("\n");
+    assert.match(missingZip64Failures, /missing ZIP64 extra field/u);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -88,41 +88,18 @@ async function removeBestEffort(path, label, warn) {
   }
 }
 
-// The audit that follows checks sizes, checksums and local headers; this reads only names and UNIX modes.
-function zipEntryModes(archive) {
-  let end = -1;
-  for (let offset = archive.length - 22; offset >= Math.max(0, archive.length - 22 - 0xffff); offset -= 1) {
-    if (archive.readUInt32LE(offset) !== 0x06054b50) continue;
-    if (offset + 22 + archive.readUInt16LE(offset + 20) !== archive.length) continue;
-    end = offset;
-    break;
-  }
-  if (end < 0) throw new Error("ZIP end-of-central-directory record not found");
-  const entryCount = archive.readUInt16LE(end + 10);
-  const centralSize = archive.readUInt32LE(end + 12);
-  let offset = archive.readUInt32LE(end + 16);
-  if (offset + centralSize !== end) throw new Error("invalid ZIP central directory bounds");
-  const modes = new Map();
-  for (let index = 0; index < entryCount; index += 1) {
-    if (offset + 46 > end || archive.readUInt32LE(offset) !== 0x02014b50)
-      throw new Error("invalid ZIP central directory entry");
-    const nameEnd = offset + 46 + archive.readUInt16LE(offset + 28);
-    const next = nameEnd + archive.readUInt16LE(offset + 30) + archive.readUInt16LE(offset + 32);
-    if (next > end) throw new Error("invalid ZIP entry bounds");
-    const name = archive.toString("utf8", offset + 46, nameEnd);
-    if (modes.has(name)) throw new Error(`duplicate ZIP entry ${name}`);
-    modes.set(name, archive.readUInt32LE(offset + 38) >>> 16);
-    offset = next;
-  }
-  if (offset !== end) throw new Error("ZIP central directory size mismatch");
-  return modes;
-}
-
+// The audit that follows checks sizes, checksums and local headers; this reads only central-directory names and UNIX modes.
 async function validateMacLauncherArchive(archivePath) {
   const label = `macOS launcher archive ${basename(archivePath)}`;
-  let modes;
+  const modes = new Map();
   try {
-    modes = zipEntryModes(await readFile(archivePath));
+    // Load lazily so isolated version-check fixtures that copy prepare-release.mjs alone still run.
+    const { readBoundedArchive, readCentralDirectory } = await import("./zip-reader.mjs");
+    const archive = await readBoundedArchive(archivePath);
+    for (const entry of readCentralDirectory(archive)) {
+      if (modes.has(entry.name)) throw new Error(`duplicate ZIP entry ${entry.name}`);
+      modes.set(entry.name, entry.mode);
+    }
   } catch (error) {
     throw new Error(`${label} is unreadable: ${String(error)}`);
   }
