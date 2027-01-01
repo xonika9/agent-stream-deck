@@ -192,7 +192,7 @@
     {
       "UUID": "com.xonika9.codex-deck.usage-limit",
       "Name": "Usage Limit",
-      "Tooltip": "Shows remaining usage for the selected provider and window.",
+      "Tooltip": "Shows used or remaining quota for the selected provider and window.",
       "Icon": "static/imgs/category-icon",
       "PropertyInspectorPath": "static/property-inspector/usage-limit.html",
       "Controllers": ["Keypad"],

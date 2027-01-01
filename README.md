@@ -137,7 +137,7 @@ Add **Usage Limit** for the existing circular display of consumed quota. Its num
 
 **Reset Credits (Read Only)** shows the number of credits Codex currently reports. The legacy action UUID is preserved for existing profiles. Pressing or holding the key does nothing; the plugin cannot consume reset credits. Usage-limit keys also have no press action: choose the displayed window in their settings, or leave Auto to use an available window.
 
-Usage and reset credits come from the local account source. macOS reads quota windows from CodexBar with reset counters overlaid from the attached Codex bridge, or from the bridge alone when no fresh CodexBar snapshot exists; T3 sources display the provider snapshot read from the local T3 Code app. Windows uses the local renderer query.
+Codex usage and reset credits come from the local account source. macOS reads quota windows from CodexBar with reset counters overlaid from the attached Codex bridge, or from the bridge alone when no fresh CodexBar snapshot exists; T3 sources display the provider snapshot read from the local T3 Code app, falling back to connected remote T3 Code over saved SSH when the local server lacks windows or is unreachable. Windows uses the local renderer query.
 
 ## Official keycap SVGs are not included
 
