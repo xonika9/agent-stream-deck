@@ -250,10 +250,20 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     assert.deepEqual(persisted, source.localHost);
   });
 
-  function mockBridgeDiscovery(context: TestContext, port: number) {
-    context.mock.method(fsPromises, "readFile", (async () =>
-      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
-    syncBuiltinESMExports();
+  async function writeBridgeState(port: number, lastGeneration?: null) {
+    const stateRoot =
+      process.platform === "darwin"
+        ? join(process.env.HOME!, "Library", "Application Support", "AgentDeck")
+        : join(process.env.LOCALAPPDATA!, "AgentDeck");
+    await fsPromises.mkdir(stateRoot, { recursive: true });
+    await fsPromises.writeFile(join(stateRoot, "codex-micro-bridge.json"), JSON.stringify({ port }));
+    if (lastGeneration === null) {
+      await fsPromises.writeFile(join(stateRoot, "watcher-state.json"), JSON.stringify({ lastGeneration: null }));
+    }
+  }
+
+  async function mockBridgeDiscovery(context: TestContext, port: number) {
+    await writeBridgeState(port);
     context.mock.method(
       globalThis,
       "fetch",
@@ -273,6 +283,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
   }
 
   function identities(context: TestContext, readHost: () => Promise<string>) {
+    const originalOpen = fsPromises.open;
     context.mock.method(fsPromises, "open", (async (path: unknown) => {
       if (!String(path).endsWith("host.json")) {
         throw Object.assign(new Error("isolated fixture file absent"), { code: "ENOENT" });
@@ -293,6 +304,10 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       };
     }) as unknown as typeof fsPromises.open);
     syncBuiltinESMExports();
+    context.after(() => {
+      fsPromises.open = originalOpen;
+      syncBuiltinESMExports();
+    });
   }
 
   for (const outcome of ["snapshot", "error"] as const) {
@@ -365,9 +380,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       for (const socket of server.clients) socket.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
-    context.mock.method(fsPromises, "readFile", (async () =>
-      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
-    syncBuiltinESMExports();
+    await writeBridgeState(port);
     context.mock.method(globalThis, "fetch", async (input: unknown) => {
       if (String(input).endsWith("/json/list")) {
         if (++lists === 1) await old.promise;
@@ -455,9 +468,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       for (const socket of server.clients) socket.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
-    context.mock.method(fsPromises, "readFile", (async () =>
-      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
-    syncBuiltinESMExports();
+    await writeBridgeState(port);
     context.mock.method(
       globalThis,
       "fetch",
@@ -531,9 +542,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       for (const socket of server.clients) socket.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
-    context.mock.method(fsPromises, "readFile", (async () =>
-      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
-    syncBuiltinESMExports();
+    await writeBridgeState(port);
     context.mock.method(
       globalThis,
       "fetch",
@@ -615,9 +624,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       for (const socket of server.clients) socket.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
-    context.mock.method(fsPromises, "readFile", (async () =>
-      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
-    syncBuiltinESMExports();
+    await writeBridgeState(port);
     context.mock.method(
       globalThis,
       "fetch",
@@ -675,9 +682,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     const address = http.address();
     assert.ok(address && typeof address !== "string");
     const port = address.port;
-    context.mock.method(fsPromises, "readFile", (async () =>
-      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
-    syncBuiltinESMExports();
+    await writeBridgeState(port);
     context.mock.method(
       globalThis,
       "fetch",
@@ -829,12 +834,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       await new Promise<void>((resolve) => fixture.close(() => resolve()));
       await new Promise<void>((resolve) => sink.close(() => resolve()));
     });
-    context.mock.method(fsPromises, "readFile", (async (path: unknown) => {
-      if (String(path).endsWith("codex-micro-bridge.json")) return JSON.stringify({ port });
-      if (String(path).endsWith("watcher-state.json")) return JSON.stringify({ lastGeneration: null });
-      throw Object.assign(new Error("isolated fixture file absent"), { code: "ENOENT" });
-    }) as unknown as typeof fsPromises.readFile);
-    syncBuiltinESMExports();
+    await writeBridgeState(port, null);
     const bridge = new CodexMicroRendererBridge(() => {});
     context.after(() => bridge.close());
     await assert.rejects(bridge.refresh());
@@ -876,9 +876,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       await new Promise<void>((resolve) => fixture.close(() => resolve()));
       await new Promise<void>((resolve) => sink.close(() => resolve()));
     });
-    context.mock.method(fsPromises, "readFile", (async () =>
-      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
-    syncBuiltinESMExports();
+    await writeBridgeState(port);
     const bridge = new CodexMicroRendererBridge(() => {});
     context.after(() => bridge.close());
     await assert.rejects(bridge.refresh());
@@ -904,11 +902,8 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     });
     await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
     const sinkPort = (sink.address() as import("node:net").AddressInfo).port;
-    let port = fixture.port;
     let targetUrl = "";
-    context.mock.method(fsPromises, "readFile", (async () =>
-      JSON.stringify({ port })) as unknown as typeof fsPromises.readFile);
-    syncBuiltinESMExports();
+    await writeBridgeState(fixture.port);
     context.mock.method(globalThis, "fetch", async (input: unknown) => {
       if (String(input).endsWith("/json/version")) return new Response("{}");
       return new Response(
@@ -954,7 +949,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     assert.equal(fixture.connections, 1);
 
     targetUrl = `ws://[::1]:${ipv6Fixture.port}/main`;
-    port = ipv6Fixture.port;
+    await writeBridgeState(ipv6Fixture.port);
     bridge.close();
     assert.equal((await bridge.refresh()).slots.length, 6);
     assert.equal(ipv6Fixture.connections, 1);
@@ -1120,7 +1115,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
         for (const socket of server.clients) socket.terminate();
         await new Promise<void>((resolve) => server.close(() => resolve()));
       });
-      mockBridgeDiscovery(context, port);
+      await mockBridgeDiscovery(context, port);
       const clientUrl = `ws://127.0.0.1:${port}/main`;
       const originalSend = WebSocket.prototype.send;
       let injected = false;
@@ -1213,7 +1208,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       }
       return Reflect.apply(originalSend, this, args);
     } as typeof WebSocket.prototype.send);
-    mockBridgeDiscovery(context, port);
+    await mockBridgeDiscovery(context, port);
     const bridge = new CodexMicroRendererBridge(() => {});
     context.after(async () => {
       bridge.close();
@@ -1259,7 +1254,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       for (const socket of server.clients) socket.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
-    mockBridgeDiscovery(context, port);
+    await mockBridgeDiscovery(context, port);
     const clientUrl = `ws://127.0.0.1:${port}/main`;
     const clientClosed = gate<void>();
     let captured = false;
