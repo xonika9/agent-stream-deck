@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import test, { type TestContext } from "node:test";
+import type { OpenCodeProcess } from "../src/opencode/contracts.js";
 import {
   parseSshTarget,
   sshCommonArgs,
   sshTunnelArgs,
+  terminateProcessGroup,
   tokenize,
   verifyLoopbackListenerPid,
   verifyLoopbackPortOwner,
@@ -266,4 +268,163 @@ test("verifyLoopbackPortOwner strictly validates numeric UID and PID fields", {
   assert.equal(await verifyLoopbackPortOwner(4096, 501.5), false);
   assert.equal(await verifyLoopbackPortOwner(0, 501), false);
   assert.equal(await verifyLoopbackPortOwner(4096, 501, AbortSignal.abort()), false);
+});
+
+function createFakeProcess(
+  pid: number,
+  exited: Promise<number | null>,
+  onKill?: (signal: NodeJS.Signals | number | undefined) => void,
+): OpenCodeProcess {
+  return {
+    pid,
+    stdout: "",
+    stderr: "",
+    exited,
+    write() {},
+    end() {},
+    kill(signal) {
+      onKill?.(signal);
+    },
+  };
+}
+
+test("terminateProcessGroup clears the 500 ms timer and skips SIGKILL when child exits on SIGTERM", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const processSignals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = [];
+  const childSignals: Array<NodeJS.Signals | number | undefined> = [];
+  context.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+    processSignals.push({ pid, signal });
+    return true;
+  });
+
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const scheduled: Array<{ delay: number | undefined; handle: unknown; unrefCalled: boolean }> = [];
+  const cleared: unknown[] = [];
+  context.mock.method(globalThis, "setTimeout", ((
+    fn: (...args: unknown[]) => void,
+    delay?: number,
+    ...args: unknown[]
+  ) => {
+    const handle = realSetTimeout(fn, delay, ...args);
+    const entry = { delay, handle, unrefCalled: false };
+    if (handle && typeof handle === "object" && "unref" in handle && typeof handle.unref === "function") {
+      const originalUnref = handle.unref.bind(handle);
+      handle.unref = () => {
+        entry.unrefCalled = true;
+        return originalUnref();
+      };
+    }
+    scheduled.push(entry);
+    return handle;
+  }) as typeof setTimeout);
+  context.mock.method(globalThis, "clearTimeout", ((handle?: ReturnType<typeof setTimeout>) => {
+    cleared.push(handle);
+    return realClearTimeout(handle);
+  }) as typeof clearTimeout);
+
+  const child = createFakeProcess(4321, Promise.resolve(0), (signal) => {
+    childSignals.push(signal);
+  });
+
+  await terminateProcessGroup(child);
+
+  if (process.platform !== "win32") {
+    assert.deepEqual(processSignals, [{ pid: -4321, signal: "SIGTERM" }]);
+    assert.deepEqual(childSignals, []);
+  } else {
+    assert.deepEqual(processSignals, []);
+    assert.deepEqual(childSignals, ["SIGTERM"]);
+  }
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0]!.delay, 500);
+  assert.equal(scheduled[0]!.unrefCalled, true);
+  assert.deepEqual(cleared, [scheduled[0]!.handle]);
+
+  context.mock.timers.tick(500);
+  await Promise.resolve();
+
+  if (process.platform !== "win32") {
+    assert.deepEqual(processSignals, [{ pid: -4321, signal: "SIGTERM" }]);
+  } else {
+    assert.deepEqual(childSignals, ["SIGTERM"]);
+  }
+});
+
+test("terminateProcessGroup sends SIGKILL only after the 500 ms grace period expires", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const processSignals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = [];
+  const childSignals: Array<NodeJS.Signals | number | undefined> = [];
+  context.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+    processSignals.push({ pid, signal });
+    return true;
+  });
+
+  const child = createFakeProcess(4322, new Promise<number | null>(() => {}), (signal) => {
+    childSignals.push(signal);
+  });
+
+  let settled = false;
+  const terminating = terminateProcessGroup(child).then(() => {
+    settled = true;
+  });
+
+  await Promise.resolve();
+  if (process.platform !== "win32") {
+    assert.deepEqual(processSignals, [{ pid: -4322, signal: "SIGTERM" }]);
+  } else {
+    assert.deepEqual(childSignals, ["SIGTERM"]);
+  }
+  assert.equal(settled, false);
+
+  context.mock.timers.tick(499);
+  await Promise.resolve();
+  if (process.platform !== "win32") {
+    assert.deepEqual(processSignals, [{ pid: -4322, signal: "SIGTERM" }]);
+  } else {
+    assert.deepEqual(childSignals, ["SIGTERM"]);
+  }
+  assert.equal(settled, false);
+
+  context.mock.timers.tick(1);
+  await terminating;
+  assert.equal(settled, true);
+  if (process.platform !== "win32") {
+    assert.deepEqual(processSignals, [
+      { pid: -4322, signal: "SIGTERM" },
+      { pid: -4322, signal: "SIGKILL" },
+    ]);
+    assert.deepEqual(childSignals, []);
+  } else {
+    assert.deepEqual(processSignals, []);
+    assert.deepEqual(childSignals, ["SIGTERM", "SIGKILL"]);
+  }
+});
+
+test("terminateProcessGroup ignores ESRCH errors from SIGTERM and its fallback", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const processSignals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = [];
+  const childSignals: Array<NodeJS.Signals | number | undefined> = [];
+  context.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+    processSignals.push({ pid, signal });
+    throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+  });
+
+  const child = createFakeProcess(4323, Promise.resolve(0), (signal) => {
+    childSignals.push(signal);
+    throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+  });
+
+  await terminateProcessGroup(child);
+
+  if (process.platform !== "win32") {
+    assert.deepEqual(processSignals, [{ pid: -4323, signal: "SIGTERM" }]);
+  } else {
+    assert.deepEqual(processSignals, []);
+  }
+  assert.deepEqual(childSignals, ["SIGTERM"]);
+
+  context.mock.timers.tick(500);
+  await Promise.resolve();
+  assert.deepEqual(childSignals, ["SIGTERM"]);
 });

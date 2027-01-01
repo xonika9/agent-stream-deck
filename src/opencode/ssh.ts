@@ -445,13 +445,34 @@ export async function verifyLoopbackPortOwner(
 }
 
 export async function terminateProcessGroup(child: OpenCodeProcess): Promise<void> {
-  try {
-    if (process.platform !== "win32") process.kill(-child.pid, "SIGTERM");
-    else child.kill("SIGTERM");
-  } catch {
-    child.kill("SIGTERM");
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+    }
+  } else {
+    try {
+      child.kill("SIGTERM");
+    } catch {}
   }
-  await Promise.race([child.exited, new Promise((resolve) => setTimeout(resolve, 500))]);
+  let exited = false;
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = await Promise.race([
+    child.exited.then(() => {
+      exited = true;
+      return false;
+    }),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), 500);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+  if (!timedOut || exited) return;
   try {
     if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
     else child.kill("SIGKILL");
