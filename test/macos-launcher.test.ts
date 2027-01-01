@@ -2680,11 +2680,43 @@ test("macOS launcher waits for a stopped current watcher to exit before bootstra
 }, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-reinstall-")));
   const spawnedChildren = new Set<ReturnType<typeof spawn>>();
+  const trackedWatcherPids = new Set<number>();
   const newWatcherPidPath = join(root, "new-watcher.pid");
-  const killPid = (pid: number) => {
+  const isPidAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== "ESRCH";
+    }
+  };
+  const stopWatcherPid = async (pid: number): Promise<void> => {
+    if (!isPidAlive(pid)) return;
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+    }
+    const termDeadline = Date.now() + 3_000;
+    while (isPidAlive(pid) && Date.now() < termDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    if (!isPidAlive(pid)) return;
     try {
       process.kill(pid, "SIGKILL");
-    } catch {}
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+    }
+    const killDeadline = Date.now() + 2_000;
+    while (isPidAlive(pid) && Date.now() < killDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  const readTrackedWatcherPid = async (): Promise<number | null> => {
+    const pid = Number((await readFile(newWatcherPidPath, "utf8").catch(() => "")).trim());
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    trackedWatcherPids.add(pid);
+    return pid;
   };
   try {
     const fixtureNode = join(root, ".nvm/versions/node/v24.0.0/bin");
@@ -2755,6 +2787,7 @@ setInterval(() => {}, 10_000);
         if (!newWatcher) return;
         const child = newWatcher;
         newWatcher = undefined;
+        child.once("exit", () => {});
         child.ref();
         child.kill("SIGTERM");
       });
@@ -2882,6 +2915,12 @@ setInterval(() => {}, 10_000);
       } finally {
         clearTimeout(timer);
         spawnedChildren.delete(child);
+        const watcherPid = await readTrackedWatcherPid();
+        if (watcherPid !== null) {
+          await stopWatcherPid(watcherPid);
+          if (!isPidAlive(watcherPid)) trackedWatcherPids.delete(watcherPid);
+        }
+        await rm(join(stateRoot, "watcher.lock"), { recursive: true, force: true });
       }
     };
 
@@ -2915,7 +2954,11 @@ setInterval(() => {}, 10_000);
     });
     assert.equal(delayedResult.status, 0, delayedResult.stderr || delayedResult.stdout);
     assert.match(delayedResult.stdout, /LaunchAgent installed and watcher running/);
+    if (delayed.child.exitCode === null) {
+      await once(delayed.child, "exit", { signal: AbortSignal.timeout(5_000) });
+    }
     assert.equal(delayed.child.exitCode, 0, "old watcher must have exited cleanly");
+    spawnedChildren.delete(delayed.child);
     const bootstrapState = JSON.parse(await readFile(bootstrapStatePath, "utf8")) as {
       oldPidAlive: boolean;
       oldPsCommand: string;
@@ -2988,8 +3031,10 @@ setInterval(() => {}, 10_000);
     for (const child of spawnedChildren) {
       if (child.exitCode === null) child.kill("SIGKILL");
     }
-    const leakedPid = Number((await readFile(newWatcherPidPath, "utf8").catch(() => "")).trim());
-    if (Number.isInteger(leakedPid) && leakedPid > 0) killPid(leakedPid);
+    await readTrackedWatcherPid();
+    for (const pid of trackedWatcherPids) {
+      await stopWatcherPid(pid);
+    }
     await rm(root, { recursive: true, force: true });
   }
 });
