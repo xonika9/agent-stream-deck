@@ -191,7 +191,9 @@ ${buildActiveCatalogDiscoveryExpression()}
   for (const client of queryClients) {
     try {
       const query = client.getQueryCache().getAll().find((candidate) =>
-        JSON.stringify(candidate.queryKey) === '["rate-limit-status"]'
+        Array.isArray(candidate?.queryKey) &&
+        candidate.queryKey.length === 1 &&
+        candidate.queryKey[0] === 'rate-limit-status'
       );
       const refreshKey = Symbol.for('codex-deck-rate-limit-refresh-at');
       const now = Date.now();

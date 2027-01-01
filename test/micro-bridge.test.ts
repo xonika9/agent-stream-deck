@@ -1598,7 +1598,11 @@ test("64 KiB snapshot budget omits the optional catalog without truncating the b
 });
 
 /** Runs the real snapshot expression against a fake renderer whose React tree exposes one rate-limit query. */
-function createUsageHarness(dataUpdatedAt: number, fetch: () => Promise<unknown>) {
+function createUsageHarness(
+  dataUpdatedAt: number,
+  fetch: () => Promise<unknown>,
+  options: { leadingQueries?: unknown[]; includeRateLimitQuery?: boolean } = {},
+) {
   const clock = { now: 1_000_000_000 };
   // The expression imports its modules by asset URL; a data URL carries both the code and that asset name.
   const moduleUrl = `data:text/javascript,${encodeURIComponent(`
@@ -1623,8 +1627,12 @@ function createUsageHarness(dataUpdatedAt: number, fetch: () => Promise<unknown>
       },
     },
   };
+  const queries = [
+    ...(options.leadingQueries ?? [{ queryKey: ["other"] }]),
+    ...(options.includeRateLimitQuery === false ? [] : [query]),
+  ];
   const client = {
-    getQueryCache: () => ({ getAll: () => [{ queryKey: ["other"] }, query] }),
+    getQueryCache: () => ({ getAll: () => queries }),
     getQueryData: () => undefined,
   };
   const slots = Array.from({ length: 6 }, (_, id) => ({ id, threadKey: null, title: null, status: "off" }));
@@ -1701,6 +1709,85 @@ test("the renderer snapshot extracts account limits and refreshes stale ones wit
 test("the renderer snapshot does not refresh account limits younger than 15 seconds", async () => {
   const harness = createUsageHarness(999_985_001, async () => assert.fail("fresh limits must not be fetched"));
   assert.equal((await harness.snapshot()).usage?.windows.length, 2);
+});
+
+test("the renderer snapshot finds rate limits past unserializable query keys and ignores near-match keys", async () => {
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  const decoyState = {
+    dataUpdatedAt: 999_999_000,
+    data: {
+      rate_limit: {
+        primary_window: { used_percent: 99, limit_window_seconds: 18_000, reset_at: 1_900_000_000 },
+      },
+      rate_limit_reset_credits: { available_count: 9, applicable_available_count: 9 },
+    },
+  };
+  const nearMatchQueries = [
+    { queryKey: ["rate-limit-status", "extra"], state: decoyState },
+    { queryKey: "rate-limit-status", state: decoyState },
+    { queryKey: { 0: "rate-limit-status", length: 1 }, state: decoyState },
+    { queryKey: null, state: decoyState },
+    null,
+  ];
+  const unserializableQueries = [
+    { queryKey: [1n] },
+    { queryKey: [circular] },
+    { queryKey: circular },
+    {
+      queryKey: [
+        {
+          toJSON() {
+            throw new Error("unserializable queryKey");
+          },
+        },
+      ],
+    },
+    {
+      queryKey: {
+        toJSON() {
+          throw new Error("unserializable queryKey");
+        },
+      },
+    },
+  ];
+
+  const harness = createUsageHarness(999_999_000, async () => assert.fail("fresh limits must not be fetched"), {
+    leadingQueries: [...unserializableQueries, ...nearMatchQueries],
+  });
+  assert.deepEqual((await harness.snapshot()).usage, {
+    windows: [
+      {
+        id: "five-hour",
+        kind: "five-hour",
+        usedPercent: 26,
+        remainingPercent: 74,
+        windowDurationMins: 300,
+        resetsAt: 1_800_000_000_000,
+      },
+      {
+        id: "weekly",
+        kind: "weekly",
+        usedPercent: 88,
+        remainingPercent: 12,
+        windowDurationMins: 10_080,
+        resetsAt: 1_800_500_000_000,
+      },
+    ],
+    observedAt: 999_999_000,
+    resetCreditsAvailable: 2,
+    resetCreditsApplicable: 1,
+  });
+
+  const unmatchedHarness = createUsageHarness(
+    999_999_000,
+    async () => assert.fail("unmatched queries must not be fetched"),
+    {
+      leadingQueries: [...unserializableQueries, ...nearMatchQueries],
+      includeRateLimitQuery: false,
+    },
+  );
+  assert.equal((await unmatchedHarness.snapshot()).usage, undefined);
 });
 
 test("renderer bridge prefers the main index document over macOS avatar surfaces", () => {
