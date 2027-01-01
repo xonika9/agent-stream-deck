@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import test, { type TestContext } from "node:test";
 import {
   fetchDiscoveryJson,
@@ -68,8 +68,8 @@ async function startLoopbackServer(
   };
 }
 
-async function getClosedLoopbackPort(): Promise<number> {
-  const server = createServer();
+async function startDroppingLoopbackServer(context: TestContext): Promise<number> {
+  const server = createTcpServer((socket) => socket.destroy());
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
@@ -77,9 +77,10 @@ async function getClosedLoopbackPort(): Promise<number> {
       resolve();
     });
   });
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
+  context.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  return (server.address() as AddressInfo).port;
 }
 
 test("validateDebuggerSocketUrl accepts loopback IPv4 and IPv6 ws URLs on the matching port", () => {
@@ -321,9 +322,16 @@ test("isDebugPort accepts healthy loopback /json/version responses and cancels b
   }
 });
 
-test("isDebugPort handles real loopback server responses, redirects, unreachable ports, and aborts", async (context) => {
+test("isDebugPort handles real loopback server responses, redirects, dropped connections, and aborts", async (context) => {
   let mode: "ok" | "error" | "redirect" = "ok";
+  let redirectTargetHits = 0;
   const server = await startLoopbackServer(context, (request, response) => {
+    if (request.url === "/other") {
+      redirectTargetHits += 1;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ Browser: "Chrome/130.0.0.0" }));
+      return;
+    }
     if (request.url !== "/json/version") {
       response.writeHead(404);
       response.end();
@@ -351,10 +359,11 @@ test("isDebugPort handles real loopback server responses, redirects, unreachable
 
   mode = "redirect";
   assert.equal(await isDebugPort(server.port, signal), false);
+  assert.equal(redirectTargetHits, 0);
 
   mode = "ok";
   assert.equal(await isDebugPort(server.port, AbortSignal.abort()), false);
 
-  const closedPort = await getClosedLoopbackPort();
-  assert.equal(await isDebugPort(closedPort, signal), false);
+  const droppingPort = await startDroppingLoopbackServer(context);
+  assert.equal(await isDebugPort(droppingPort, signal), false);
 });
