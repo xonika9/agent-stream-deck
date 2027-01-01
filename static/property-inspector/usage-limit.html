@@ -15,7 +15,7 @@
     <span>Limit window</span>
     <select id="mode"></select>
   </label>
-  <p>Automatic prefers the 5-hour window and falls back to weekly when the provider does not offer it. T3 sources read limits from the local T3 Code app on macOS.</p>
+  <p>Automatic prefers the 5-hour window and falls back to weekly when the provider does not offer it. T3 sources read limits from the local T3 Code app on macOS, falling back to connected remote T3 Code over saved SSH.</p>
   <label>
     <span>Show remaining</span>
     <input id="remaining" type="checkbox">
@@ -65,7 +65,9 @@
     }
 
     window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, info, actionInfo) => {
-      const action = JSON.parse(actionInfo);
+      const parsedAction = parseJson(actionInfo);
+      const action =
+        typeof parsedAction === "object" && parsedAction !== null && !Array.isArray(parsedAction) ? parsedAction : {};
       // Stream Deck accepts a property inspector's commands only under its own UUID, not the action context.
       context = uuid;
       settings = action.payload?.settings ?? {};
@@ -81,7 +83,7 @@
         },
         onMessage: (message) => {
           const event = parseJson(message.data);
-          if (event?.event !== "didReceiveSettings" || event.context !== action.context) return;
+          if (event?.event !== "didReceiveSettings" || !action.context || event.context !== action.context) return;
           const received = event.payload?.settings;
           if (typeof received !== "object" || received === null || Array.isArray(received)) return;
           settings = received;

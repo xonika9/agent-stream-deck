@@ -65,6 +65,9 @@ async function loadInspector(page: string, ids: string[]) {
       info: unknown,
       actionInfo: string,
     ) => void;
+    StreamDeckInspector?: {
+      optionHtml: (options: Array<[string, string]>, selected: string) => string;
+    };
   } = {};
   const context = {
     window,
@@ -74,20 +77,22 @@ async function loadInspector(page: string, ids: string[]) {
   runInNewContext(sharedScript, context);
   runInNewContext(script, context);
   const element = (id: string): FakeSelect => elements.get(id)!;
-  const connect = (settings: Record<string, unknown> = {}, platform = "mac"): FakeWebSocket => {
+  const connectRaw = (actionInfo: string, platform = "mac"): FakeWebSocket => {
     window.connectElgatoStreamDeckSocket?.(
       28196,
       "inspector-context",
       "registerPropertyInspector",
       // Stream Deck passes both info and actionInfo as JSON strings.
       JSON.stringify({ application: { platform } }),
-      JSON.stringify({ context: "action-context", payload: { settings } }),
+      actionInfo,
     );
     const socket = sockets.at(-1);
     assert.ok(socket, "inspector opened a socket");
     socket.open();
     return socket;
   };
+  const connect = (settings: Record<string, unknown> = {}, platform = "mac"): FakeWebSocket =>
+    connectRaw(JSON.stringify({ context: "action-context", payload: { settings } }), platform);
   const change = (id: string, value: string): void => {
     element(id).value = value;
     element(id).listeners.get("change")?.({ target: element(id) });
@@ -104,7 +109,7 @@ async function loadInspector(page: string, ids: string[]) {
         assert.equal(message.context, "inspector-context");
         return message.payload as Record<string, unknown>;
       });
-  return { html, element, connect, change, toggle, settingsSent };
+  return { html, element, connect, connectRaw, change, toggle, settingsSent, inspector: window.StreamDeckInspector! };
 }
 
 test("usage limit keeps legacy mode and offers only the source windows", async () => {
@@ -512,4 +517,102 @@ test("usage overview applies current settings updates without echoing and ignore
       showRemaining: false,
     },
   ]);
+});
+
+test("optionHtml escapes HTML attribute and text characters", async () => {
+  const { inspector } = await loadInspector("usage-limit.html", ["source", "mode", "remaining"]);
+  assert.equal(
+    inspector.optionHtml([["a&b<c>d\"e'f", "Label & <tag> \"quoted\" 'single'"]], "a&b<c>d\"e'f"),
+    '<option value="a&amp;b&lt;c&gt;d&quot;e&#39;f" selected>Label &amp; &lt;tag&gt; &quot;quoted&quot; &#39;single&#39;</option>',
+  );
+  assert.equal(
+    inspector.optionHtml([["plain", "Claude & GPT"]], "other"),
+    '<option value="plain">Claude &amp; GPT</option>',
+  );
+});
+
+test("usage limit and usage overview ignore malformed actionInfo JSON without throwing", async () => {
+  const limit = await loadInspector("usage-limit.html", ["source", "mode", "remaining"]);
+  for (const raw of ["{bad json", "null", "[]", '"text"']) {
+    const socket = limit.connectRaw(raw);
+    assert.equal(limit.element("source").value, "codex-auto");
+    assert.equal(limit.element("mode").value, "auto");
+    assert.equal(limit.element("remaining").checked, false);
+    socket.receiveEvent({
+      event: "didReceiveSettings",
+      payload: { settings: { source: "t3-claude", mode: "weekly-fable", showRemaining: true } },
+    });
+    assert.equal(limit.element("source").value, "codex-auto");
+    assert.deepEqual(limit.settingsSent(socket), []);
+  }
+
+  const overview = await loadInspector("usage-overview.html", ["source", "layout", "top", "bottom", "remaining"]);
+  for (const raw of ["{bad json", "null", "[]", '"text"']) {
+    const socket = overview.connectRaw(raw);
+    assert.equal(overview.element("source").value, "codex-auto");
+    assert.equal(overview.element("layout").value, "bars");
+    assert.equal(overview.element("top").value, "five-hour");
+    assert.equal(overview.element("bottom").value, "weekly");
+    assert.equal(overview.element("remaining").checked, false);
+    socket.receiveEvent({
+      event: "didReceiveSettings",
+      payload: { settings: { source: "t3-opencode", overviewLayout: "split", showRemaining: true } },
+    });
+    assert.equal(overview.element("source").value, "codex-auto");
+    assert.deepEqual(overview.settingsSent(socket), []);
+  }
+});
+
+test("usage overview normalizes invalid overviewLayout when changing layout or saving after open", async () => {
+  const { element, connect, change, toggle, settingsSent } = await loadInspector("usage-overview.html", [
+    "source",
+    "layout",
+    "top",
+    "bottom",
+    "remaining",
+  ]);
+  const socket = connect({
+    source: "codex-auto",
+    topWindow: "five-hour",
+    bottomWindow: "weekly",
+    overviewLayout: "stacked",
+  });
+  assert.equal(element("layout").value, "bars");
+  assert.deepEqual(settingsSent(socket), []);
+
+  toggle("remaining", true);
+  assert.deepEqual(settingsSent(socket).at(-1), {
+    source: "codex-auto",
+    topWindow: "five-hour",
+    bottomWindow: "weekly",
+    overviewLayout: "bars",
+    showRemaining: true,
+  });
+
+  change("layout", "invalid-layout");
+  assert.equal(element("layout").value, "bars");
+  assert.deepEqual(settingsSent(socket).at(-1), {
+    source: "codex-auto",
+    topWindow: "five-hour",
+    bottomWindow: "weekly",
+    overviewLayout: "bars",
+    showRemaining: true,
+  });
+});
+
+test("usage inspector help copy matches split-ring geometry and T3 SSH fallback", async () => {
+  const overview = await loadInspector("usage-overview.html", ["source", "layout", "top", "bottom", "remaining"]);
+  assert.match(overview.html, /The top bar, left ring or top half shows the first window;/);
+  assert.match(overview.html, /the bottom bar, right ring or bottom half shows the second\./);
+  assert.doesNotMatch(overview.html, /left half|right half/);
+  assert.match(
+    overview.html,
+    /T3 sources read limits from the local T3 Code app on macOS, falling back to connected remote T3 Code over saved SSH\./,
+  );
+
+  const limit = await loadInspector("usage-limit.html", ["source", "mode", "remaining"]);
+  assert.match(
+    limit.html,
+    /T3 sources read limits from the local T3 Code app on macOS, falling back to connected remote T3 Code over saved SSH\./,
+  );
 });

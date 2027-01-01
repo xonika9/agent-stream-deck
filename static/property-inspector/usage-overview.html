@@ -23,7 +23,7 @@
     <span>Bottom bar</span>
     <select id="bottom"></select>
   </label>
-  <p>The top bar, left ring or left half shows the first window; the bottom bar, right ring or right half shows the second. A window the subscription does not offer renders as a dash. T3 sources read limits from the local T3 Code app on macOS.</p>
+  <p>The top bar, left ring or top half shows the first window; the bottom bar, right ring or bottom half shows the second. A window the subscription does not offer renders as a dash. T3 sources read limits from the local T3 Code app on macOS, falling back to connected remote T3 Code over saved SSH.</p>
   <label>
     <span>Show remaining</span>
     <input id="remaining" type="checkbox">
@@ -62,7 +62,7 @@
     }
 
     function normalizeLayout(value) {
-      return value === "rings" || value === "split" ? value : "bars";
+      return LAYOUT_OPTIONS.some(([option]) => option === value) ? value : "bars";
     }
 
     function normalize() {
@@ -71,11 +71,19 @@
       const bars = BAR_OPTIONS[barGroup(source)].map(([value]) => value);
       const topWindow = normalizeBar(bars, settings.topWindow, "five-hour");
       const bottomWindow = normalizeBar(bars, settings.bottomWindow, "weekly");
+      const overviewLayout =
+        settings.overviewLayout === undefined ? undefined : normalizeLayout(settings.overviewLayout);
       const changed =
         (settings.source !== undefined && source !== settings.source) ||
         (settings.topWindow !== undefined && topWindow !== settings.topWindow) ||
         (settings.bottomWindow !== undefined && bottomWindow !== settings.bottomWindow);
-      settings = { ...settings, source, topWindow, bottomWindow };
+      settings = {
+        ...settings,
+        source,
+        topWindow,
+        bottomWindow,
+        ...(overviewLayout === undefined ? {} : { overviewLayout }),
+      };
       return changed;
     }
 
@@ -94,7 +102,9 @@
     }
 
     window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, info, actionInfo) => {
-      const action = JSON.parse(actionInfo);
+      const parsedAction = parseJson(actionInfo);
+      const action =
+        typeof parsedAction === "object" && parsedAction !== null && !Array.isArray(parsedAction) ? parsedAction : {};
       // Stream Deck accepts a property inspector's commands only under its own UUID, not the action context.
       context = uuid;
       settings = action.payload?.settings ?? {};
@@ -110,7 +120,7 @@
         },
         onMessage: (message) => {
           const event = parseJson(message.data);
-          if (event?.event !== "didReceiveSettings" || event.context !== action.context) return;
+          if (event?.event !== "didReceiveSettings" || !action.context || event.context !== action.context) return;
           const received = event.payload?.settings;
           if (typeof received !== "object" || received === null || Array.isArray(received)) return;
           settings = received;
