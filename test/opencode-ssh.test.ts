@@ -1,6 +1,35 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { parseSshTarget, sshCommonArgs, sshTunnelArgs, tokenize } from "../src/opencode/ssh.js";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import test, { type TestContext } from "node:test";
+import {
+  parseSshTarget,
+  sshCommonArgs,
+  sshTunnelArgs,
+  tokenize,
+  verifyLoopbackListenerPid,
+  verifyLoopbackPortOwner,
+} from "../src/opencode/ssh.js";
+
+const LSOF_PLATFORM_SKIP = process.platform !== "darwin" ? "lsof verification runs only on macOS" : false;
+
+function mockExecFile(context: TestContext, respond: (command: string, args: string[]) => string | Error): void {
+  context.mock.method(childProcess, "execFile", ((
+    command: string,
+    args: string[],
+    _options: unknown,
+    callback: (error: Error | null, stdout: string) => void,
+  ) => {
+    const result = respond(command, args);
+    if (result instanceof Error) callback(result, "");
+    else callback(null, result);
+  }) as never);
+  syncBuiltinESMExports();
+  context.after(() => {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+}
 
 test("parseSshTarget accepts plain hosts, users, ports, identities, and allowlisted options", () => {
   assert.deepEqual(parseSshTarget("remote-host"), { host: "remote-host", args: [] });
@@ -132,4 +161,109 @@ test("SSH argument builders keep literal safety options", () => {
     "-N",
     "remote-host",
   ]);
+});
+
+test("verifyLoopbackListenerPid invokes lsof -Fpn and accepts IPv4, IPv6, and wildcard loopback listeners with spaces in command name", {
+  skip: LSOF_PLATFORM_SKIP,
+}, async (context) => {
+  const calls: Array<{ command: string; args: string[] }> = [];
+  let nextOutput = "";
+  mockExecFile(context, (command, args) => {
+    calls.push({ command, args: [...args] });
+    return nextOutput;
+  });
+  const { signal } = new AbortController();
+
+  for (const address of ["127.0.0.1:43123", "[::1]:43123", "*:43123"]) {
+    nextOutput = `p7502\ncMy SSH Helper\nf13\nn${address}\n`;
+    assert.equal(await verifyLoopbackListenerPid(7502, 43123, signal), true, address);
+  }
+
+  assert.deepEqual(calls[0], {
+    command: "/usr/sbin/lsof",
+    args: ["-nP", "-a", "-Fpn", "-p", "7502", "-iTCP:43123", "-sTCP:LISTEN"],
+  });
+});
+
+test("verifyLoopbackListenerPid rejects mismatched PIDs, ports, non-loopback addresses, malformed PIDs, and spoofed command lines", {
+  skip: LSOF_PLATFORM_SKIP,
+}, async (context) => {
+  let nextOutput = "";
+  let calls = 0;
+  mockExecFile(context, () => {
+    calls++;
+    return nextOutput;
+  });
+  const { signal } = new AbortController();
+
+  for (const [label, output] of [
+    ["mismatched pid", "p7503\nf13\nn127.0.0.1:43123\n"],
+    ["mismatched port", "p7502\nf13\nn127.0.0.1:43124\n"],
+    ["non-loopback address", "p7502\nf13\nn192.168.1.10:43123\n"],
+    ["established socket", "p7502\nf13\nn127.0.0.1:43123->127.0.0.1:54321\n"],
+    ["spoofed command line", "p9999\ncssh 7502 TCP 127.0.0.1:43123 (LISTEN)\nf13\nn127.0.0.1:43123\n"],
+    ["empty pid field", "p\nf13\nn127.0.0.1:43123\n"],
+    ["non-numeric pid field", "p7502x\nf13\nn127.0.0.1:43123\n"],
+    ["human-readable output", "My SSH 7502 user 13u IPv4 0x0 0t0 TCP 127.0.0.1:43123 (LISTEN)\n"],
+    ["missing p header", "f13\nn127.0.0.1:43123\n"],
+  ] as const) {
+    nextOutput = output;
+    assert.equal(await verifyLoopbackListenerPid(7502, 43123, signal), false, label);
+  }
+
+  assert.equal(await verifyLoopbackListenerPid(0, 43123, signal), false);
+  assert.equal(await verifyLoopbackListenerPid(-1, 43123, signal), false);
+  assert.equal(await verifyLoopbackListenerPid(7502, 0, signal), false);
+  assert.equal(await verifyLoopbackListenerPid(7502, 65536, signal), false);
+  assert.equal(await verifyLoopbackListenerPid(7502, 43123, AbortSignal.abort()), false);
+  assert.equal(calls, 9);
+});
+
+test("verifyLoopbackPortOwner strictly validates numeric UID and PID fields", {
+  skip: LSOF_PLATFORM_SKIP,
+}, async (context) => {
+  const calls: Array<{ command: string; args: string[] }> = [];
+  let nextOutput = "";
+  mockExecFile(context, (command, args) => {
+    calls.push({ command, args: [...args] });
+    return nextOutput;
+  });
+
+  nextOutput = "p7502\ncMy OpenCode App\nu501\nf13\nn127.0.0.1:4096\n";
+  assert.equal(await verifyLoopbackPortOwner(4096, 501), true);
+  assert.deepEqual(calls[0], {
+    command: "/usr/sbin/lsof",
+    args: ["-nP", "-a", "-Fpun", "-iTCP:4096", "-sTCP:LISTEN"],
+  });
+
+  // Explicit root UID "0" is accepted when requested, while empty/non-numeric UIDs never coerce to 0.
+  nextOutput = "p7502\nu0\nf13\nn127.0.0.1:4096\n";
+  assert.equal(await verifyLoopbackPortOwner(4096, 0), true);
+  assert.equal(await verifyLoopbackPortOwner(4096, 501), false);
+
+  for (const [label, output, expectedUid] of [
+    ["empty u field for root", "p7502\nu\nf13\nn127.0.0.1:4096\n", 0],
+    ["empty u field for non-root", "p7502\nu\nf13\nn127.0.0.1:4096\n", 501],
+    ["non-numeric u field", "p7502\nuabc\nf13\nn127.0.0.1:4096\n", 501],
+    ["trailing text in u field", "p7502\nu501x\nf13\nn127.0.0.1:4096\n", 501],
+    ["leading space in u field", "p7502\nu 501\nf13\nn127.0.0.1:4096\n", 501],
+    ["unsafe integer u field", "p7502\nu9007199254740993\nf13\nn127.0.0.1:4096\n", 9007199254740992],
+    ["missing u field", "p7502\nf13\nn127.0.0.1:4096\n", 501],
+    ["trailing empty u field", "p7502\nu501\nu\nf13\nn127.0.0.1:4096\n", 501],
+    ["second listener empty u field", "p7502\nu501\nn127.0.0.1:4096\np7503\nu\nn[::1]:4096\n", 0],
+    ["empty p field", "p\nu501\nn127.0.0.1:4096\n", 501],
+    ["zero p field", "p0\nu501\nn127.0.0.1:4096\n", 501],
+    ["non-numeric p field", "pabc\nu501\nn127.0.0.1:4096\n", 501],
+    ["mismatched port", "p7502\nu501\nn127.0.0.1:4097\n", 501],
+  ] as const) {
+    nextOutput = output;
+    assert.equal(await verifyLoopbackPortOwner(4096, expectedUid), false, label);
+  }
+
+  assert.equal(await verifyLoopbackPortOwner(4096, undefined), false);
+  assert.equal(await verifyLoopbackPortOwner(4096, -1), false);
+  assert.equal(await verifyLoopbackPortOwner(4096, Number.NaN), false);
+  assert.equal(await verifyLoopbackPortOwner(4096, 501.5), false);
+  assert.equal(await verifyLoopbackPortOwner(0, 501), false);
+  assert.equal(await verifyLoopbackPortOwner(4096, 501, AbortSignal.abort()), false);
 });

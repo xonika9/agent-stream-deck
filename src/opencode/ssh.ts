@@ -351,21 +351,60 @@ export async function waitForLoopbackPort(port: number, timeoutMs: number, signa
   return false;
 }
 
+const LOOPBACK_LISTENER_NAME = /^(?:127\.0\.0\.1|\[::1\]|\*):(\d+)$/u;
+
+function parseNonNegativeSafeInt(value: string): number | undefined {
+  if (!/^\d+$/u.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function parseLsofRecords(output: string): Array<{ pid?: number; uid?: number; names: string[] }> {
+  const records: Array<{ pid?: number; uid?: number; names: string[] }> = [];
+  let current: { pid?: number; uid?: number; names: string[] } | undefined;
+  for (const line of output.split("\n")) {
+    const field = line.slice(0, 1);
+    const value = line.slice(1);
+    if (field === "p") {
+      current = { pid: parseNonNegativeSafeInt(value), names: [] };
+      records.push(current);
+    } else if (field === "u" && current) {
+      current.uid = parseNonNegativeSafeInt(value);
+    } else if (field === "n" && current) {
+      current.names.push(value);
+    }
+  }
+  return records;
+}
+
 // The reserved port is free until ssh binds it, so whatever answers there may belong to another process.
 export async function verifyLoopbackListenerPid(pid: number, port: number, signal: AbortSignal): Promise<boolean> {
   if (process.platform !== "darwin") return true;
+  if (
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    !Number.isSafeInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    signal.aborted
+  )
+    return false;
   const output = await new Promise<string>((resolve) => {
     execFile(
       "/usr/sbin/lsof",
-      ["-nP", "-a", "-p", String(pid), `-iTCP:${port}`, "-sTCP:LISTEN"],
+      ["-nP", "-a", "-Fpn", "-p", String(pid), `-iTCP:${port}`, "-sTCP:LISTEN"],
       { timeout: 3_000, signal, env: { PATH: "/usr/bin:/bin:/usr/sbin", LC_ALL: "C" } },
       (error, stdout) => resolve(error ? "" : stdout),
     );
   });
-  return output.split("\n").some((line) => {
-    const match = /\sTCP (?:127\.0\.0\.1|\[::1\]|\*):(\d+) \(LISTEN\)$/u.exec(line.trimEnd());
-    return match !== null && Number(match[1]) === port && line.trim().split(/\s+/u)[1] === String(pid);
-  });
+  return parseLsofRecords(output).some(
+    (record) =>
+      record.pid === pid &&
+      record.names.some((name) => {
+        const match = LOOPBACK_LISTENER_NAME.exec(name);
+        return match !== null && parseNonNegativeSafeInt(match[1]!) === port;
+      }),
+  );
 }
 
 // The local registration names a loopback port, but a different local account can take over a stale one.
@@ -375,7 +414,16 @@ export async function verifyLoopbackPortOwner(
   signal?: AbortSignal,
 ): Promise<boolean> {
   if (process.platform !== "darwin") return true;
-  if (uid === undefined || signal?.aborted) return false;
+  if (
+    uid === undefined ||
+    !Number.isSafeInteger(uid) ||
+    uid < 0 ||
+    !Number.isSafeInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    signal?.aborted
+  )
+    return false;
   const output = await new Promise<string>((resolve) => {
     execFile(
       "/usr/sbin/lsof",
@@ -384,23 +432,16 @@ export async function verifyLoopbackPortOwner(
       (error, stdout) => resolve(error ? "" : stdout),
     );
   });
-  const records: Array<{ uid?: number; listening: boolean }> = [];
-  let current: { uid?: number; listening: boolean } | undefined;
-  for (const line of output.split("\n")) {
-    const field = line.slice(0, 1);
-    const value = line.slice(1);
-    if (field === "p") {
-      current = { listening: false };
-      records.push(current);
-    } else if (field === "u" && current) {
-      current.uid = Number(value);
-    } else if (field === "n" && current) {
-      const match = /:(\d+)$/u.exec(value);
-      if (match && Number(match[1]) === port) current.listening = true;
-    }
-  }
-  const listeners = records.filter((record) => record.listening);
-  return listeners.length > 0 && listeners.every((listener) => listener.uid === uid);
+  const listeners = parseLsofRecords(output).filter((record) =>
+    record.names.some((name) => {
+      const match = /:(\d+)$/u.exec(name);
+      return match !== null && parseNonNegativeSafeInt(match[1]!) === port;
+    }),
+  );
+  return (
+    listeners.length > 0 &&
+    listeners.every((listener) => listener.pid !== undefined && listener.pid > 0 && listener.uid === uid)
+  );
 }
 
 export async function terminateProcessGroup(child: OpenCodeProcess): Promise<void> {
