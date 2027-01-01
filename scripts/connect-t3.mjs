@@ -6,10 +6,55 @@ import { isT3Token, readLocalRuntime } from "./t3-validation.mjs";
 
 const SHELL_PATH = "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1";
 const MAX_STDIN_BYTES = 16 * 1024;
+const MAX_RESPONSE_BYTES = MAX_STDIN_BYTES;
 const REQUIRED_SCOPE = "orchestration:read";
 
 function isReadOnlyScopes(scopes) {
   return Array.isArray(scopes) && scopes.length === 1 && scopes[0] === REQUIRED_SCOPE;
+}
+
+function responseSizeAllowed(response, maximumBytes) {
+  const length = response.headers.get("content-length");
+  return length === null || (/^\d+$/u.test(length) && Number(length) <= maximumBytes);
+}
+
+async function cancelResponseBody(response) {
+  try {
+    await response.body?.cancel();
+  } catch {
+    /* The body may already be closed or locked by a previous reader. */
+  }
+}
+
+async function readBoundedJsonObject(response, maximumBytes, invalidMessage) {
+  if (!responseSizeAllowed(response, maximumBytes)) {
+    await cancelResponseBody(response);
+    throw new Error("T3 Code response is too large.");
+  }
+  const body = response.body;
+  if (!body) throw new Error(invalidMessage);
+  const reader = body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      total += next.value.byteLength;
+      if (total > maximumBytes) throw new Error("T3 Code response is too large.");
+      chunks.push(next.value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  const parsed = JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(invalidMessage);
+  }
+  return parsed;
 }
 
 function parseStdin(raw) {
@@ -39,12 +84,19 @@ async function verifySession(origin, token) {
     redirect: "error",
     signal: AbortSignal.timeout(4000),
   });
-  if (!check.ok) throw new Error("T3 Code rejected the session; configuration was not changed.");
-  const verified = await check.json();
+  if (!check.ok) {
+    await cancelResponseBody(check);
+    throw new Error("T3 Code rejected the session; configuration was not changed.");
+  }
+  const verified = await readBoundedJsonObject(
+    check,
+    MAX_RESPONSE_BYTES,
+    "T3 Code session is not a read-only bearer token.",
+  );
   if (
-    verified?.authenticated !== true ||
-    verified?.sessionMethod !== "bearer-access-token" ||
-    !isReadOnlyScopes(verified?.scopes)
+    verified.authenticated !== true ||
+    verified.sessionMethod !== "bearer-access-token" ||
+    !isReadOnlyScopes(verified.scopes)
   )
     throw new Error("T3 Code session is not a read-only bearer token.");
 }
@@ -66,8 +118,15 @@ async function exchangePairing(origin, credential) {
       client_os: "macOS",
     }),
   });
-  if (!exchange.ok) throw new Error("T3 Code rejected pairing; configuration was not changed.");
-  const session = await exchange.json();
+  if (!exchange.ok) {
+    await cancelResponseBody(exchange);
+    throw new Error("T3 Code rejected pairing; configuration was not changed.");
+  }
+  const session = await readBoundedJsonObject(
+    exchange,
+    MAX_RESPONSE_BYTES,
+    "T3 Code did not issue a read-only session.",
+  );
   const token = session.access_token;
   if (session.token_type !== "Bearer" || session.scope !== REQUIRED_SCOPE || !isT3Token(token))
     throw new Error("T3 Code did not issue a read-only session.");
@@ -80,7 +139,7 @@ async function verifyShell(origin, token) {
     redirect: "error",
     signal: AbortSignal.timeout(4000),
   });
-  await response.body?.cancel();
+  await cancelResponseBody(response);
   if (!response.ok) throw new Error("T3 Code rejected the connection; configuration was not changed.");
 }
 

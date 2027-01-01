@@ -1050,6 +1050,267 @@ test("writeT3Config tolerates stale PID temp files, syncs before rename, and pre
   }
 });
 
+test("T3 connector rejects oversized JSON responses on session verification and pairing exchange", {
+  skip: process.platform !== "darwin",
+  timeout: 15_000,
+}, async (context) => {
+  const home = await mkdtemp(join(tmpdir(), "deck-t3-response-bounds-"));
+  context.after(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
+  let mode:
+    | "session-oversized-content-length"
+    | "session-oversized-chunked"
+    | "token-oversized-content-length"
+    | "token-oversized-chunked" = "session-oversized-content-length";
+  let shellRequests = 0;
+  let activeStreamClosed: Promise<void> = Promise.resolve();
+
+  const server = createServer(async (request, response) => {
+    response.on("error", () => {});
+    if (request.url === "/api/auth/session") {
+      if (mode === "session-oversized-content-length") {
+        response.setHeader("content-type", "application/json");
+        response.end(
+          JSON.stringify({
+            authenticated: true,
+            sessionMethod: "bearer-access-token",
+            scopes: ["orchestration:read"],
+            padding: "a".repeat(17_000),
+          }),
+        );
+        return;
+      }
+      if (mode === "session-oversized-chunked") {
+        activeStreamClosed = new Promise<void>((resolve) => {
+          response.once("close", resolve);
+        });
+        response.writeHead(200, { "content-type": "application/json" });
+        response.write(
+          '{"authenticated":true,"sessionMethod":"bearer-access-token","scopes":["orchestration:read"],"padding":"',
+        );
+        for (let i = 0; i < 5; i++) {
+          if (response.destroyed) break;
+          response.write("a".repeat(4096));
+        }
+        return;
+      }
+    }
+    if (request.url === "/oauth/token") {
+      await request.toArray();
+      if (mode === "token-oversized-content-length") {
+        response.setHeader("content-type", "application/json");
+        response.end(
+          JSON.stringify({
+            token_type: "Bearer",
+            scope: "orchestration:read",
+            access_token: "oversized-access-fixture",
+            padding: "b".repeat(17_000),
+          }),
+        );
+        return;
+      }
+      if (mode === "token-oversized-chunked") {
+        activeStreamClosed = new Promise<void>((resolve) => {
+          response.once("close", resolve);
+        });
+        response.writeHead(200, { "content-type": "application/json" });
+        response.write(
+          '{"token_type":"Bearer","scope":"orchestration:read","access_token":"oversized-access-fixture","padding":"',
+        );
+        for (let i = 0; i < 5; i++) {
+          if (response.destroyed) break;
+          response.write("b".repeat(4096));
+        }
+        return;
+      }
+    }
+    shellRequests++;
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+  await writeFile(
+    join(home, ".t3", "userdata", "server-runtime.json"),
+    JSON.stringify({ version: 1, origin, pid: process.pid }),
+  );
+  const configDir = join(home, "Library", "Application Support", "AgentDeck");
+  await mkdir(configDir, { recursive: true });
+  const configPath = join(configDir, "t3code.json");
+  const originalConfig = JSON.stringify({ origin: "http://127.0.0.1:1", token: "existing-fixture-token" });
+  await writeFile(configPath, originalConfig, { mode: 0o600 });
+
+  const run = (input: string) =>
+    new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [connector.pathname], {
+        env: { ...process.env, HOME: home },
+        stdio: "pipe",
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, output }));
+      child.stdin.end(input);
+    });
+
+  const sessionInput = JSON.stringify({
+    token: "session-fixture",
+    method: "bearer-access-token",
+    scopes: ["orchestration:read"],
+  });
+  const pairingInput = JSON.stringify({ credential: "pairing-fixture" });
+
+  for (const scenario of [
+    { name: "session-oversized-content-length", input: sessionInput },
+    { name: "session-oversized-chunked", input: sessionInput },
+    { name: "token-oversized-content-length", input: pairingInput },
+    { name: "token-oversized-chunked", input: pairingInput },
+  ] as const) {
+    mode = scenario.name;
+    activeStreamClosed = Promise.resolve();
+    const result = await run(scenario.input);
+    await activeStreamClosed;
+    assert.equal(result.code, 1, `${scenario.name}: ${result.output}`);
+    assert.match(result.output, /T3 Code connection failed/u, scenario.name);
+    assert.doesNotMatch(result.output, /session-fixture|pairing-fixture|oversized-access-fixture/u, scenario.name);
+    assert.equal(shellRequests, 0, `${scenario.name} must fail before shell verification`);
+    assert.equal(await readFile(configPath, "utf8"), originalConfig, scenario.name);
+    assert.equal((await stat(configPath)).mode & 0o777, 0o600, scenario.name);
+  }
+});
+
+test("T3 connector rejects non-object JSON payloads and cancels non-OK error bodies cleanly", {
+  skip: process.platform !== "darwin",
+  timeout: 15_000,
+}, async (context) => {
+  const home = await mkdtemp(join(tmpdir(), "deck-t3-response-errors-"));
+  context.after(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
+  type ResponsePlan =
+    | { kind: "json"; status: number; raw: string }
+    | { kind: "streaming-error"; status: number; chunk: string };
+  let plan: ResponsePlan = { kind: "json", status: 200, raw: "null" };
+  let shellRequests = 0;
+  let activeStreamClosed: Promise<void> = Promise.resolve();
+
+  const server = createServer(async (request, response) => {
+    response.on("error", () => {});
+    if (request.url === "/oauth/token") {
+      await request.toArray();
+    }
+    if (request.url === "/oauth/token" || request.url === "/api/auth/session") {
+      if (plan.kind === "streaming-error") {
+        activeStreamClosed = new Promise<void>((resolve) => {
+          response.once("close", resolve);
+        });
+        response.writeHead(plan.status, { "content-type": "text/plain" });
+        response.write(plan.chunk);
+        return;
+      }
+      response.writeHead(plan.status, { "content-type": "application/json" });
+      response.end(plan.raw);
+      return;
+    }
+    shellRequests++;
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ schemaVersion: 2, threads: [] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+  await writeFile(
+    join(home, ".t3", "userdata", "server-runtime.json"),
+    JSON.stringify({ version: 1, origin, pid: process.pid }),
+  );
+  const configDir = join(home, "Library", "Application Support", "AgentDeck");
+  await mkdir(configDir, { recursive: true });
+  const configPath = join(configDir, "t3code.json");
+  const originalConfig = JSON.stringify({ origin: "http://127.0.0.1:1", token: "existing-fixture-token" });
+  await writeFile(configPath, originalConfig, { mode: 0o600 });
+
+  const run = (input: string) =>
+    new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [connector.pathname], {
+        env: { ...process.env, HOME: home },
+        stdio: "pipe",
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        output += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, output }));
+      child.stdin.end(input);
+    });
+
+  const sessionInput = JSON.stringify({
+    token: "session-fixture",
+    method: "bearer-access-token",
+    scopes: ["orchestration:read"],
+  });
+  const pairingInput = JSON.stringify({ credential: "pairing-fixture" });
+
+  for (const raw of ["null", "[]", '"scalar"', "42"]) {
+    for (const [label, input] of [
+      [`pairing ${raw}`, pairingInput],
+      [`session ${raw}`, sessionInput],
+    ] as const) {
+      plan = { kind: "json", status: 200, raw };
+      activeStreamClosed = Promise.resolve();
+      const result = await run(input);
+      assert.equal(result.code, 1, `${label}: ${result.output}`);
+      assert.match(result.output, /T3 Code connection failed/u, label);
+      assert.doesNotMatch(result.output, /TypeError|session-fixture|pairing-fixture/u, label);
+      assert.equal(shellRequests, 0, `${label} must not reach shell verification`);
+      assert.equal(await readFile(configPath, "utf8"), originalConfig, label);
+    }
+  }
+
+  for (const [label, input, nextPlan] of [
+    ["pairing 500 body", pairingInput, { kind: "json", status: 500, raw: '{"error":"internal"}' }],
+    ["session 500 body", sessionInput, { kind: "json", status: 500, raw: '{"error":"internal"}' }],
+    ["pairing 500 streaming", pairingInput, { kind: "streaming-error", status: 500, chunk: "upstream error" }],
+    ["session 500 streaming", sessionInput, { kind: "streaming-error", status: 500, chunk: "upstream error" }],
+  ] as const) {
+    plan = nextPlan;
+    activeStreamClosed = Promise.resolve();
+    const result = await run(input);
+    await activeStreamClosed;
+    assert.equal(result.code, 1, `${label}: ${result.output}`);
+    assert.match(result.output, /T3 Code connection failed/u, label);
+    assert.doesNotMatch(result.output, /session-fixture|pairing-fixture|upstream error/u, label);
+    assert.equal(shellRequests, 0, `${label} must not reach shell verification`);
+    assert.equal(await readFile(configPath, "utf8"), originalConfig, label);
+  }
+});
+
 test("T3 SSH monitoring rejects command syntax and SSH options before starting a connection", async () => {
   const { t3SshRequest, validateSshConnection } = await import("#t3code");
   for (const host of ["-oProxyCommand=command", "host;command", "host\ncommand", "ssh user@host", "$(command)"]) {
