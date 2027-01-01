@@ -44,14 +44,19 @@
     const SOURCE_NAMES = ["Codex", "OpenCode", "T3 Code"];
     const CHECKBOX_IDS = { "Codex": "task-source-codex", "OpenCode": "task-source-opencode", "T3 Code": "task-source-t3" };
 
+    function isPlainObject(value) {
+      return typeof value === "object" && value !== null && !Array.isArray(value);
+    }
+
     function selectedSources(settings) {
-      const raw = settings ? settings.taskSources : undefined;
+      const current = isPlainObject(settings) ? settings : {};
+      const raw = current.taskSources;
       if (raw !== undefined) {
         if (!Array.isArray(raw)) return ["Codex"];
         const names = SOURCE_NAMES.filter((name) => raw.includes(name));
         return names.length > 0 ? names : ["Codex"];
       }
-      const saved = settings && settings.taskSource === "Both" ? "All" : settings ? settings.taskSource : undefined;
+      const saved = current.taskSource === "Both" ? "All" : current.taskSource;
       if (saved === "All") return [...SOURCE_NAMES];
       return SOURCE_NAMES.includes(saved) ? [saved] : ["Codex"];
     }
@@ -113,8 +118,9 @@
         },
         onMessage: (message) => {
           const event = parseJson(message.data);
-          if (!event || event.event !== "didReceiveGlobalSettings") return;
-          globalSettings = event.payload?.settings ?? {};
+          if (!isPlainObject(event) || event.event !== "didReceiveGlobalSettings") return;
+          const received = isPlainObject(event.payload) ? event.payload.settings : undefined;
+          if (isPlainObject(received)) globalSettings = received;
           applySettings();
         },
       });

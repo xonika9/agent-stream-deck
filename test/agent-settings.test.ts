@@ -67,9 +67,18 @@ async function loadInspector() {
     receive(event: Record<string, unknown>): void {
       this.listeners.get("message")?.({ data: JSON.stringify(event) });
     }
+    receiveRaw(data: string): void {
+      this.listeners.get("message")?.({ data });
+    }
   }
   const window: {
-    connectElgatoStreamDeckSocket?: (port: number, uuid: string, registerEvent: string, info?: unknown) => void;
+    connectElgatoStreamDeckSocket?: (
+      port: number,
+      uuid: string,
+      registerEvent: string,
+      info?: unknown,
+      actionInfo?: string,
+    ) => void;
   } = {};
   const context = {
     window,
@@ -79,14 +88,14 @@ async function loadInspector() {
   runInNewContext(sharedScript, context);
   runInNewContext(script, context);
   const element = (id: (typeof INSPECTOR_IDS)[number]): FakeElement => elements.get(id)!;
-  const connect = (info?: unknown): FakeWebSocket => {
-    window.connectElgatoStreamDeckSocket?.(28196, "inspector-context", "registerPropertyInspector", info);
+  const connect = (info?: unknown, actionInfo?: string): FakeWebSocket => {
+    window.connectElgatoStreamDeckSocket?.(28196, "inspector-context", "registerPropertyInspector", info, actionInfo);
     const socket = sockets.at(-1);
     assert.ok(socket, "inspector opened a socket");
     socket.open();
     return socket;
   };
-  const receiveSettings = (socket: FakeWebSocket, settings: Record<string, unknown> | undefined) =>
+  const receiveSettings = (socket: FakeWebSocket, settings: unknown) =>
     socket.receive({ event: "didReceiveGlobalSettings", payload: settings === undefined ? {} : { settings } });
   const change = (id: (typeof INSPECTOR_IDS)[number], update: Partial<FakeElement>) => {
     Object.assign(element(id), update);
@@ -378,4 +387,89 @@ test("Agent inspector toggles save their global keys without dropping other sett
       { taskSources: ["OpenCode"], futureSetting: 7, showContextRings: false, activeQueueEnabled: true },
     ],
   );
+});
+
+test("Agent inspector ignores malformed actionInfo and non-object message JSON without crashing", async () => {
+  for (const actionInfo of ["{bad json", "null", "[]", '"text"', "42"]) {
+    const { element, connect, receiveSettings, checkedSources } = await loadInspector();
+    const socket = connect(undefined, actionInfo);
+    assert.deepEqual(socket.sent, [
+      { event: "registerPropertyInspector", uuid: "inspector-context" },
+      { event: "getGlobalSettings", context: "inspector-context" },
+    ]);
+    for (const raw of ["{bad json", "null", "[]", '"text"', "42"]) {
+      socket.receiveRaw(raw);
+    }
+    assert.equal(element("show-context-rings").disabled, true);
+    receiveSettings(socket, { taskSources: ["T3 Code"], legacyRelay: { host: "old" } });
+    assert.deepEqual(checkedSources(), ["T3 Code"]);
+    assert.equal(element("show-context-rings").disabled, false);
+  }
+});
+
+test("Agent inspector safely handles null, array, and primitive globalSettings on initial load", async () => {
+  for (const invalid of [null, ["bogus"], "text", 42, true]) {
+    const { element, connect, receiveSettings, change, checkedSources } = await loadInspector();
+    const socket = connect();
+    receiveSettings(socket, invalid);
+    assert.deepEqual(checkedSources(), ["Codex"]);
+    assert.equal(element("task-source-codex").disabled, true);
+    assert.equal(element("show-context-rings").checked, true);
+    assert.equal(element("show-context-rings").disabled, false);
+    assert.equal(element("active-queue").checked, false);
+    assert.equal(element("active-queue").disabled, false);
+
+    socket.sent = [];
+    change("show-context-rings", { checked: false });
+    assert.deepEqual(socket.sent, [
+      {
+        event: "setGlobalSettings",
+        context: "inspector-context",
+        payload: { showContextRings: false },
+      },
+    ]);
+  }
+});
+
+test("Agent inspector preserves valid globalSettings and legacy keys when malformed updates arrive", async () => {
+  const { element, connect, receiveSettings, change, checkedSources } = await loadInspector();
+  const socket = connect();
+  const saved = {
+    taskSources: ["OpenCode"],
+    showContextRings: false,
+    activeQueueEnabled: true,
+    legacyPrivateRelay: { enabled: true },
+    futureSetting: 7,
+  };
+  receiveSettings(socket, saved);
+  assert.deepEqual(checkedSources(), ["OpenCode"]);
+  assert.equal(element("show-context-rings").checked, false);
+  assert.equal(element("active-queue").checked, true);
+
+  for (const invalid of [null, ["bogus"], "text", 42, true]) {
+    receiveSettings(socket, invalid);
+  }
+  socket.receive({ event: "didReceiveGlobalSettings", payload: null });
+  socket.receive({ event: "didReceiveGlobalSettings", payload: ["bogus"] });
+  socket.receive({ event: "didReceiveGlobalSettings", payload: "text" });
+
+  assert.deepEqual(checkedSources(), ["OpenCode"]);
+  assert.equal(element("show-context-rings").checked, false);
+  assert.equal(element("active-queue").checked, true);
+
+  socket.sent = [];
+  change("show-context-rings", { checked: true });
+  assert.deepEqual(socket.sent, [
+    {
+      event: "setGlobalSettings",
+      context: "inspector-context",
+      payload: {
+        taskSources: ["OpenCode"],
+        showContextRings: true,
+        activeQueueEnabled: true,
+        legacyPrivateRelay: { enabled: true },
+        futureSetting: 7,
+      },
+    },
+  ]);
 });
