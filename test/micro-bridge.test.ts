@@ -417,6 +417,333 @@ test("Windows process scanning adopts only loopback-bound debug commands", {
   assert.equal(real.evaluations, 1);
 });
 
+test("macOS discovery reports CodexNotRunningError when watcher state has an executable but ps has no match", {
+  skip: process.platform === "win32" ? "/bin/ps is unavailable on Windows" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-macos-not-running-"));
+  const originalPlatform = process.platform;
+  const originalHome = process.env.HOME;
+  const badServer = createServer((request, response) => {
+    if (request.url === "/json/version") {
+      response.setHeader("Content-Type", "application/json");
+      response.end("{}");
+      return;
+    }
+    response.statusCode = 404;
+    response.end("Not found");
+  });
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    badServer.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  process.env.HOME = directory;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  await writeFile(
+    join(stateRoot, "watcher-state.json"),
+    JSON.stringify({
+      lastGeneration: "123:Sat Aug 22 16:03:23 2026:/nonexistent/codex-deck-fixture/ChatGPT",
+    }),
+  );
+
+  await assert.rejects(bridge.sendEncoder(1), CodexNotRunningError);
+
+  badServer.listen(0, "127.0.0.1");
+  await once(badServer, "listening");
+  await writeFile(
+    join(stateRoot, "codex-micro-bridge.json"),
+    JSON.stringify({ port: (badServer.address() as AddressInfo).port }),
+  );
+  await assert.rejects(
+    bridge.sendEncoder(1),
+    CodexNotRunningError,
+    "a stale port-file probe error must not mask a stopped macOS Codex process",
+  );
+});
+
+test("Windows discovery keeps CodexNotRunningError even after a stale port-file probe error", {
+  skip: process.platform === "win32" ? "a shell script stands in for powershell.exe" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-windows-probe-not-running-"));
+  const originalDirectory = process.cwd();
+  const originalPlatform = process.platform;
+  const originalPath = process.env.PATH;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  let versionRequests = 0;
+  let listRequests = 0;
+  const badServer = createServer((request, response) => {
+    if (request.url === "/json/version") {
+      versionRequests++;
+      response.setHeader("Content-Type", "application/json");
+      response.end("{}");
+      return;
+    }
+    listRequests++;
+    response.statusCode = 404;
+    response.end("Not found");
+  });
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    process.chdir(originalDirectory);
+    process.env.PATH = originalPath;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    badServer.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  badServer.listen(0, "127.0.0.1");
+  await once(badServer, "listening");
+  const badPort = (badServer.address() as AddressInfo).port;
+  const scans = join(directory, "scans");
+  await writeFile(scans, "");
+  await writeFile(
+    join(directory, "powershell.exe"),
+    `#!/bin/sh\necho scan >> "${scans}"\necho __CODEX_DECK_NOT_RUNNING__\n`,
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${directory}${delimiter}${originalPath}`;
+  process.chdir(directory);
+  process.env.LOCALAPPDATA = "state";
+  Object.defineProperty(process, "platform", { value: "win32" });
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  await writeFile(join(stateRoot, "codex-micro-bridge.json"), JSON.stringify({ port: badPort }));
+
+  await assert.rejects(bridge.sendEncoder(1), CodexNotRunningError);
+  assert.equal(versionRequests, 1);
+  assert.equal(listRequests, 1, "the stale port file must have failed /json/list before process scanning");
+  assert.equal(await readFile(scans, "utf8"), "scan\n");
+
+  await assert.rejects(bridge.sendEncoder(1), CodexNotRunningError);
+  assert.equal(await readFile(scans, "utf8"), "scan\n", "the cached failure must preserve CodexNotRunningError");
+});
+
+test("process discovery skips out-of-range debug ports without probing them", {
+  skip: process.platform === "win32" ? "a shell script stands in for powershell.exe" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-windows-port-bounds-"));
+  const originalDirectory = process.cwd();
+  const originalPlatform = process.platform;
+  const originalPath = process.env.PATH;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  let realPort = 0;
+  const realServer = createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      request.url === "/json/list"
+        ? JSON.stringify([
+            { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${realPort}/main` },
+          ])
+        : "{}",
+    );
+  });
+  const realSockets = new WebSocketServer({ server: realServer });
+  let evaluations = 0;
+  realSockets.on("connection", (socket) =>
+    socket.on("message", (raw) => {
+      evaluations++;
+      socket.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { result: { value: true } } }));
+    }),
+  );
+  const originalFetch = globalThis.fetch;
+  const probedUrls: string[] = [];
+  context.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    probedUrls.push(String(input));
+    return originalFetch(input, init);
+  });
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    process.chdir(originalDirectory);
+    process.env.PATH = originalPath;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    for (const socket of realSockets.clients) socket.terminate();
+    realSockets.close();
+    realServer.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  realServer.listen(0, "127.0.0.1");
+  await once(realServer, "listening");
+  realPort = (realServer.address() as AddressInfo).port;
+  await writeFile(
+    join(directory, "powershell.exe"),
+    [
+      "#!/bin/sh",
+      'echo "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=0"',
+      'echo "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=70000"',
+      `echo "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=${realPort}"`,
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${directory}${delimiter}${originalPath}`;
+  process.chdir(directory);
+  process.env.LOCALAPPDATA = "state";
+  Object.defineProperty(process, "platform", { value: "win32" });
+
+  await bridge.sendEncoder(1);
+  assert.equal(evaluations, 1);
+  assert.deepEqual(probedUrls, [`http://127.0.0.1:${realPort}/json/version`, `http://127.0.0.1:${realPort}/json/list`]);
+});
+
+test("pinned sendAgent acknowledges canonical rollouts without activeCatalog while isolating temporary and untrusted entries", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-pinned-ack-"));
+  const originalHome = process.env.HOME;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  const originalCodexHome = process.env.CODEX_HOME;
+  const canonicalId = "10000000-0000-4000-8000-000000000101";
+  const temporaryId = "10000000-0000-4000-8000-000000000102";
+  const untrustedDirectId = "10000000-0000-4000-8000-000000000103";
+  const untrustedNativeId = "10000000-0000-4000-8000-000000000104";
+  const sessionsDir = join(directory, "codex-home", "sessions");
+  await mkdir(sessionsDir, { recursive: true });
+  for (const id of [canonicalId, temporaryId, untrustedDirectId, untrustedNativeId]) {
+    await writeFile(
+      join(sessionsDir, `rollout-now-${id}.jsonl`),
+      '{"type":"event_msg","payload":{"type":"task_complete"}}\n',
+    );
+  }
+
+  let port = 0;
+  const baseLayout: MicroSnapshot["layout"] = {
+    version: 1,
+    slots: {
+      ACT06: { keycapId: "FAST" },
+      ACT07: { keycapId: "APPR" },
+      ACT08: { keycapId: "REJ" },
+      ACT09: { keycapId: "SPLIT" },
+      ACT10_ACT11: { keycapId: "CODEX" },
+      ACT12: { keycapId: "CODEX" },
+    },
+    analogStick: { up: {}, right: {}, down: {}, left: {} },
+  };
+  let nativeSnapshot: MicroSnapshot = {
+    slots: [
+      { id: 0, threadKey: `local:${canonicalId}`, title: "Canonical", status: "idle", selected: false },
+      { id: 1, threadKey: `local:client-new-thread:${temporaryId}`, title: "Temp", status: "idle", selected: false },
+      { id: 2, threadKey: `local:${untrustedDirectId}`, title: "Untrusted direct", status: "idle", selected: false },
+      { id: 3, threadKey: `local:${untrustedNativeId}`, title: "Untrusted native", status: "idle", selected: false },
+      { id: 4, threadKey: null, title: null, status: "off", selected: false },
+      { id: 5, threadKey: null, title: null, status: "off", selected: false },
+    ],
+    layout: baseLayout,
+    agentSource: "pinned",
+    lightingAutoOff: "3-minutes",
+    theme: "dark",
+  };
+  const server = createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      request.url === "/json/list"
+        ? JSON.stringify([
+            { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main` },
+          ])
+        : "{}",
+    );
+  });
+  const sockets = new WebSocketServer({ server });
+  sockets.on("connection", (socket) =>
+    socket.on("message", (raw) => {
+      const request = JSON.parse(String(raw)) as { id: number; params?: { expression?: string } };
+      const expression = request.params?.expression ?? "";
+      const value = expression.includes("codex-micro-slot-signals-")
+        ? nativeSnapshot
+        : expression.includes("codex-micro-hid-event")
+          ? true
+          : "active";
+      socket.send(JSON.stringify({ id: request.id, result: { result: { value } } }));
+    }),
+  );
+
+  process.env.HOME = directory;
+  process.env.LOCALAPPDATA = join(directory, "localappdata");
+  process.env.CODEX_HOME = join(directory, "codex-home");
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = originalCodexHome;
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+    server.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  port = (server.address() as AddressInfo).port;
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  await writeFile(join(stateRoot, "codex-micro-bridge.json"), JSON.stringify({ port }));
+
+  const statusOf = (snapshot: MicroSnapshot, id: string) =>
+    snapshot.hostSessions?.find((session) => session.threadId === id)?.status;
+
+  const initial = await bridge.refresh();
+  assert.equal(statusOf(initial, canonicalId), "complete");
+  assert.equal(statusOf(initial, temporaryId), "complete");
+  assert.equal(statusOf(initial, untrustedDirectId), "complete");
+  assert.equal(statusOf(initial, untrustedNativeId), "complete");
+
+  // Pinned mode with activeCatalog absent: canonical local:<uuid> acknowledges completion.
+  await bridge.sendAgent(0, 1, `local:${canonicalId}`);
+  const afterCanonical = await bridge.refresh();
+  assert.equal(statusOf(afterCanonical, canonicalId), "idle");
+  assert.equal(afterCanonical.slots[0]?.status, "idle");
+
+  // Pinned mode with activeCatalog absent: client-new-thread alias must remain unacknowledged.
+  await bridge.sendAgent(1, 1, `local:client-new-thread:${temporaryId}`);
+  const afterTemporary = await bridge.refresh();
+  assert.equal(statusOf(afterTemporary, temporaryId), "complete");
+
+  // Catalog candidate present without conversationId must remain unacknowledged in both direct and native paths.
+  nativeSnapshot = {
+    ...nativeSnapshot,
+    activeCatalog: {
+      complete: true,
+      candidates: [
+        {
+          threadKey: `local:${untrustedDirectId}`,
+          title: "Untrusted direct",
+          status: "unread",
+          selected: false,
+          catalogIndex: 2,
+        },
+        {
+          threadKey: `local:${untrustedNativeId}`,
+          title: "Untrusted native",
+          status: "unread",
+          selected: false,
+          catalogIndex: 3,
+        },
+      ],
+    },
+  };
+  await bridge.sendAgent(2, 1, `local:${untrustedDirectId}`);
+  assert.equal(statusOf(await bridge.refresh(), untrustedDirectId), "complete");
+
+  nativeSnapshot = { ...nativeSnapshot, agentSource: "recent" };
+  await bridge.sendAgent(3, 1, `local:${untrustedNativeId}`);
+  assert.equal(statusOf(await bridge.refresh(), untrustedNativeId), "complete");
+});
+
 test("renderer bridge discovers hashed modules at runtime and keeps Codex field names no harness executes", async () => {
   const bridgeSource = await readFile(new URL("../src/codex/bridge.ts", import.meta.url), "utf8");
   const expressionsSource = await readFile(new URL("../src/codex/renderer-expressions.ts", import.meta.url), "utf8");

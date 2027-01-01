@@ -144,18 +144,12 @@ export class CodexMicroRendererBridge {
         event: { key: `AG0${plan.slot}`, act: 1, slot: plan.slot, threadKey: plan.threadKey },
       });
       this.checkGeneration(generation);
-      const conversationId = snapshot.activeCatalog?.candidates.find(
-        (candidate) => candidate.threadKey === plan.threadKey,
-      )?.conversationId;
-      this.sessionOwnership.markOpened(plan.threadKey, conversationId ?? null);
+      this.sessionOwnership.markOpened(plan.threadKey, trustedConversationIdFor(snapshot, plan.threadKey));
       return;
     }
     await this.ensureThreadActivated(plan.threadKey);
     this.checkGeneration(generation);
-    const conversationId = snapshot.activeCatalog?.candidates.find(
-      (candidate) => candidate.threadKey === plan.threadKey,
-    )?.conversationId;
-    this.sessionOwnership.markOpened(plan.threadKey, conversationId);
+    this.sessionOwnership.markOpened(plan.threadKey, trustedConversationIdFor(snapshot, plan.threadKey));
   }
 
   private async ensureThreadActivated(threadKey: string): Promise<void> {
@@ -616,6 +610,20 @@ export function retainEvaluationPromise(expression: string, id: string | number)
   })()`;
 }
 
+function trustedConversationIdFor(snapshot: MicroSnapshot, threadKey: string): string | null | undefined {
+  const candidate = snapshot.activeCatalog?.candidates.find((item) => item.threadKey === threadKey);
+  return candidate ? candidate.conversationId || null : undefined;
+}
+
+function validPort(value: number): number | null {
+  return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : null;
+}
+
+function extractDebugPort(command: string): number | null {
+  const match = command.match(/--remote-debugging-port(?:=|\s+)(\d+)/);
+  return match ? validPort(Number.parseInt(match[1]!, 10)) : null;
+}
+
 async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCache): Promise<DebugDiscovery> {
   let lastProbeError: unknown;
   const probe = async (port: number): Promise<CodexDebugTarget | undefined> => {
@@ -640,10 +648,11 @@ async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCa
     if (executablePath === undefined) throw lastProbeError ?? new Error("Codex launcher state is unavailable.");
     const { stdout } = await execFileAsync("/bin/ps", ["-axo", "command="], { timeout: 4000, signal });
     const commands = stdout.split("\n");
+    if (!hasMacCodexExecutable(commands, executablePath)) throw new CodexNotRunningError();
     for (const line of commands) {
       if (!hasMacCodexExecutable([line], executablePath) || !hasLoopbackDebugAddress(line)) continue;
-      const port = Number.parseInt(line.match(/--remote-debugging-port(?:=|\s+)(\d+)/)?.[1] ?? "", 10);
-      if (Number.isInteger(port)) {
+      const port = extractDebugPort(line);
+      if (port !== null) {
         const target = await probe(port);
         if (target) return { port, target };
       }
@@ -662,13 +671,15 @@ async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCa
   } catch (error) {
     signal.throwIfAborted();
     const failure =
-      lastProbeError !== undefined
-        ? lastProbeError instanceof Error
-          ? lastProbeError
-          : new Error(String(lastProbeError))
-        : error instanceof Error
-          ? error
-          : new Error(String(error));
+      error instanceof CodexNotRunningError
+        ? error
+        : lastProbeError !== undefined
+          ? lastProbeError instanceof Error
+            ? lastProbeError
+            : new Error(String(lastProbeError))
+          : error instanceof Error
+            ? error
+            : new Error(String(error));
     windowsScan.failure = { at: Date.now(), error: failure };
     throw failure;
   }
@@ -688,8 +699,8 @@ async function scanWindowsDebugPort(
   if (stdout.includes("__CODEX_DECK_NOT_RUNNING__")) throw new CodexNotRunningError();
   for (const line of stdout.split(/\r?\n/)) {
     if (!hasLoopbackDebugAddress(line)) continue;
-    const port = Number.parseInt(line.match(/--remote-debugging-port(?:=|\s+)(\d+)/)?.[1] ?? "", 10);
-    if (Number.isInteger(port)) {
+    const port = extractDebugPort(line);
+    if (port !== null) {
       const target = await probe(port);
       if (target) return { port, target };
     }
@@ -702,8 +713,7 @@ async function readPortFile(): Promise<number | null> {
     const data = JSON.parse(await readFile(join(agentDeckStateRoot(), "codex-micro-bridge.json"), "utf8")) as {
       port?: unknown;
     };
-    const port = Number(data.port);
-    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+    return validPort(Number(data.port));
   } catch {
     return null;
   }
