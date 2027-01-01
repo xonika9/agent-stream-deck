@@ -1,4 +1,4 @@
-import { cancelResponseBody, readBoundedJson, validateDebuggerSocketUrl } from "./discovery-response.js";
+import { fetchDiscoveryJson, validateDebuggerSocketUrl } from "./discovery-response.js";
 import { RENDERER_ASSET_URLS_EXPR } from "./module-discovery.js";
 import { CODEX_DEVICE_STATE, SNAPSHOT_EXPRESSION, selectCodexAppTarget } from "./renderer-expressions.js";
 import WebSocket from "ws";
@@ -268,15 +268,35 @@ class CdpClient {
 async function findTarget(port: number, deadline: number): Promise<DebugTarget> {
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
-        redirect: "error",
-        signal: AbortSignal.timeout(remaining(deadline)),
-      });
-      if (!response.ok) {
-        await cancelResponseBody(response);
-      } else {
-        const targets = await readBoundedJson<DebugTarget[]>(response);
-        const target = selectRuntimeTarget(targets);
+      const targets = await fetchDiscoveryJson<unknown>(
+        `http://127.0.0.1:${port}/json/list`,
+        AbortSignal.timeout(remaining(deadline)),
+      );
+      if (Array.isArray(targets)) {
+        const candidates: DebugTarget[] = [];
+        for (const candidate of targets) {
+          if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+          const target = candidate as Partial<DebugTarget>;
+          if (
+            typeof target.type !== "string" ||
+            typeof target.url !== "string" ||
+            typeof target.webSocketDebuggerUrl !== "string"
+          ) {
+            continue;
+          }
+          let webSocketDebuggerUrl: string;
+          try {
+            webSocketDebuggerUrl = validateDebuggerSocketUrl(target.webSocketDebuggerUrl, port);
+          } catch {
+            continue;
+          }
+          candidates.push({
+            type: target.type,
+            url: target.url,
+            webSocketDebuggerUrl,
+          });
+        }
+        const target = selectRuntimeTarget(candidates);
         if (target) return target;
       }
     } catch {}
