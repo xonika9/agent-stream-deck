@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import { agentDeckStateRoot } from "./paths.js";
 import type { CodexHost } from "#agents";
+import { agentDeckStateRoot } from "./paths.js";
+
+const MAX_HOST_FILE_BYTES = 64 * 1024;
 
 export async function getOrCreateHostIdentity(path = hostFile()): Promise<CodexHost> {
   const existing = await readHostIdentity(path);
@@ -22,7 +25,7 @@ export async function getOrCreateHostIdentity(path = hostFile()): Promise<CodexH
     existing.platform !== value.platform ||
     existing.codexVersion !== value.codexVersion
   ) {
-    await mkdir(dirname(path), { recursive: true });
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
     let created = false;
     try {
@@ -45,7 +48,9 @@ export async function getOrCreateHostIdentity(path = hostFile()): Promise<CodexH
 
 export async function readHostIdentity(path = hostFile()): Promise<CodexHost | null> {
   try {
-    const value = JSON.parse(await readFile(path, "utf8")) as Partial<CodexHost>;
+    const raw = await readBoundedRegularFile(path);
+    if (raw === null) return null;
+    const value = JSON.parse(raw) as Partial<CodexHost>;
     if (!isUuid(value.hostId) || typeof value.hostName !== "string" || !value.hostName.trim()) return null;
     const platform = value.platform === "darwin" ? "darwin" : "win32";
     const codexVersion = normalizeCodexVersion(value.codexVersion);
@@ -62,10 +67,39 @@ export async function readHostIdentity(path = hostFile()): Promise<CodexHost | n
 
 async function readCodexVersion(path: string): Promise<string | undefined> {
   try {
-    const value = JSON.parse(await readFile(path, "utf8")) as { codexVersion?: unknown };
+    const raw = await readBoundedRegularFile(path);
+    if (raw === null) return undefined;
+    const value = JSON.parse(raw) as { codexVersion?: unknown };
     return normalizeCodexVersion(value.codexVersion);
   } catch {
     return undefined;
+  }
+}
+
+async function readBoundedRegularFile(path: string): Promise<string | null> {
+  const noFollow = "O_NOFOLLOW" in constants ? constants.O_NOFOLLOW : 0;
+  const nonBlocking = "O_NONBLOCK" in constants ? constants.O_NONBLOCK : 0;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(path, constants.O_RDONLY | noFollow | nonBlocking);
+    const info = await handle.stat();
+    const expectedUid = process.platform === "win32" ? undefined : process.getuid?.();
+    if (!info.isFile() || info.size > MAX_HOST_FILE_BYTES || (expectedUid !== undefined && info.uid !== expectedUid)) {
+      return null;
+    }
+    const buffer = Buffer.alloc(MAX_HOST_FILE_BYTES + 1);
+    let length = 0;
+    while (length <= MAX_HOST_FILE_BYTES) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length > MAX_HOST_FILE_BYTES) return null;
+    return buffer.subarray(0, length).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 
