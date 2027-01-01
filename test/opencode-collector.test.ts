@@ -539,6 +539,86 @@ test("shared ancestor reads retain cycle, depth and session capacity guards", as
   }
 });
 
+test("reuses a concurrently fetched shared ancestor at the 200-session limit without degrading health or attention", async () => {
+  for (const fillerCount of [97, 98] as const) {
+    const now = 1_000_000;
+    const fillers = Array.from({ length: fillerCount }, (_, index) => `ses_filler${index}`);
+    const totalLeaves = fillerCount + 2;
+    let fetchedLeaves = 0;
+    let markAllLeavesFetched = () => {};
+    const allLeavesFetched = new Promise<void>((resolve) => {
+      markAllLeavesFetched = resolve;
+    });
+    const markLeafFetched = () => {
+      fetchedLeaves++;
+      if (fetchedLeaves === totalLeaves) markAllLeavesFetched();
+    };
+    const routes = basicRoutes(now);
+    routes["/api/session?parentID=null&order=desc&limit=100"] = response({
+      data: Array.from({ length: 100 }, (_, index) => session(`ses_root${index}`, now - 100)),
+      cursor: {},
+    });
+    routes["/api/session/active"] = response({
+      data: Object.fromEntries(["ses_grandchild1", ...fillers].map((id) => [id, { type: "running" }])),
+    });
+    routes["/api/permission/request"] = response({ data: [{ sessionID: "ses_grandchild2" }] });
+    for (const id of fillers) {
+      routes[`/api/session/${id}`] = () => {
+        markLeafFetched();
+        return response({ data: session(id, now - 50, { parentID: "ses_root1" }) });
+      };
+    }
+    routes["/api/session/ses_grandchild1"] = () => {
+      markLeafFetched();
+      return response({ data: session("ses_grandchild1", now - 50, { parentID: "ses_shared_parent" }) });
+    };
+    routes["/api/session/ses_grandchild2"] = () => {
+      markLeafFetched();
+      return response({ data: session("ses_grandchild2", now - 50, { parentID: "ses_shared_parent" }) });
+    };
+    routes["/api/session/ses_shared_parent"] = async () => {
+      await allLeavesFetched;
+      // Drain microtasks so every leaf is cached and both grandchildren are awaiting this shared read.
+      await yieldIO();
+      return response({ data: session("ses_shared_parent", now - 60, { parentID: "ses_root0" }) });
+    };
+    const setup = fixture({
+      now,
+      files: { [`${STATE}/service.json`]: { body: localRegistration() } },
+      routes,
+    });
+    const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+    try {
+      const snapshot = await startAndRefresh(collector);
+      const connection = snapshot.connections[0]!;
+      const parentReads = setup.requests.filter(
+        (request) => new URL(request.url).pathname === "/api/session/ses_shared_parent",
+      );
+      assert.equal(parentReads.length, 1, `fillers=${fillerCount}`);
+      if (fillerCount === 97) {
+        assert.equal(connection.health, "ready");
+        assert.equal(connection.complete, true);
+        assert.deepEqual(
+          connection.tasks.map((task) => [task.sessionId, task.status]),
+          [
+            ["ses_root0", "attention"],
+            ["ses_root1", "working"],
+          ],
+        );
+      } else {
+        assert.equal(connection.health, "capacity-exceeded");
+        assert.equal(connection.complete, false);
+        assert.deepEqual(
+          connection.tasks.map((task) => [task.sessionId, task.status]),
+          [["ses_root1", "working"]],
+        );
+      }
+    } finally {
+      await collector.stop();
+    }
+  }
+});
+
 test("discovers a descriptor-approved local registration without publishing its endpoint or password", async () => {
   const setup = fixture({
     files: { [`${STATE}/service.json`]: { body: localRegistration() } },

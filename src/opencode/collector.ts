@@ -779,11 +779,13 @@ export class OpenCodeCollector {
               sessionRequests.set(requestedId, request);
             }
             current = await request;
-            if (sessions.size >= MAX_SESSIONS) {
-              complete = false;
-              break;
+            if (!sessions.has(current.id)) {
+              if (sessions.size >= MAX_SESSIONS) {
+                complete = false;
+                break;
+              }
+              sessions.set(current.id, current);
             }
-            sessions.set(current.id, current);
           }
           lineage.push(current);
           currentId = current.parentID;
