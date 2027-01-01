@@ -33,6 +33,7 @@ const CODEX_BUNDLE_ID = "com.openai.codex";
 const OPENAI_CODESIGN_REQUIREMENT = '=anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"';
 const AGENT_LABEL = "com.xonika9.agent-deck.watcher";
 const LEGACY_AGENT_LABEL = "com.simeo.codex-deck.watcher";
+const RUNTIME_NAME = "agent-deck-macos.mjs";
 const LEGACY_RUNTIME_NAME = "codex-deck-macos.mjs";
 const LAUNCH_AGENTS_ROOT = join(homedir(), "Library", "LaunchAgents");
 const LAUNCH_AGENT_PATH = join(LAUNCH_AGENTS_ROOT, `${AGENT_LABEL}.plist`);
@@ -58,7 +59,7 @@ const statePaths = {
     return join(this.root, "watcher.lock");
   },
   get runtime() {
-    return join(this.root, "agent-deck-macos.mjs");
+    return join(this.root, RUNTIME_NAME);
   },
   get watcherLauncher() {
     return join(this.root, "watcher-launch.sh");
@@ -865,7 +866,7 @@ function builtRuntimeSource(): string {
     "..",
     "release",
     "agent-deck-launcher-macos",
-    "agent-deck-macos.mjs",
+    RUNTIME_NAME,
   );
 }
 
@@ -886,11 +887,17 @@ function stopLaunchAgent(label: string): void {
   }
 }
 
-async function waitForLegacyWatcherExit(lockPath: string): Promise<void> {
-  const pid = Number((await readFile(join(lockPath, "pid"), "utf8").catch(() => "")).trim());
-  if (!Number.isInteger(pid) || pid <= 0) return;
+async function waitForWatcherExit(lockPath: string, runtimeName: string): Promise<void> {
+  const pid = await readLockPid(lockPath);
+  if (pid === null || pid === process.pid) return;
   const deadline = Date.now() + 15_000;
-  while (run("/bin/ps", ["-p", String(pid), "-o", "command="], { allowFailure: true }).includes(LEGACY_RUNTIME_NAME)) {
+  while (
+    run("/bin/ps", ["-p", String(pid), "-o", "command="], {
+      allowFailure: true,
+      timeoutMs: PROCESS_LISTING_TIMEOUT_MS,
+      env: { ...process.env, LC_ALL: "C" },
+    }).includes(runtimeName)
+  ) {
     if (Date.now() >= deadline) throw new Error(`The old watcher (PID ${pid}) did not exit.`);
     await delay(250);
   }
@@ -913,7 +920,7 @@ async function waitForT3ConnectExit(lockPath: string): Promise<void> {
 async function migrateLegacyStateRoot(): Promise<string> {
   const { target, legacy } = stateRoots("darwin");
   if (!(await isDirectory(legacy))) return target;
-  await waitForLegacyWatcherExit(join(legacy, "watcher.lock"));
+  await waitForWatcherExit(join(legacy, "watcher.lock"), LEGACY_RUNTIME_NAME);
   await waitForT3ConnectExit(join(legacy, "t3code-connect.lock"));
   try {
     await rename(legacy, target);
@@ -962,7 +969,7 @@ async function installLaunchAgent(): Promise<void> {
     throw new Error("Build the macOS launcher first with `npm run build`.");
   }
   const preflightRoot = await mkdtemp(join(tmpdir(), "agent-deck-install-"));
-  const temporaryRuntime = join(preflightRoot, "agent-deck-macos.mjs");
+  const temporaryRuntime = join(preflightRoot, RUNTIME_NAME);
   const temporaryLauncher = join(preflightRoot, "watcher-launch.sh");
   const startupToken = randomUUID();
   let oldWatcherStopped = false;
@@ -974,6 +981,7 @@ async function installLaunchAgent(): Promise<void> {
     stopLaunchAgent(LEGACY_AGENT_LABEL);
     oldWatcherStopped = true;
     stopLaunchAgent(AGENT_LABEL);
+    await waitForWatcherExit(statePaths.watcherLock, RUNTIME_NAME);
     await rm(LEGACY_LAUNCH_AGENT_PATH, { force: true });
     statePaths.root = await migrateLegacyStateRoot();
     await mkdir(statePaths.root, { recursive: true, mode: 0o700 });

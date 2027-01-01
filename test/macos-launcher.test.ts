@@ -22,6 +22,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
@@ -2670,6 +2671,325 @@ test("macOS launcher runtime staging enforces mode 0700, ignores stale PID temp 
     assert.equal(successEntries[0]!.mode, 0o700);
     assert.equal(successEntries[0]!.closes, 1);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("macOS launcher waits for a stopped current watcher to exit before bootstrapping a replacement", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-reinstall-")));
+  const spawnedChildren = new Set<ReturnType<typeof spawn>>();
+  const newWatcherPidPath = join(root, "new-watcher.pid");
+  const killPid = (pid: number) => {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+  };
+  try {
+    const fixtureNode = join(root, ".nvm/versions/node/v24.0.0/bin");
+    await mkdir(fixtureNode, { recursive: true });
+    await symlink(process.execPath, join(fixtureNode, "node"));
+    const fixtureRuntime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: fixtureRuntime,
+      ...buildOptions("macos", true),
+    });
+
+    const stateRoot = join(root, "Library/Application Support/AgentDeck");
+    const launchAgents = join(root, "Library/LaunchAgents");
+    await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+    await mkdir(launchAgents, { recursive: true });
+    const installedRuntime = join(stateRoot, "agent-deck-macos.mjs");
+
+    const oldWatcherSource = `import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const [stateRoot, readyPath, exitedPath, mode] = process.argv.slice(2);
+const lockDir = join(stateRoot, "watcher.lock");
+mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+writeFileSync(join(lockDir, "pid"), process.pid + "\\n", { mode: 0o600 });
+writeFileSync(readyPath, String(process.pid));
+
+process.on("SIGTERM", () => {
+  if (mode === "ignore") return;
+  setTimeout(() => {
+    rmSync(lockDir, { recursive: true, force: true });
+    writeFileSync(exitedPath, "exited");
+    process.exit(0);
+  }, 350);
+});
+
+setInterval(() => {}, 10_000);
+`;
+
+    const mockPath = join(root, "mock.mjs");
+    const callsPath = join(root, "calls.json");
+    const bootstrapStatePath = join(root, "bootstrap-state.json");
+    await writeFile(
+      mockPath,
+      `
+      import childProcess from "node:child_process";
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { join } from "node:path";
+
+      if (process.env.CHILD_WATCHER !== "true" && process.env.FAST_TIMEOUT === "true") {
+        let clock = Date.now();
+        Date.now = () => clock;
+        const realSetTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = (callback, delay, ...rest) => {
+          if (delay === 250) {
+            return realSetTimeout(() => {
+              clock += 5_000;
+              callback(...rest);
+            }, 0);
+          }
+          return realSetTimeout(callback, delay, ...rest);
+        };
+      }
+
+      let newWatcher;
+      process.on("beforeExit", () => {
+        if (!newWatcher) return;
+        const child = newWatcher;
+        newWatcher = undefined;
+        child.ref();
+        child.kill("SIGTERM");
+      });
+
+      const originalSpawnSync = childProcess.spawnSync;
+      const originalSpawn = childProcess.spawn;
+      const stateRoot = process.env.FIXTURE_STATE_ROOT;
+      const callsPath = process.env.CALLS_PATH;
+      const bootstrapStatePath = process.env.BOOTSTRAP_STATE_PATH;
+      const oldWatcherPid = Number(process.env.OLD_WATCHER_PID || 0);
+      const oldExitedPath = process.env.OLD_EXITED_PATH || "";
+      const fixtureRuntime = process.env.FIXTURE_RUNTIME;
+      const newWatcherPidPath = process.env.NEW_WATCHER_PID_PATH;
+      const calls = [];
+
+      childProcess.spawn = (...args) => {
+        if (process.env.CHILD_WATCHER === "true") throw new Error("Fixture blocked external process launch");
+        return originalSpawn(...args);
+      };
+      childProcess.spawnSync = (command, args, options) => {
+        if (process.env.CHILD_WATCHER === "true") {
+          if (command === "/bin/ps" && args[0] === "-p") return originalSpawnSync(command, args, options);
+          return { status: 1, stdout: "", stderr: "Fixture blocked external command" };
+        }
+        if (command === "/bin/launchctl") {
+          calls.push(args);
+          fs.writeFileSync(callsPath, JSON.stringify(calls));
+          if (args[0] === "bootout" && String(args[1]).endsWith("/com.xonika9.agent-deck.watcher")) {
+            if (oldWatcherPid > 0) {
+              try {
+                process.kill(oldWatcherPid, "SIGTERM");
+              } catch {}
+            }
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          if (args[0] === "bootstrap") {
+            let oldPidAlive = false;
+            if (oldWatcherPid > 0) {
+              try {
+                process.kill(oldWatcherPid, 0);
+                oldPidAlive = true;
+              } catch (error) {
+                oldPidAlive = error?.code !== "ESRCH";
+              }
+            }
+            const oldPsCommand =
+              oldWatcherPid > 0
+                ? String(
+                    originalSpawnSync("/bin/ps", ["-p", String(oldWatcherPid), "-o", "command="], {
+                      encoding: "utf8",
+                    }).stdout ?? "",
+                  ).trim()
+                : "";
+            fs.writeFileSync(
+              bootstrapStatePath,
+              JSON.stringify({
+                oldPidAlive,
+                oldPsCommand,
+                oldExited: oldExitedPath ? fs.existsSync(oldExitedPath) : false,
+                lockExists: fs.existsSync(join(stateRoot, "watcher.lock")),
+                runtimeUpdated: fs
+                  .readFileSync(join(stateRoot, "agent-deck-macos.mjs"))
+                  .equals(fs.readFileSync(fixtureRuntime)),
+              }),
+            );
+            newWatcher = originalSpawn("/bin/zsh", [join(stateRoot, "watcher-launch.sh")], {
+              env: {
+                ...process.env,
+                CHILD_WATCHER: "true",
+                NODE_OPTIONS: "--import=" + JSON.stringify(${JSON.stringify(mockPath)}),
+              },
+              stdio: "ignore",
+            });
+            fs.writeFileSync(newWatcherPidPath, String(newWatcher.pid));
+            newWatcher.unref();
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          if (args[0] === "print") {
+            return {
+              status: 0,
+              stdout: newWatcher ? "state = running; pid = " + newWatcher.pid : "",
+              stderr: "",
+            };
+          }
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return originalSpawnSync(command, args, options);
+      };
+      syncBuiltinESMExports();
+      `,
+    );
+
+    const runInstall = async (extraEnv: Record<string, string>) => {
+      await writeFile(callsPath, "[]");
+      await rm(bootstrapStatePath, { force: true });
+      await rm(newWatcherPidPath, { force: true });
+      const child = spawn(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
+        env: {
+          ...process.env,
+          HOME: root,
+          FIXTURE_STATE_ROOT: stateRoot,
+          CALLS_PATH: callsPath,
+          BOOTSTRAP_STATE_PATH: bootstrapStatePath,
+          FIXTURE_RUNTIME: fixtureRuntime,
+          NEW_WATCHER_PID_PATH: newWatcherPidPath,
+          ...extraEnv,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      spawnedChildren.add(child);
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+      try {
+        const { code, signal } = await new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+          child.once("close", (code, signal) => resolve({ code, signal }));
+        });
+        return { status: code, signal, stdout, stderr };
+      } finally {
+        clearTimeout(timer);
+        spawnedChildren.delete(child);
+      }
+    };
+
+    const spawnOldWatcher = async (mode: "delayed-exit" | "ignore", tag: string) => {
+      await writeFile(installedRuntime, oldWatcherSource, { mode: 0o700 });
+      const readyPath = join(root, `old-ready-${tag}`);
+      const exitedPath = join(root, `old-exited-${tag}`);
+      const child = spawn(process.execPath, [installedRuntime, stateRoot, readyPath, exitedPath, mode], {
+        stdio: "ignore",
+      });
+      spawnedChildren.add(child);
+      const deadline = Date.now() + 10_000;
+      while (
+        !(await stat(readyPath).then(
+          () => true,
+          () => false,
+        ))
+      ) {
+        if (child.exitCode !== null) throw new Error(`old watcher exited early with code ${child.exitCode}`);
+        if (Date.now() >= deadline) throw new Error("old watcher did not create watcher.lock in time");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return { child, exitedPath };
+    };
+
+    // 1. Old current watcher takes ~350 ms after launchctl bootout to release watcher.lock and exit.
+    const delayed = await spawnOldWatcher("delayed-exit", "delayed");
+    const delayedResult = await runInstall({
+      OLD_WATCHER_PID: String(delayed.child.pid),
+      OLD_EXITED_PATH: delayed.exitedPath,
+    });
+    assert.equal(delayedResult.status, 0, delayedResult.stderr || delayedResult.stdout);
+    assert.match(delayedResult.stdout, /LaunchAgent installed and watcher running/);
+    assert.equal(delayed.child.exitCode, 0, "old watcher must have exited cleanly");
+    const bootstrapState = JSON.parse(await readFile(bootstrapStatePath, "utf8")) as {
+      oldPidAlive: boolean;
+      oldPsCommand: string;
+      oldExited: boolean;
+      lockExists: boolean;
+      runtimeUpdated: boolean;
+    };
+    assert.equal(bootstrapState.oldExited, true, "install must wait for delayed old watcher shutdown before bootstrap");
+    assert.equal(bootstrapState.oldPidAlive, false, "old watcher PID must be gone before launchctl bootstrap");
+    assert.equal(
+      bootstrapState.oldPsCommand.includes("agent-deck-macos.mjs"),
+      false,
+      "ps must no longer report the old watcher before launchctl bootstrap",
+    );
+    assert.equal(bootstrapState.lockExists, false, "old watcher.lock must be released before launchctl bootstrap");
+    assert.equal(bootstrapState.runtimeUpdated, true, "new runtime must be staged before launchctl bootstrap");
+
+    // 2. Corrupt lock and unrelated live PID (PID reuse) must not stall or block reinstall.
+    const oldLockTime = new Date(Date.now() - 60_000);
+    await mkdir(join(stateRoot, "watcher.lock"), { recursive: true, mode: 0o700 });
+    await writeFile(join(stateRoot, "watcher.lock/pid"), "not-a-pid\n", { mode: 0o600 });
+    await utimes(join(stateRoot, "watcher.lock"), oldLockTime, oldLockTime);
+    const corruptResult = await runInstall({});
+    assert.equal(corruptResult.status, 0, corruptResult.stderr || corruptResult.stdout);
+    assert.match(corruptResult.stdout, /LaunchAgent installed and watcher running/);
+
+    const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 10_000)"], { stdio: "ignore" });
+    spawnedChildren.add(unrelated);
+    try {
+      assert.ok(unrelated.pid);
+      await mkdir(join(stateRoot, "watcher.lock"), { recursive: true, mode: 0o700 });
+      await writeFile(join(stateRoot, "watcher.lock/pid"), `${unrelated.pid}\n`, { mode: 0o600 });
+      await utimes(join(stateRoot, "watcher.lock"), oldLockTime, oldLockTime);
+      const unrelatedResult = await runInstall({});
+      assert.equal(unrelatedResult.status, 0, unrelatedResult.stderr || unrelatedResult.stdout);
+      assert.match(unrelatedResult.stdout, /LaunchAgent installed and watcher running/);
+    } finally {
+      unrelated.kill("SIGKILL");
+      await once(unrelated, "exit").catch(() => {});
+      spawnedChildren.delete(unrelated);
+    }
+
+    // 3. A stuck current watcher that ignores SIGTERM aborts install after the bounded timeout before staging/bootstrap.
+    const stuck = await spawnOldWatcher("ignore", "stuck");
+    try {
+      const stuckResult = await runInstall({
+        OLD_WATCHER_PID: String(stuck.child.pid),
+        OLD_EXITED_PATH: stuck.exitedPath,
+        FAST_TIMEOUT: "true",
+      });
+      assert.equal(stuckResult.status, 1, stuckResult.stderr || stuckResult.stdout);
+      assert.match(stuckResult.stderr, new RegExp(`The old watcher \\(PID ${stuck.child.pid}\\) did not exit\\.`));
+      const calls = JSON.parse(await readFile(callsPath, "utf8")) as string[][];
+      assert.equal(
+        calls.some((args) => args[0] === "bootstrap"),
+        false,
+        "launchctl bootstrap must not run when the old watcher fails to exit",
+      );
+      assert.equal(
+        await readFile(installedRuntime, "utf8"),
+        oldWatcherSource,
+        "existing runtime must remain untouched when waiting for old watcher exit times out",
+      );
+    } finally {
+      stuck.child.kill("SIGKILL");
+      await once(stuck.child, "exit").catch(() => {});
+      spawnedChildren.delete(stuck.child);
+    }
+  } finally {
+    for (const child of spawnedChildren) {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+    const leakedPid = Number((await readFile(newWatcherPidPath, "utf8").catch(() => "")).trim());
+    if (Number.isInteger(leakedPid) && leakedPid > 0) killPid(leakedPid);
     await rm(root, { recursive: true, force: true });
   }
 });
