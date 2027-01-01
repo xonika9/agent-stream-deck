@@ -49,9 +49,11 @@ export async function readCodexBarUsage(
 }
 
 async function readCandidate(path: string, now: number): Promise<UsageSnapshot | undefined> {
+  const noFollow = "O_NOFOLLOW" in constants ? constants.O_NOFOLLOW : 0;
+  const nonBlocking = "O_NONBLOCK" in constants ? constants.O_NONBLOCK : 0;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(path, constants.O_RDONLY | noFollow | nonBlocking);
     const metadata = await handle.stat();
     const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
     if (!validSnapshotMetadata(metadata, uid)) {
@@ -83,6 +85,7 @@ async function readCandidate(path: string, now: number): Promise<UsageSnapshot |
     }
     return selectNewestEntry(entries, now);
   } catch {
+    snapshotCache.delete(path);
     return;
   } finally {
     await handle?.close().catch(() => {});

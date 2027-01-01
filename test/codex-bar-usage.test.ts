@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import fs, { appendFile, chmod, mkdtemp, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import type { Stats } from "node:fs";
+import fs, { appendFile, chmod, mkdtemp, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -347,3 +349,98 @@ test("returns independent copies of reused windows", POSIX_ONLY, async () => {
     assert.equal((await readCodexBarUsage([path], NOW))?.windows[0]?.remainingPercent, 75);
   });
 });
+
+test("skips a FIFO candidate without blocking and falls through to the next valid snapshot", {
+  skip: process.platform === "win32" ? "POSIX FIFO test" : false,
+  timeout: 5_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-bar-usage-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const fifoPath = join(root, "fifo-snapshot.json");
+  const validPath = join(root, "valid-snapshot.json");
+  execFileSync("/usr/bin/mkfifo", [fifoPath]);
+  await writeFile(validPath, snapshotText(NOW, 68), { mode: 0o600 });
+
+  const usage = await readCodexBarUsage([fifoPath, validPath], NOW);
+  assert.deepEqual(usage, {
+    observedAt: NOW,
+    resetCreditsAvailable: null,
+    resetCreditsApplicable: null,
+    windows: [
+      {
+        id: "session",
+        kind: "five-hour",
+        usedPercent: 32,
+        remainingPercent: 68,
+        windowDurationMins: 300,
+        resetsAt: null,
+      },
+    ],
+  });
+});
+
+for (const failure of ["missing", "symlink", "invalid json", "oversized", "fifo"] as const) {
+  test(`evicts cached snapshot after ${failure} error and reloads a recreated file even with identical stats`, {
+    skip: process.platform === "win32" ? "POSIX cache eviction test" : false,
+    timeout: 5_000,
+  }, async (context) => {
+    const root = await mkdtemp(join(tmpdir(), "codex-bar-usage-"));
+    context.after(() => rm(root, { recursive: true, force: true }));
+    const path = join(root, "widget-snapshot.json");
+    const target = join(root, "target.json");
+    await writeFile(path, snapshotText(NOW, 75), { mode: 0o600 });
+    await writeFile(target, snapshotText(NOW, 30), { mode: 0o600 });
+    const initialStats = await stat(path);
+
+    const originalOpen = fs.open;
+    let reads = 0;
+    let spoofSignature: Stats | undefined;
+    const mockedOpen = context.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+      const handle = await originalOpen(...args);
+      if (args[0] !== path) return handle;
+      const originalRead = handle.read.bind(handle);
+      context.mock.method(handle, "read", async (...values: Parameters<typeof handle.read>) => {
+        reads += 1;
+        return originalRead(...values);
+      });
+      if (spoofSignature) {
+        const fakeStats = spoofSignature;
+        context.mock.method(handle, "stat", async () => fakeStats);
+      }
+      return handle;
+    });
+    syncBuiltinESMExports();
+    context.after(() => {
+      mockedOpen.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    assert.equal((await readCodexBarUsage([path], NOW))?.windows[0]?.remainingPercent, 75);
+    assert.equal(reads, 1);
+
+    if (failure === "missing") {
+      await unlink(path);
+    } else if (failure === "symlink") {
+      await unlink(path);
+      await symlink(target, path);
+    } else if (failure === "invalid json") {
+      await writeFile(path, "{not json", { mode: 0o600 });
+    } else if (failure === "oversized") {
+      await writeFile(path, "x".repeat(1024 * 1024 + 1), { mode: 0o600 });
+    } else {
+      await unlink(path);
+      execFileSync("/usr/bin/mkfifo", [path]);
+    }
+
+    assert.equal(await readCodexBarUsage([path], NOW), undefined);
+
+    if (failure === "symlink" || failure === "fifo") await unlink(path);
+    await writeFile(path, snapshotText(NOW, 42), { mode: 0o600 });
+    spoofSignature = initialStats;
+    const readsBeforeReload = reads;
+
+    const reloaded = await readCodexBarUsage([path], NOW);
+    assert.equal(reloaded?.windows[0]?.remainingPercent, 42);
+    assert.equal(reads, readsBeforeReload + 1);
+  });
+}
