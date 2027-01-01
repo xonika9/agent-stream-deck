@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { PassThrough } from "node:stream";
 import { setImmediate as yieldIO } from "node:timers/promises";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, writeFile, rm, chmod, symlink } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -1789,6 +1789,46 @@ test("T3 local source bounds private configuration and environment identity read
       assert.equal(opened.length, beforeOpened + 1);
       assert.equal(opened.at(-1), undefined, "an unsafe environment identity must not become a link target");
     }
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("T3 local source rejects hardlinked private configuration while accepting hardlinked runtime files", {
+  skip: process.platform === "win32",
+  timeout: 10_000,
+}, async (context) => {
+  const fixture = await t3Fixture(context);
+  const { source, wait } = fixture;
+  fixture.config.sshConnections = [];
+  await fixture.save();
+  await chmod(fixture.configPath, 0o600);
+  const runtimeDir = dirname(fixture.runtimePath);
+  const configAlias = join(runtimeDir, "config-hardlink.json");
+  const runtimeAlias = join(runtimeDir, "runtime-hardlink.json");
+  try {
+    await link(fixture.configPath, configAlias);
+    const degraded = wait(() => source.health.state === "degraded");
+    source.syncDemand(parseTaskSources({ taskSource: "T3 Code" }), host, false);
+    await degraded;
+    assert.equal(fixture.local.requests, 0, "a hardlinked configuration must fail before HTTP");
+    assert.equal(fixture.logs.at(-1), "T3 Code task source unavailable; check the local connection.");
+
+    await rm(configAlias);
+    const ready = wait(() => source.health.state === "ready");
+    await source.refresh();
+    await ready;
+    assert.equal(fixture.local.requests, 1);
+    assert.deepEqual(
+      source.slots.map((slot) => slot.threadKey),
+      ["local"],
+    );
+
+    await link(fixture.runtimePath, runtimeAlias);
+    const refreshed = wait(() => fixture.local.requests === 2 && source.health.state === "ready");
+    await source.refresh();
+    await refreshed;
+    assert.equal(source.health.state, "ready");
   } finally {
     await fixture.close();
   }

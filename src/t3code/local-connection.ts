@@ -46,7 +46,11 @@ export async function readPrivateConfig(path: string): Promise<RecordValue> {
     path,
     MAX_CONFIG_BYTES,
     (stat) =>
-      stat.isFile() && stat.size <= MAX_CONFIG_BYTES && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0,
+      stat.isFile() &&
+      stat.nlink === 1 &&
+      stat.size <= MAX_CONFIG_BYTES &&
+      stat.uid === process.getuid?.() &&
+      (stat.mode & 0o077) === 0,
     "Unprotected configuration",
   );
   return asRecord(JSON.parse(raw));

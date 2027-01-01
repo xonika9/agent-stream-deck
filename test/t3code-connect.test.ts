@@ -1,11 +1,26 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { access, chmod, mkdtemp, mkdir, readFile, readdir, writeFile, stat, rm, symlink } from "node:fs/promises";
+import fsp, {
+  access,
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { writeT3Config } from "../scripts/t3-config-file.mjs";
+import { readLocalRuntime, readPrivateConfigRaw } from "../scripts/t3-validation.mjs";
 
 const connector = new URL("../scripts/connect-t3.mjs", import.meta.url);
 
@@ -529,6 +544,12 @@ syncBuiltinESMExports();
     await rejects("symlinked", original);
     await rm(configPath);
 
+    await chmod(target, 0o600);
+    await link(target, configPath);
+    await rejects("hardlinked", original);
+    await rm(configPath);
+    await rm(target);
+
     await writeFile(configPath, original, { mode: 0o600 });
     await rejects("foreign owner", original, "uid");
     await rejects("failed rename", original, "rename");
@@ -861,6 +882,171 @@ syncBuiltinESMExports();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("T3 validation rejects hardlinked private configuration while allowing single-link files and hardlinked runtime", {
+  skip: process.platform === "win32",
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-validation-"));
+  const configPath = join(root, "t3code.json");
+  const configAlias = join(root, "t3code-hardlink.json");
+  const runtimePath = join(root, "server-runtime.json");
+  const runtimeAlias = join(root, "server-runtime-hardlink.json");
+  const configRaw = '{"origin":"http://127.0.0.1:3773","token":"fixture-token"}\n';
+  try {
+    await writeFile(configPath, configRaw, { mode: 0o600 });
+    await chmod(configPath, 0o600);
+    assert.equal(await readPrivateConfigRaw(configPath), configRaw);
+
+    await link(configPath, configAlias);
+    await assert.rejects(readPrivateConfigRaw(configPath), { message: "Unprotected configuration" });
+
+    await rm(configAlias);
+    assert.equal(await readPrivateConfigRaw(configPath), configRaw);
+
+    await writeFile(runtimePath, JSON.stringify({ version: 1, origin: "http://127.0.0.1:3773", pid: process.pid }));
+    await chmod(runtimePath, 0o644);
+    await link(runtimePath, runtimeAlias);
+    assert.deepEqual(await readLocalRuntime(runtimePath), {
+      version: 1,
+      origin: "http://127.0.0.1:3773",
+      pid: process.pid,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("writeT3Config tolerates stale PID temp files, syncs before rename, and preserves errors without double-closing", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "deck-t3-write-"));
+  const configPath = join(root, "t3code.json");
+  const staleTemp = `${configPath}.${process.pid}.tmp`;
+  const realOpen = fsp.open;
+  const realRename = fsp.rename;
+  const realRm = fsp.rm;
+  let events: string[] = [];
+  let openedTemp = "";
+  let closeCalls = 0;
+  let failSync: Error | undefined;
+  let failClose: Error | undefined;
+  let failRename: Error | undefined;
+  let failTempRm: Error | undefined;
+  try {
+    await writeFile(staleTemp, "stale-temp-fixture", { mode: 0o600 });
+
+    context.mock.method(fsp, "open", async (path: Parameters<typeof realOpen>[0], ...rest: unknown[]) => {
+      const target = String(path);
+      const handle = await (realOpen as (...args: unknown[]) => ReturnType<typeof realOpen>)(path, ...rest);
+      if (target.startsWith(`${configPath}.`) && target.endsWith(".tmp")) {
+        openedTemp = target;
+        const originalWriteFile = handle.writeFile.bind(handle);
+        const originalSync = handle.sync.bind(handle);
+        const originalClose = handle.close.bind(handle);
+        handle.writeFile = async (...args: Parameters<typeof handle.writeFile>) => {
+          events.push("write");
+          return await originalWriteFile(...args);
+        };
+        handle.sync = async () => {
+          events.push("sync");
+          if (failSync) throw failSync;
+          await originalSync();
+        };
+        handle.close = async () => {
+          closeCalls++;
+          events.push("close");
+          if (closeCalls > 1) throw new Error("unexpected second close");
+          await originalClose();
+          if (failClose) throw failClose;
+        };
+      }
+      return handle;
+    });
+    context.mock.method(
+      fsp,
+      "rename",
+      async (from: Parameters<typeof realRename>[0], to: Parameters<typeof realRename>[1]) => {
+        if (String(to) === configPath) {
+          events.push("rename");
+          if (failRename) throw failRename;
+        }
+        await realRename(from, to);
+      },
+    );
+    context.mock.method(
+      fsp,
+      "rm",
+      async (path: Parameters<typeof realRm>[0], options?: Parameters<typeof realRm>[1]) => {
+        if (failTempRm && String(path) === openedTemp) throw failTempRm;
+        await realRm(path, options);
+      },
+    );
+    syncBuiltinESMExports();
+
+    await writeT3Config(configPath, { origin: "http://127.0.0.1:3773", token: "fixture-token" });
+    assert.notEqual(openedTemp, staleTemp);
+    assert.match(basename(openedTemp), /^t3code\.json\.\d+\.[0-9a-f-]{36}\.tmp$/u);
+    assert.deepEqual(events, ["write", "sync", "close", "rename"]);
+    assert.equal(closeCalls, 1);
+    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), {
+      origin: "http://127.0.0.1:3773",
+      token: "fixture-token",
+    });
+    assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+    assert.equal(await readFile(staleTemp, "utf8"), "stale-temp-fixture");
+    assert.deepEqual((await readdir(root)).sort(), ["t3code.json", `t3code.json.${process.pid}.tmp`]);
+
+    // On rename failure, rethrow the original error without double-closing or leaving temp files behind.
+    events = [];
+    closeCalls = 0;
+    const renameError = Object.assign(new Error("rename failed"), { code: "EIO" });
+    failRename = renameError;
+    await assert.rejects(
+      writeT3Config(configPath, { origin: "http://127.0.0.1:3773", token: "new-token" }),
+      (error) => error === renameError,
+    );
+    assert.deepEqual(events, ["write", "sync", "close", "rename"]);
+    assert.equal(closeCalls, 1);
+    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), {
+      origin: "http://127.0.0.1:3773",
+      token: "fixture-token",
+    });
+    assert.deepEqual((await readdir(root)).sort(), ["t3code.json", `t3code.json.${process.pid}.tmp`]);
+
+    // Secondary cleanup errors during rm must not mask the original rename error.
+    events = [];
+    closeCalls = 0;
+    const maskedRenameError = Object.assign(new Error("rename failed with rm failure"), { code: "EXDEV" });
+    failRename = maskedRenameError;
+    failTempRm = new Error("cleanup rm failed");
+    await assert.rejects(
+      writeT3Config(configPath, { origin: "http://127.0.0.1:3773", token: "new-token" }),
+      (error) => error === maskedRenameError,
+    );
+    assert.equal(closeCalls, 1);
+    await realRm(openedTemp, { force: true });
+
+    // Secondary cleanup errors during close must not mask an earlier sync failure.
+    events = [];
+    closeCalls = 0;
+    failRename = undefined;
+    failTempRm = undefined;
+    const syncError = Object.assign(new Error("sync failed"), { code: "EIO" });
+    failSync = syncError;
+    failClose = new Error("cleanup close failed");
+    await assert.rejects(
+      writeT3Config(configPath, { origin: "http://127.0.0.1:3773", token: "new-token" }),
+      (error) => error === syncError,
+    );
+    assert.deepEqual(events, ["write", "sync", "close"]);
+    assert.equal(closeCalls, 1);
+    assert.deepEqual((await readdir(root)).sort(), ["t3code.json", `t3code.json.${process.pid}.tmp`]);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    await realRm(root, { recursive: true, force: true });
   }
 });
 

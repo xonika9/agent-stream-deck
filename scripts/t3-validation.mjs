@@ -51,7 +51,7 @@ export async function readBoundedRegularFile(path, options) {
       !info.isFile() ||
       info.size > limit ||
       info.uid !== process.getuid?.() ||
-      (requirePrivateMode && (info.mode & 0o077) !== 0)
+      (requirePrivateMode && ((info.mode & 0o077) !== 0 || info.nlink !== 1))
     ) {
       throw new Error(message);
     }
