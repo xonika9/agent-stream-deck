@@ -56,9 +56,16 @@ try:
  runtime = json.loads(bounded_file(root + "/server-runtime.json", 16384).decode("utf-8"))
  pid = runtime.get("pid") if isinstance(runtime, dict) else None
  if type(pid) is not int or not 0 < pid <= 2147483647: raise ValueError("pid")
- origin = runtime["origin"]
+ version = runtime.get("version")
+ if type(version) is not int or version != 1: raise ValueError("version")
+ origin = runtime.get("origin")
+ if type(origin) is not str: raise ValueError("origin")
  url = urllib.parse.urlsplit(origin)
- if runtime["version"] != 1 or url.scheme != "http" or url.hostname not in ("127.0.0.1", "::1") or url.username or url.password or url.path or url.query or url.fragment: raise ValueError("origin")
+ port = url.port
+ if url.hostname not in ("127.0.0.1", "::1") or (port is not None and not 1 <= port <= 65535): raise ValueError("origin")
+ host = "[::1]" if url.hostname == "::1" else "127.0.0.1"
+ canonical = "http://" + host + ("" if port is None else ":" + str(port))
+ if origin != canonical: raise ValueError("origin")
  os.kill(pid, 0)
  identity = bounded_file(root + "/environment-id", ${MAX_ENVIRONMENT_ID_BYTES}).decode("utf-8").strip()
  if data.get("pair"):

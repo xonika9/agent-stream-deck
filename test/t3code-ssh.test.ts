@@ -493,12 +493,12 @@ except TimeoutError: print(json.dumps({"deadline": True, "closed": closed, "requ
 
 test("T3 SSH setup preserves unrelated configuration and rejects non-object roots", {
   skip: process.platform !== "darwin",
-}, async () => {
-  const home = await mkdtemp(join(tmpdir(), "deck-t3-ssh-setup-"));
+}, async (context) => {
+  const fixtureDir = await mkdtemp(join(tmpdir(), "deck-t3-ssh-setup-fixture-"));
+  context.after(() => rm(fixtureDir, { recursive: true, force: true }));
   const projectRoot = fileURLToPath(new URL("..", import.meta.url));
   const script = join(projectRoot, "scripts", "connect-t3-ssh.ts");
-  const stub = join(home, "stub-ssh.mjs");
-  const sshLog = join(home, "ssh.jsonl");
+  const stub = join(fixtureDir, "stub-ssh.mjs");
   await writeFile(
     stub,
     [
@@ -529,163 +529,181 @@ test("T3 SSH setup preserves unrelated configuration and rejects non-object root
       "syncBuiltinESMExports();",
     ].join("\n"),
   );
-  const run = (args: string[], env: Record<string, string> = {}) =>
-    new Promise<{ code: number | null; output: string }>((resolve, reject) => {
-      const child = childProcess.spawn(
-        process.execPath,
-        ["--import", import.meta.resolve("tsx"), "--import", pathToFileURL(stub).href, script, ...args],
-        {
-          cwd: projectRoot,
-          env: { ...process.env, HOME: home, STUB_SSH_LOG: sshLog, ...env },
-          stdio: "pipe",
-        },
-      );
-      let output = "";
-      child.stdout.on("data", (chunk) => {
-        output += chunk;
-      });
-      child.stderr.on("data", (chunk) => {
-        output += chunk;
-      });
-      child.on("error", reject);
-      child.on("close", (code) => resolve({ code, output }));
-    });
-  try {
+  const createCaseEnv = async (name: string) => {
+    const home = await mkdtemp(join(tmpdir(), `deck-t3-ssh-setup-${name}-`));
+    context.after(() => rm(home, { recursive: true, force: true }));
     const root = join(home, "Library", "Application Support", "AgentDeck");
     await mkdir(root, { recursive: true });
     const configPath = join(root, "t3code.json");
-    const remote = { host: "fixture-host", environmentId: "fixture-environment", token: "remote-fixture" };
-    const preserved = {
-      origin: "http://127.0.0.1:12345",
-      token: "local-fixture-token",
-      future: { nested: { enabled: true } },
-      sibling: "keep",
-    };
-    await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [remote] }), { mode: 0o600 });
-    const result = await run(["new-host"]);
-    assert.equal(result.code, 0, result.output);
-    assert.match(result.output, /T3 Code SSH read-only connection ready/u);
-    assert.doesNotMatch(result.output, /paired-fixture-token|local-fixture-token|remote-fixture/u);
-    const saved = await readFile(configPath, "utf8");
-    assert.deepEqual(JSON.parse(saved), {
-      ...preserved,
-      sshConnections: [
-        remote,
-        { host: "new-host", environmentId: "paired-environment", token: "paired-fixture-token" },
-      ],
-    });
-    assert.equal((await stat(configPath)).mode & 0o777, 0o600);
-    assert.ok((await readFile(sshLog, "utf8")).trim().length > 0);
-
-    await writeFile(sshLog, "");
-    const reused = await run(["fixture-host"]);
-    assert.equal(reused.code, 0, reused.output);
-    const afterReuse = JSON.parse(await readFile(configPath, "utf8")) as {
-      sshConnections: Array<{ host: string; token: string }>;
-    };
-    assert.equal(
-      afterReuse.sshConnections.find((item) => item.host === "fixture-host")?.token,
-      "remote-fixture",
-      "saved SSH session is reused unless --replace is passed",
-    );
-    const reuseRequests = (await readFile(sshLog, "utf8"))
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { pair?: boolean });
-    assert.equal(
-      reuseRequests.some((entry) => entry.pair === true),
-      false,
-    );
-
-    // Replacing a host when two entries share that alias replaces only the first and preserves the second environment.
-    const secondOnSameHost = {
-      host: "fixture-host",
-      environmentId: "second-environment",
-      token: "second-remote-fixture",
-    };
-    await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [remote, secondOnSameHost] }), {
-      mode: 0o600,
-    });
-    const replacedOne = await run(["--replace", "fixture-host"]);
-    assert.equal(replacedOne.code, 0, replacedOne.output);
-    assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), {
-      ...preserved,
-      sshConnections: [
-        { host: "fixture-host", environmentId: "paired-environment", token: "paired-fixture-token" },
-        secondOnSameHost,
-      ],
-    });
-
-    // The launcher moves the pre-rename state root while SSH pairing is still running.
-    const legacyRoot = join(home, "Library", "Application Support", "CodexDeck");
-    await rename(root, legacyRoot);
-    await writeFile(join(legacyRoot, "t3code.json"), JSON.stringify({ ...preserved, sshConnections: [remote] }));
-    const migrated = await run(["new-host"], { STUB_MIGRATE: JSON.stringify([legacyRoot, root]) });
-    assert.equal(migrated.code, 0, migrated.output);
-    assert.equal(await readFile(configPath, "utf8"), saved, "the pairing lands in the moved state root");
-    assert.equal((await stat(configPath)).mode & 0o777, 0o600);
-    await assert.rejects(stat(legacyRoot), { code: "ENOENT" });
-    const lockPath = join(root, "t3code-connect.lock");
-    const lockInfo = await stat(lockPath);
-    assert.equal(lockInfo.isFile(), true);
-    assert.equal(lockInfo.mode & 0o777, 0o600);
-    assert.equal(await readFile(lockPath, "utf8"), "", "the lock helper clears the permanent lock file");
-    const unlockProbe = await new Promise<number | null>((resolve, reject) => {
-      const child = childProcess.spawn(
-        process.execPath,
-        [
-          "--input-type=module",
-          "-e",
-          `import { withT3ConfigLock } from ${JSON.stringify(new URL("../scripts/t3-config-lock.mjs", import.meta.url).href)};
-await withT3ConfigLock(async () => {}, { timeoutMs: 2_000 });`,
+    const sshLog = join(home, "ssh.jsonl");
+    const run = (args: string[], env: Record<string, string> = {}) =>
+      new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+        const child = childProcess.spawn(
+          process.execPath,
+          ["--import", import.meta.resolve("tsx"), "--import", pathToFileURL(stub).href, script, ...args],
+          {
+            cwd: projectRoot,
+            env: { ...process.env, HOME: home, STUB_SSH_LOG: sshLog, ...env },
+            stdio: "pipe",
+          },
+        );
+        let output = "";
+        child.stdout.on("data", (chunk) => {
+          output += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          output += chunk;
+        });
+        child.on("error", reject);
+        child.on("close", (code) => resolve({ code, output }));
+      });
+    return { home, root, configPath, sshLog, run };
+  };
+  const remote = { host: "fixture-host", environmentId: "fixture-environment", token: "remote-fixture" };
+  const damaged = { host: "damaged-host", environmentId: "damaged-environment", token: "private damaged token" };
+  const preserved = {
+    origin: "http://127.0.0.1:12345",
+    token: "local-fixture-token",
+    future: { nested: { enabled: true } },
+    sibling: "keep",
+  };
+  const [saved, migratedContent, repairedContent] = await Promise.all([
+    (async () => {
+      const { configPath, sshLog, run } = await createCaseEnv("add");
+      await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [remote] }), { mode: 0o600 });
+      const result = await run(["new-host"]);
+      assert.equal(result.code, 0, result.output);
+      assert.match(result.output, /T3 Code SSH read-only connection ready/u);
+      assert.doesNotMatch(result.output, /paired-fixture-token|local-fixture-token|remote-fixture/u);
+      const content = await readFile(configPath, "utf8");
+      assert.deepEqual(JSON.parse(content), {
+        ...preserved,
+        sshConnections: [
+          remote,
+          { host: "new-host", environmentId: "paired-environment", token: "paired-fixture-token" },
         ],
-        { env: { ...process.env, HOME: home }, stdio: "ignore" },
+      });
+      assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+      assert.ok((await readFile(sshLog, "utf8")).trim().length > 0);
+      return content;
+    })(),
+    (async () => {
+      // The launcher moves the pre-rename state root while SSH pairing is still running.
+      const { home, root, configPath, run } = await createCaseEnv("migrate");
+      const legacyRoot = join(home, "Library", "Application Support", "CodexDeck");
+      await rename(root, legacyRoot);
+      await writeFile(join(legacyRoot, "t3code.json"), JSON.stringify({ ...preserved, sshConnections: [remote] }), {
+        mode: 0o600,
+      });
+      const migrated = await run(["new-host"], { STUB_MIGRATE: JSON.stringify([legacyRoot, root]) });
+      assert.equal(migrated.code, 0, migrated.output);
+      const content = await readFile(configPath, "utf8");
+      assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+      await assert.rejects(stat(legacyRoot), { code: "ENOENT" });
+      const lockPath = join(root, "t3code-connect.lock");
+      const lockInfo = await stat(lockPath);
+      assert.equal(lockInfo.isFile(), true);
+      assert.equal(lockInfo.mode & 0o777, 0o600);
+      assert.equal(await readFile(lockPath, "utf8"), "", "the lock helper clears the permanent lock file");
+      const unlockProbe = await new Promise<number | null>((resolve, reject) => {
+        const child = childProcess.spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import { withT3ConfigLock } from ${JSON.stringify(new URL("../scripts/t3-config-lock.mjs", import.meta.url).href)};
+await withT3ConfigLock(async () => {}, { timeoutMs: 2_000 });`,
+          ],
+          { env: { ...process.env, HOME: home }, stdio: "ignore" },
+        );
+        child.on("error", reject);
+        child.on("close", resolve);
+      });
+      assert.equal(unlockProbe, 0, "the migrated lock file is unlocked after setup");
+      return content;
+    })(),
+    (async () => {
+      const { configPath, run } = await createCaseEnv("repair");
+      await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [damaged, remote] }), { mode: 0o600 });
+      const repaired = await run(["new-host"]);
+      assert.equal(repaired.code, 0, repaired.output);
+      assert.match(repaired.output, /Removed 1 invalid saved SSH connection/u);
+      assert.doesNotMatch(repaired.output, /damaged|remote-fixture|paired-fixture-token/u);
+      return readFile(configPath, "utf8");
+    })(),
+    (async () => {
+      const { configPath, sshLog, run } = await createCaseEnv("reuse");
+      await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [remote] }), { mode: 0o600 });
+      await writeFile(sshLog, "");
+      const reused = await run(["fixture-host"]);
+      assert.equal(reused.code, 0, reused.output);
+      const afterReuse = JSON.parse(await readFile(configPath, "utf8")) as {
+        sshConnections: Array<{ host: string; token: string }>;
+      };
+      assert.equal(
+        afterReuse.sshConnections.find((item) => item.host === "fixture-host")?.token,
+        "remote-fixture",
+        "saved SSH session is reused unless --replace is passed",
       );
-      child.on("error", reject);
-      child.on("close", resolve);
-    });
-    assert.equal(unlockProbe, 0, "the migrated lock file is unlocked after setup");
-
-    const damaged = { host: "damaged-host", environmentId: "damaged-environment", token: "private damaged token" };
-    await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [damaged, remote] }));
-    const repaired = await run(["new-host"]);
-    assert.equal(repaired.code, 0, repaired.output);
-    assert.match(repaired.output, /Removed 1 invalid saved SSH connection/u);
-    assert.doesNotMatch(repaired.output, /damaged|remote-fixture|paired-fixture-token/u);
-    assert.equal(await readFile(configPath, "utf8"), saved, "valid entries survive next to the new host");
-
-    for (const sshConnections of [{ marker: "not-an-array" }, Array.from({ length: 9 }, () => damaged)]) {
+      const reuseRequests = (await readFile(sshLog, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { pair?: boolean });
+      assert.equal(
+        reuseRequests.some((entry) => entry.pair === true),
+        false,
+      );
+    })(),
+    (async () => {
+      // Replacing a host when two entries share that alias replaces only the first and preserves the second environment.
+      const { configPath, run } = await createCaseEnv("replace");
+      const secondOnSameHost = {
+        host: "fixture-host",
+        environmentId: "second-environment",
+        token: "second-remote-fixture",
+      };
+      await writeFile(configPath, JSON.stringify({ ...preserved, sshConnections: [remote, secondOnSameHost] }), {
+        mode: 0o600,
+      });
+      const replacedOne = await run(["--replace", "fixture-host"]);
+      assert.equal(replacedOne.code, 0, replacedOne.output);
+      assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), {
+        ...preserved,
+        sshConnections: [
+          { host: "fixture-host", environmentId: "paired-environment", token: "paired-fixture-token" },
+          secondOnSameHost,
+        ],
+      });
+    })(),
+    ...[{ marker: "not-an-array" }, Array.from({ length: 9 }, () => damaged)].map(async (sshConnections, index) => {
+      const { configPath, run } = await createCaseEnv(`invalid-conns-${index}`);
       const original = JSON.stringify({ ...preserved, sshConnections });
-      await writeFile(configPath, original);
+      await writeFile(configPath, original, { mode: 0o600 });
       assert.equal((await run(["new-host"])).code, 1);
       assert.equal(await readFile(configPath, "utf8"), original);
-    }
-
-    for (const original of ["null", '[{"marker":"private-root-fixture"}]', '"private-root-fixture"']) {
+    }),
+    ...["null", '[{"marker":"private-root-fixture"}]', '"private-root-fixture"'].map(async (original, index) => {
+      const { configPath, run } = await createCaseEnv(`invalid-root-${index}`);
       await writeFile(configPath, original, { mode: 0o600 });
       const invalid = await run(["new-host"]);
       assert.equal(invalid.code, 1, `${original}: ${invalid.output}`);
       assert.doesNotMatch(invalid.output, /private-root-fixture/u);
       assert.equal(await readFile(configPath, "utf8"), original);
       assert.equal((await stat(configPath)).mode & 0o777, 0o600);
-    }
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
+    }),
+  ]);
+  assert.equal(migratedContent, saved, "the pairing lands in the moved state root");
+  assert.equal(repairedContent, saved, "valid entries survive next to the new host");
 });
 
 test("remote Python runtime validation rejects unsafe files and invalid PIDs before probing or HTTP", {
   skip: process.platform === "win32",
   timeout: 20_000,
 }, async (context) => {
-  const root = await mkdtemp(join(tmpdir(), "deck-t3-python-runtime-"));
-  const runtimeRoot = join(root, ".t3", "userdata");
-  await mkdir(runtimeRoot, { recursive: true });
-  const runtimePath = join(runtimeRoot, "server-runtime.json");
-  const markerPath = join(root, "probe.log");
-  await writeFile(join(runtimeRoot, "environment-id"), "fixture-environment");
+  const siteDir = await mkdtemp(join(tmpdir(), "deck-t3-python-runtime-"));
+  context.after(() => rm(siteDir, { recursive: true, force: true }));
   await writeFile(
-    join(root, "sitecustomize.py"),
+    join(siteDir, "sitecustomize.py"),
     `import json, os
 marker = os.environ.get("T3_PY_PROBE_MARKER")
 if marker:
@@ -709,18 +727,21 @@ if os.environ.get("T3_PY_FAKE_UID"):
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const origin = `http://127.0.0.1:${address.port}`;
-  let fakeUid: number | undefined;
+  const caseEnvs = new Map<string, { home: string; markerPath: string; fakeUid?: number }>();
   const spawn = childProcess.spawn;
   context.mock.method(childProcess, "spawn", (command: string, args: string[], options: { signal: AbortSignal }) => {
     assert.equal(command, "/usr/bin/ssh");
+    const host = args.at(-2)!;
+    const caseEnv = caseEnvs.get(host);
+    assert.ok(caseEnv, `missing isolated environment for ${host}`);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      HOME: root,
-      PYTHONPATH: root,
+      HOME: caseEnv.home,
+      PYTHONPATH: siteDir,
       PYTHONDONTWRITEBYTECODE: "1",
-      T3_PY_PROBE_MARKER: markerPath,
+      T3_PY_PROBE_MARKER: caseEnv.markerPath,
     };
-    if (fakeUid !== undefined) env.T3_PY_FAKE_UID = String(fakeUid);
+    if (caseEnv.fakeUid !== undefined) env.T3_PY_FAKE_UID = String(caseEnv.fakeUid);
     return spawn("/bin/sh", ["-c", args.at(-1)!], {
       ...options,
       env,
@@ -728,104 +749,125 @@ if os.environ.get("T3_PY_FAKE_UID"):
     });
   });
   syncBuiltinESMExports();
-  const probes = async () => {
-    const raw = await readFile(markerPath, "utf8").catch(() => "");
-    return raw
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as [unknown, unknown]);
-  };
-  const writeRuntime = async (value: unknown) => {
-    await rm(runtimePath, { recursive: true, force: true });
-    await writeFile(runtimePath, JSON.stringify(value));
-  };
-  const collect = () =>
-    t3SshRequest(
-      "fixture-host",
-      { environmentId: "fixture-environment", token: "fixture-token" },
-      new AbortController().signal,
-    );
-  const rejectsBeforeIO = async () => {
-    await rm(markerPath, { force: true });
-    const beforeRequests = requests;
-    await assert.rejects(collect(), /T3 SSH unavailable/u);
-    assert.deepEqual(await probes(), []);
-    assert.equal(requests, beforeRequests);
+  let caseIndex = 0;
+  const createCase = async (fakeUid?: number) => {
+    const host = `case-${caseIndex++}`;
+    const home = await mkdtemp(join(tmpdir(), `deck-t3-python-${host}-`));
+    context.after(() => rm(home, { recursive: true, force: true }));
+    const runtimeRoot = join(home, ".t3", "userdata");
+    await mkdir(runtimeRoot, { recursive: true });
+    const runtimePath = join(runtimeRoot, "server-runtime.json");
+    const environmentIdPath = join(runtimeRoot, "environment-id");
+    const markerPath = join(home, "probe.log");
+    await writeFile(environmentIdPath, "fixture-environment");
+    caseEnvs.set(host, { home, markerPath, fakeUid });
+    const probes = async () => {
+      const raw = await readFile(markerPath, "utf8").catch(() => "");
+      return raw
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as [unknown, unknown]);
+    };
+    const collect = () =>
+      t3SshRequest(
+        host,
+        { environmentId: "fixture-environment", token: "fixture-token" },
+        new AbortController().signal,
+      );
+    return { home, runtimeRoot, runtimePath, environmentIdPath, probes, collect };
   };
   const realUid = process.getuid!();
   try {
-    const symlinkTarget = join(root, "target-runtime.json");
-    await writeFile(symlinkTarget, JSON.stringify({ version: 1, origin, pid: process.pid }));
-    await rm(runtimePath, { recursive: true, force: true });
-    await symlink(symlinkTarget, runtimePath);
-    await rejectsBeforeIO();
+    const rejectBeforeProbe = async (
+      setup: (item: Awaited<ReturnType<typeof createCase>>) => Promise<void>,
+      fakeUid?: number,
+    ) => {
+      const item = await createCase(fakeUid);
+      await setup(item);
+      await assert.rejects(item.collect(), /T3 SSH unavailable/u);
+      assert.deepEqual(await item.probes(), []);
+    };
+    const rejectUnsafeEnvironmentId = async (
+      setup: (item: Awaited<ReturnType<typeof createCase>>) => Promise<void>,
+    ) => {
+      const item = await createCase();
+      await writeFile(item.runtimePath, JSON.stringify({ version: 1, origin, pid: process.pid }));
+      await setup(item);
+      await assert.rejects(item.collect(), /T3 SSH unavailable/u);
+    };
 
-    await writeRuntime({ version: 1, origin, pid: process.pid, pad: "x".repeat(20_000) });
-    await rejectsBeforeIO();
+    const badRuntimes: unknown[] = [
+      ...[0, -1, true, "123", 1.5, 2_147_483_648].map((pid) => ({ version: 1, origin, pid })),
+      { version: true, origin, pid: process.pid },
+      { version: 1, origin: 123, pid: process.pid },
+      { version: 1, origin: "http://127.0.0.1:0", pid: process.pid },
+      { version: 1, origin: "http://127.0.0.1:", pid: process.pid },
+      { version: 1, origin: `HTTP://127.0.0.1:${address.port}`, pid: process.pid },
+      { version: 1, origin: "http://127.0.0.1:080", pid: process.pid },
+      { version: 1, origin: "http://127.0.0.1:65536", pid: process.pid },
+      { version: 1, origin: "http://[::1]:0", pid: process.pid },
+      { version: 1, origin: "http://[::1]:", pid: process.pid },
+      { version: 1, origin: `http://@127.0.0.1:${address.port}`, pid: process.pid },
+    ];
 
-    await rm(runtimePath, { recursive: true, force: true });
-    await mkdir(runtimePath);
-    await rejectsBeforeIO();
-
-    await rm(runtimePath, { recursive: true, force: true });
-    childProcess.execFileSync("/usr/bin/mkfifo", [runtimePath]);
-    await rejectsBeforeIO();
-
-    await writeRuntime({ version: 1, origin, pid: process.pid });
-    fakeUid = realUid === 0 ? 1 : realUid + 1;
-    await rejectsBeforeIO();
-    fakeUid = undefined;
-
-    for (const pid of [0, -1, true, "123", 1.5, 2_147_483_648]) {
-      await writeRuntime({ version: 1, origin, pid });
-      await rejectsBeforeIO();
-    }
-
-    const environmentIdPath = join(runtimeRoot, "environment-id");
-    const environmentTarget = join(root, "environment-id-target");
-    await writeFile(environmentTarget, "fixture-environment");
-    await writeRuntime({ version: 1, origin, pid: process.pid });
-    for (const create of [
-      async () => {
+    await Promise.all([
+      rejectBeforeProbe(async ({ home, runtimePath }) => {
+        const symlinkTarget = join(home, "target-runtime.json");
+        await writeFile(symlinkTarget, JSON.stringify({ version: 1, origin, pid: process.pid }));
+        await symlink(symlinkTarget, runtimePath);
+      }),
+      rejectBeforeProbe(async ({ runtimePath }) => {
+        await writeFile(runtimePath, JSON.stringify({ version: 1, origin, pid: process.pid, pad: "x".repeat(20_000) }));
+      }),
+      rejectBeforeProbe(async ({ runtimePath }) => {
+        await mkdir(runtimePath);
+      }),
+      rejectBeforeProbe(async ({ runtimePath }) => {
+        childProcess.execFileSync("/usr/bin/mkfifo", [runtimePath]);
+      }),
+      rejectBeforeProbe(
+        async ({ runtimePath }) => {
+          await writeFile(runtimePath, JSON.stringify({ version: 1, origin, pid: process.pid }));
+        },
+        realUid === 0 ? 1 : realUid + 1,
+      ),
+      ...badRuntimes.map((value) =>
+        rejectBeforeProbe(async ({ runtimePath }) => {
+          await writeFile(runtimePath, JSON.stringify(value));
+        }),
+      ),
+      rejectUnsafeEnvironmentId(async ({ home, environmentIdPath }) => {
+        const environmentTarget = join(home, "environment-id-target");
+        await writeFile(environmentTarget, "fixture-environment");
         await rm(environmentIdPath, { force: true });
         await symlink(environmentTarget, environmentIdPath);
-      },
-      async () => {
-        await rm(environmentIdPath, { force: true });
+      }),
+      rejectUnsafeEnvironmentId(async ({ environmentIdPath }) => {
         await writeFile(environmentIdPath, "x".repeat(2048));
-      },
-      async () => {
+      }),
+      rejectUnsafeEnvironmentId(async ({ environmentIdPath }) => {
         await rm(environmentIdPath, { recursive: true, force: true });
         await mkdir(environmentIdPath);
-      },
-      async () => {
+      }),
+      rejectUnsafeEnvironmentId(async ({ environmentIdPath }) => {
         await rm(environmentIdPath, { force: true });
         childProcess.execFileSync("/usr/bin/mkfifo", [environmentIdPath]);
-      },
-    ]) {
-      await rm(environmentIdPath, { recursive: true, force: true });
-      await create();
-      const beforeRequests = requests;
-      await assert.rejects(collect(), /T3 SSH unavailable/u);
-      assert.equal(requests, beforeRequests, "an unsafe environment identity must fail before HTTP");
-    }
-    await rm(environmentIdPath, { recursive: true, force: true });
-    await writeFile(environmentIdPath, "fixture-environment");
+      }),
+    ]);
+    assert.equal(requests, 0, "unsafe runtimes and environment identities must fail before HTTP");
 
-    await writeRuntime({ version: 1, origin, pid: process.pid });
-    await rm(markerPath, { force: true });
-    const beforeRequests = requests;
-    const result = (await collect()) as { schemaVersion: number; threads: unknown[] };
+    const valid = await createCase();
+    await writeFile(valid.runtimePath, JSON.stringify({ version: 1, origin, pid: process.pid }));
+    const result = (await valid.collect()) as { schemaVersion: number; threads: unknown[] };
     assert.equal(result.schemaVersion, 2);
     assert.deepEqual(result.threads, []);
-    assert.deepEqual(await probes(), [[process.pid, 0]]);
-    assert.equal(requests, beforeRequests + 1);
+    assert.deepEqual(await valid.probes(), [[process.pid, 0]]);
+    assert.equal(requests, 1);
   } finally {
     context.mock.restoreAll();
     syncBuiltinESMExports();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
   }
 });
 
