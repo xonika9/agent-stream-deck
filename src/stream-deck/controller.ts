@@ -185,6 +185,8 @@ export class DeckController {
     this.refreshInFlight = undefined;
     this.quotaInFlight = undefined;
     this.t3UsageInFlight = undefined;
+    this.lastT3UsagePoll = 0;
+    this.t3UsageRefreshedAt = undefined;
     this.codexStarted = false;
     this.codexStartInFlight = undefined;
     this.codexStartRetryAt = 0;

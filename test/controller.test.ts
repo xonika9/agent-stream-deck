@@ -1871,7 +1871,61 @@ test("T3 usage polls only with a T3 key and at most once every 60 seconds", asyn
   assert.equal(deck.t3Usage.refreshCalls, 2, "the next minute polls again");
 });
 
-test("controller stop notifies T3 usage once and a restarted generation polls within the normal cadence", async (context) => {
+test("registering a T3 usage key before start polls immediately on start and renders limits", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const deck = createDeck();
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  let finishPreStartPoll!: () => void;
+  const claudeSnapshot = t3UsageSnapshot([
+    {
+      id: "five_hour",
+      kind: "five-hour",
+      usedPercent: 34,
+      remainingPercent: 66,
+      windowDurationMins: 300,
+      resetsAt: null,
+    },
+  ]);
+  deck.t3Usage.refresh = async () => {
+    deck.t3Usage.refreshCalls++;
+    if (deck.t3Usage.refreshCalls === 1) {
+      await new Promise<void>((resolve) => {
+        finishPreStartPoll = resolve;
+      });
+      return;
+    }
+    deck.t3Usage.snapshots = { "t3-claude": claudeSnapshot };
+    deck.t3Usage.health = { state: "ready", changedAt: Date.now() };
+  };
+
+  const key = fakeKey("t3-usage-pre-start");
+  deck.controller.registerUsageLimit(key.action, {
+    source: "t3-claude",
+    mode: "five-hour",
+    topWindow: "five-hour",
+    bottomWindow: "weekly",
+    showRemaining: false,
+    overviewLayout: "bars",
+  });
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 1, "registering before start triggers an initial poll");
+  assert.doesNotMatch(key.images.at(-1)!, /data-usage-used=/, "limits are not shown before a poll finishes");
+
+  await startDeck(context, deck);
+  assert.equal(deck.t3Usage.refreshCalls, 2, "start polls immediately instead of waiting 60 seconds");
+  assert.match(key.images.at(-1)!, /data-usage-used="34"/, "start renders the fresh T3 usage limits");
+
+  finishPreStartPoll();
+  await drain();
+  context.mock.timers.tick(1_200);
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 2, "the started lifecycle keeps the 60-second poll throttle");
+  context.mock.timers.tick(60_000);
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 3, "the started lifecycle polls again after 60 seconds");
+});
+
+test("controller stop notifies T3 usage once and a restarted lifecycle polls immediately then keeps the 60-second cadence", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   const deck = createDeck();
   deck.codex.localHealth = { state: "ready", changedAt: 1 };
@@ -1892,12 +1946,16 @@ test("controller stop notifies T3 usage once and a restarted generation polls wi
   assert.equal(deck.t3Usage.stopCalls, 1, "controller stop notifies T3 usage exactly once");
   deck.controller.stop();
   assert.equal(deck.t3Usage.stopCalls, 1, "repeated stop does not notify T3 usage again");
+  context.mock.timers.tick(10_000);
   await deck.controller.start();
   await drain();
-  assert.equal(deck.t3Usage.refreshCalls, 1, "restart keeps the existing usage cadence");
+  assert.equal(deck.t3Usage.refreshCalls, 2, "restarting within 60 seconds polls immediately in the new lifecycle");
+  context.mock.timers.tick(1_200);
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 2, "the restarted lifecycle keeps the 60-second poll throttle");
   context.mock.timers.tick(60_000);
   await drain();
-  assert.equal(deck.t3Usage.refreshCalls, 2, "the restarted generation polls again after the normal cadence");
+  assert.equal(deck.t3Usage.refreshCalls, 3, "the restarted lifecycle polls again after 60 seconds");
 });
 
 test("T3 usage shows retained windows while degraded and a dash while offline", async () => {
