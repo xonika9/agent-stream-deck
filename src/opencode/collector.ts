@@ -206,20 +206,24 @@ export class OpenCodeCollector {
     const binding = this.state.acknowledgedRevision(connectionId, sessionId);
     const environment = this.local.get(connectionId) ?? this.remote.get(connectionId);
     const connection = environment?.connection;
+    const signal = environment?.readiness?.signal;
     if (
       !binding?.acknowledged ||
       binding.idleAt === undefined ||
       !environment ||
       !connection ||
-      !this.active(environment)
+      !this.active(environment) ||
+      signal?.aborted ||
+      (connection.tunnel && !signal)
     )
       return false;
     try {
       if (environment.local) {
         const { port } = loopbackAddress(connection.endpoint);
-        if (!(await this.deps.verifyLocalPortOwner(port, this.deps.currentUid))) return false;
+        if (!(await this.deps.verifyLocalPortOwner(port, this.deps.currentUid, signal))) return false;
       }
-      return await environment.client.markViewed(connection, sessionId, binding.idleAt);
+      if (!this.active(environment) || environment.connection !== connection || signal?.aborted) return false;
+      return await environment.client.markViewed(connection, sessionId, binding.idleAt, signal);
     } catch {
       return false;
     }
@@ -303,7 +307,9 @@ export class OpenCodeCollector {
   }
 
   private retire(environment: Environment): void {
+    environment.connection = undefined;
     environment.readiness?.abort();
+    environment.readiness = undefined;
     environment.client.stop();
     for (const queue of [this.collectionQueue, this.discoveryQueue]) {
       for (let index = queue.length - 1; index >= 0; index--) {
@@ -479,6 +485,8 @@ export class OpenCodeCollector {
             const connection = await this.openSsh(environment.server!, environment.connectionId, environment);
             if (!connection) return;
             if (!this.active(environment) || !this.canStartSsh(environment)) {
+              environment.readiness?.abort();
+              environment.readiness = undefined;
               if (connection.tunnel) await this.terminateChild(connection.tunnel);
               return;
             }
@@ -486,7 +494,7 @@ export class OpenCodeCollector {
             environment.sshFailures = 0;
             environment.nextSshAttemptAt = 0;
             const { tunnel } = connection;
-            if (tunnel) void tunnel.exited.then(() => this.invalidateTunnel(environment, connection, tunnel));
+            if (tunnel) void tunnel.exited.then(() => void this.invalidateTunnel(environment, connection, tunnel));
           } catch {
             if (!this.active(environment)) return;
             const now = this.deps.now();
@@ -527,12 +535,12 @@ export class OpenCodeCollector {
             )
           : { ...unavailable(environment.connectionId, now), health };
         this.state.label([snapshot], now);
-        this.snapshots.set(environment.connectionId, snapshot);
         if (!candidate && connection.tunnel) {
-          environment.connection = undefined;
+          await this.invalidateTunnel(environment, connection, connection.tunnel, snapshot, now);
+        } else {
+          this.snapshots.set(environment.connectionId, snapshot);
           this.publish(now);
-          await this.terminateChild(connection.tunnel);
-        } else this.publish(now);
+        }
       });
     })().finally(() => {
       if (needsSsh) environment.sshReserved = false;
@@ -543,16 +551,26 @@ export class OpenCodeCollector {
   }
 
   // Another process can bind the freed loopback port, so credentials must never follow a dead tunnel.
-  private invalidateTunnel(environment: Environment, connection: Connection, tunnel: OpenCodeProcess): void {
+  private async invalidateTunnel(
+    environment: Environment,
+    connection: Connection,
+    tunnel: OpenCodeProcess,
+    snapshot?: OpenCodeConnectionSnapshot,
+    observedAt?: number,
+  ): Promise<void> {
     if (environment.connection !== connection) return;
     environment.connection = undefined;
+    environment.readiness?.abort();
+    environment.readiness = undefined;
     environment.client.stop();
     environment.client = new AuthenticatedOpenCodeClient(this.deps);
-    void this.terminateChild(tunnel).catch(() => undefined);
-    if (!this.active(environment)) return;
-    const now = this.deps.now();
-    this.snapshots.set(environment.connectionId, unavailable(environment.connectionId, now));
-    this.publish(now);
+    const termination = this.terminateChild(tunnel).catch(() => undefined);
+    if (this.active(environment)) {
+      const now = observedAt ?? this.deps.now();
+      this.snapshots.set(environment.connectionId, snapshot ?? unavailable(environment.connectionId, now));
+      this.publish(now);
+    }
+    await termination;
   }
 
   private async discoverLocal(): Promise<Connection[]> {
@@ -671,6 +689,7 @@ export class OpenCodeCollector {
         throw new Error("ssh-tunnel-listener-mismatch");
       if (readiness.signal.aborted || !this.active(environment)) throw new Error("stopped");
       if (!this.canStartSsh(environment)) {
+        readiness.abort();
         await this.terminateChild(tunnel);
         return;
       }
@@ -688,6 +707,7 @@ export class OpenCodeCollector {
       established = true;
       return connection;
     } catch (error) {
+      readiness.abort();
       await this.terminateChild(tunnel);
       throw error;
     } finally {
@@ -733,40 +753,46 @@ export class OpenCodeCollector {
     const requested = [...new Set([...activeIds, ...attentionIds])];
     const lineages = new Map<string, RawSession[]>();
     const sessionRequests = new Map<string, Promise<RawSession>>();
-    await mapConcurrent(requested, 4, async (id, ancestorSignal) => {
-      const lineage: RawSession[] = [];
-      let currentId: string | undefined = id;
-      const seen = new Set<string>();
-      for (let depth = 0; currentId && depth < MAX_ANCESTOR_DEPTH; depth++) {
-        if (seen.has(currentId)) throw new Error("session-cycle");
-        seen.add(currentId);
-        let current = sessions.get(currentId);
-        if (!current) {
-          if (sessions.size >= MAX_SESSIONS) {
-            complete = false;
-            break;
+    await mapConcurrent(
+      requested,
+      4,
+      async (id, ancestorSignal) => {
+        const lineage: RawSession[] = [];
+        let currentId: string | undefined = id;
+        const seen = new Set<string>();
+        for (let depth = 0; currentId && depth < MAX_ANCESTOR_DEPTH; depth++) {
+          if (ancestorSignal.aborted) throw new Error("aborted");
+          if (seen.has(currentId)) throw new Error("session-cycle");
+          seen.add(currentId);
+          let current = sessions.get(currentId);
+          if (!current) {
+            if (sessions.size >= MAX_SESSIONS) {
+              complete = false;
+              break;
+            }
+            const requestedId: string = currentId;
+            let request = sessionRequests.get(requestedId);
+            if (!request) {
+              request = client
+                .fetchJson(connection, `/api/session/${encodeURIComponent(requestedId)}`, undefined, ancestorSignal)
+                .then((value) => parseSessionEnvelope(value, requestedId));
+              sessionRequests.set(requestedId, request);
+            }
+            current = await request;
+            if (sessions.size >= MAX_SESSIONS) {
+              complete = false;
+              break;
+            }
+            sessions.set(current.id, current);
           }
-          const requestedId: string = currentId;
-          let request = sessionRequests.get(requestedId);
-          if (!request) {
-            request = client
-              .fetchJson(connection, `/api/session/${encodeURIComponent(requestedId)}`, undefined, ancestorSignal)
-              .then((value) => parseSessionEnvelope(value, requestedId));
-            sessionRequests.set(requestedId, request);
-          }
-          current = await request;
-          if (sessions.size >= MAX_SESSIONS) {
-            complete = false;
-            break;
-          }
-          sessions.set(current.id, current);
+          lineage.push(current);
+          currentId = current.parentID;
+          if (depth === MAX_ANCESTOR_DEPTH - 1 && currentId) complete = false;
         }
-        lineage.push(current);
-        currentId = current.parentID;
-        if (depth === MAX_ANCESTOR_DEPTH - 1 && currentId) complete = false;
-      }
-      lineages.set(id, lineage);
-    });
+        lineages.set(id, lineage);
+      },
+      signal,
+    );
     const attentionRoots = new Set<string>();
     for (const id of attentionIds) {
       const lineage = lineages.get(id);

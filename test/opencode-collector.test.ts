@@ -20,6 +20,7 @@ import {
   openCodeTaskSlot,
 } from "#opencode";
 import { AuthenticatedOpenCodeClient } from "../src/opencode/client.js";
+import { mapConcurrent } from "../src/opencode/collection-utils.js";
 import {
   findOrphanedTunnels,
   reapOrphanedTunnels,
@@ -1981,6 +1982,284 @@ test("an established tunnel that exits between polls never receives credentials 
     assert.ok(later.every((request) => new URL(request.url).port === "43124"));
   } finally {
     await collector.stop();
+  }
+});
+
+test("mapConcurrent propagates a parent abort signal to in-flight work and stops dispatching", async () => {
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let preAbortedCalls = 0;
+  await assert.rejects(
+    mapConcurrent(
+      ["a", "b"],
+      2,
+      async () => {
+        preAbortedCalls++;
+      },
+      preAborted.signal,
+    ),
+    /aborted/u,
+  );
+  assert.equal(preAbortedCalls, 0);
+
+  const parent = new AbortController();
+  const started: string[] = [];
+  const signals = new Map<string, AbortSignal>();
+  let markBothStarted!: () => void;
+  const bothStarted = new Promise<void>((resolve) => {
+    markBothStarted = resolve;
+  });
+  let releaseSecond!: () => void;
+  const pending = mapConcurrent(
+    ["first", "second", "third", "fourth"],
+    2,
+    (value, signal) => {
+      started.push(value);
+      signals.set(value, signal);
+      if (started.length === 2) markBothStarted();
+      if (value === "second") {
+        return new Promise<string>((resolve) => {
+          releaseSecond = () => resolve("second-done");
+        });
+      }
+      return new Promise<string>((resolve) => {
+        signal.addEventListener("abort", () => resolve("first-done"), { once: true });
+      });
+    },
+    parent.signal,
+  );
+  await bothStarted;
+  assert.deepEqual(started, ["first", "second"]);
+  assert.equal(signals.get("first")?.aborted, false);
+  assert.equal(signals.get("second")?.aborted, false);
+
+  parent.abort();
+  assert.equal(signals.get("first")?.aborted, true);
+  assert.equal(signals.get("second")?.aborted, true);
+  releaseSecond();
+  await assert.rejects(pending, /aborted/u);
+  assert.deepEqual(started, ["first", "second"]);
+});
+
+test("failing refresh aborts an in-flight SSH view post and rotates the client before freeing the tunnel", async () => {
+  const now = 3_000_000;
+  const idle = now - 1_000;
+  let failActive = false;
+  let viewSignal: AbortSignal | undefined;
+  let markViewArrived!: () => void;
+  const viewArrived = new Promise<void>((resolve) => {
+    markViewArrived = resolve;
+  });
+  let releaseView: (() => void) | undefined;
+  const routes = basicRoutes(now);
+  routes["/api/info"] = ({ authorization }) =>
+    authorization ? response({ version: "2.0.5", pid: 77 }) : response({}, 401);
+  routes["/api/session/active"] = () => (failActive ? response({}, 500) : response({ data: {} }));
+  routes["/api/session?parentID=null&order=desc&limit=100"] = response({
+    data: [session("ses_done", idle, { outcome: "succeeded", idle })],
+    cursor: {},
+  });
+  routes["/api/session/ses_done/view"] = (request) => {
+    viewSignal = request.signal;
+    markViewArrived();
+    return new Promise<Response>((resolve, reject) => {
+      releaseView = () => resolve(new Response(null, { status: 204 }));
+      const abort = () => reject(new Error("aborted"));
+      if (request.signal?.aborted) abort();
+      else request.signal?.addEventListener("abort", abort, { once: true });
+    });
+  };
+  const firstTunnel = sshProcesses(7411, 7412);
+  let exitFirstTunnel!: (code: number | null) => void;
+  firstTunnel[1]!.exited = new Promise((resolve) => {
+    exitFirstTunnel = resolve;
+  });
+  const setup = fixture({
+    now,
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes,
+    processes: [...firstTunnel, ...sshProcesses(7413, 7414)],
+  });
+  const ports = [43123, 43124];
+  setup.dependencies.reserveLoopbackPort = async () => ports.shift()!;
+  let abortedBeforeTerminate: boolean | undefined;
+  const baseTerminate = setup.dependencies.terminateProcessGroup;
+  setup.dependencies.terminateProcessGroup = async (process) => {
+    if (process.pid === 7412) {
+      abortedBeforeTerminate = viewSignal?.aborted;
+      exitFirstTunnel(null);
+    }
+    await baseTerminate(process);
+  };
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  let pendingView: Promise<boolean> | undefined;
+  try {
+    const ready = await startAndRefresh(collector);
+    const task = ready.connections[0]!.tasks[0]!;
+    assert.equal(collector.acknowledgeTask(task.connectionId, task.sessionId, task.terminalAt!), true);
+
+    pendingView = collector.publishTaskViewed(task.connectionId, task.sessionId);
+    await viewArrived;
+    assert.equal(viewSignal?.aborted, false);
+
+    failActive = true;
+    const failed = await collector.refresh();
+    assert.equal(failed.connections[0]!.health, "unavailable");
+    assert.equal(abortedBeforeTerminate, true, "view post must abort before the tunnel frees its port");
+    assert.equal(viewSignal?.aborted, true);
+    assert.equal(await pendingView, false);
+    assert.deepEqual(setup.terminated, [7412]);
+
+    const afterFailure = setup.requests.length;
+    failActive = false;
+    const recovered = await collector.refresh();
+    assert.equal(recovered.connections[0]!.health, "ready");
+    const later = setup.requests.slice(afterFailure);
+    assert.ok(later.length > 0);
+    assert.ok(later.every((request) => new URL(request.url).port === "43124"));
+  } finally {
+    releaseView?.();
+    await collector.stop();
+    await Promise.allSettled([pendingView]);
+  }
+});
+
+test("tunnel exit during ancestor fetches aborts in-flight requests and dispatches no further ancestors", async () => {
+  const now = 3_000_000;
+  let pendingChildren = false;
+  const ancestorSignals = new Map<string, AbortSignal | undefined>();
+  const children = ["ses_child1", "ses_child2", "ses_child3", "ses_child4", "ses_child5", "ses_child6"];
+  let markFourInFlight!: () => void;
+  const fourInFlight = new Promise<void>((resolve) => {
+    markFourInFlight = resolve;
+  });
+  let releaseChild4: (() => void) | undefined;
+  const routes = basicRoutes(now);
+  routes["/api/info"] = ({ authorization }) =>
+    authorization ? response({ version: "2.0.5", pid: 77 }) : response({}, 401);
+  routes["/api/permission/request"] = () =>
+    response({ data: pendingChildren ? children.map((sessionID) => ({ sessionID })) : [] });
+  routes["/api/session?parentID=null&order=desc&limit=100"] = response({ data: [], cursor: {} });
+  for (const id of children) {
+    routes[`/api/session/${id}`] = (request) => {
+      ancestorSignals.set(id, request.signal);
+      if (ancestorSignals.size === 4) markFourInFlight();
+      if (id === "ses_child4") {
+        return new Promise<Response>((resolve) => {
+          releaseChild4 = () => resolve(response({ data: session(id, now, { parentID: "ses_parent4" }) }));
+        });
+      }
+      return new Promise<Response>((_, reject) => {
+        const abort = () => reject(new Error("aborted"));
+        if (request.signal?.aborted) abort();
+        else request.signal?.addEventListener("abort", abort, { once: true });
+      });
+    };
+  }
+  routes["/api/session/ses_parent4"] = response({ data: session("ses_parent4", now) });
+
+  const firstTunnel = sshProcesses(7421, 7422);
+  let exitFirstTunnel!: (code: number | null) => void;
+  firstTunnel[1]!.exited = new Promise((resolve) => {
+    exitFirstTunnel = resolve;
+  });
+  const setup = fixture({
+    now,
+    files: { [SETTINGS]: { body: { "ssh.servers": [{ id: "saved", target: "fixture-host", name: "Fixture" }] } } },
+    routes,
+    processes: [...firstTunnel, ...sshProcesses(7423, 7424)],
+  });
+  const ports = [43123, 43124];
+  setup.dependencies.reserveLoopbackPort = async () => ports.shift()!;
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  try {
+    const ready = await startAndRefresh(collector);
+    assert.equal(ready.connections[0]!.health, "ready");
+
+    pendingChildren = true;
+    const refreshing = collector.refresh();
+    await fourInFlight;
+    assert.deepEqual([...ancestorSignals.keys()].sort(), ["ses_child1", "ses_child2", "ses_child3", "ses_child4"]);
+    assert.ok([...ancestorSignals.values()].every((signal) => signal?.aborted === false));
+
+    exitFirstTunnel(255);
+    await yieldIO();
+    assert.ok([...ancestorSignals.values()].every((signal) => signal?.aborted === true));
+    releaseChild4?.();
+
+    const failed = await refreshing;
+    assert.equal(failed.connections[0]!.health, "unavailable");
+    assert.deepEqual(setup.terminated, [7422]);
+    assert.deepEqual(
+      setup.requests
+        .map((request) => new URL(request.url).pathname)
+        .filter((pathname) => pathname.startsWith("/api/session/ses_"))
+        .sort(),
+      ["/api/session/ses_child1", "/api/session/ses_child2", "/api/session/ses_child3", "/api/session/ses_child4"],
+    );
+
+    const afterFailure = setup.requests.length;
+    pendingChildren = false;
+    const recovered = await collector.refresh();
+    assert.equal(recovered.connections[0]!.health, "ready");
+    const later = setup.requests.slice(afterFailure);
+    assert.ok(later.length > 0);
+    assert.ok(later.every((request) => new URL(request.url).port === "43124"));
+  } finally {
+    releaseChild4?.();
+    exitFirstTunnel(255);
+    await collector.stop();
+  }
+});
+
+test("publishTaskViewed skips sending credentials when the local connection retires during port verification", async () => {
+  const now = 3_000_000;
+  const idle = now - 500;
+  const routes = basicRoutes(now);
+  routes["/api/session?parentID=null&order=desc&limit=100"] = response({
+    data: [session("ses_done", idle, { outcome: "succeeded", idle })],
+    cursor: {},
+  });
+  routes["/api/session/ses_done/view"] = new Response(null, { status: 204 });
+  const files: Record<string, FileEntry> = {
+    [`${STATE}/service.json`]: { body: localRegistration({ password: "initial-password" }) },
+  };
+  const setup = fixture({ now, files, routes });
+  let pauseNextVerify = false;
+  let markVerifyStarted!: () => void;
+  const verifyStarted = new Promise<void>((resolve) => {
+    markVerifyStarted = resolve;
+  });
+  let releaseVerify: ((owned: boolean) => void) | undefined;
+  setup.dependencies.verifyLocalPortOwner = async () => {
+    if (!pauseNextVerify) return true;
+    pauseNextVerify = false;
+    markVerifyStarted();
+    return new Promise<boolean>((resolve) => {
+      releaseVerify = resolve;
+    });
+  };
+  const collector = new OpenCodeCollector({ identitySecret: SECRET, dependencies: setup.dependencies });
+  let pendingView: Promise<boolean> | undefined;
+  try {
+    const first = await startAndRefresh(collector);
+    const task = first.connections[0]!.tasks[0]!;
+    assert.equal(collector.acknowledgeTask(task.connectionId, task.sessionId, task.terminalAt!), true);
+
+    pauseNextVerify = true;
+    pendingView = collector.publishTaskViewed(task.connectionId, task.sessionId);
+    await verifyStarted;
+
+    files[`${STATE}/service.json`]!.body = localRegistration({ password: "rotated-password" });
+    await collector.refresh();
+
+    releaseVerify?.(true);
+    assert.equal(await pendingView, false);
+    assert.equal(setup.requests.filter((request) => new URL(request.url).pathname.endsWith("/view")).length, 0);
+  } finally {
+    releaseVerify?.(false);
+    await collector.stop();
+    await Promise.allSettled([pendingView]);
   }
 });
 

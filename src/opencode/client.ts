@@ -48,7 +48,7 @@ export class AuthenticatedOpenCodeClient {
     return false;
   }
 
-  async markViewed(connection: Connection, sessionId: string, idleAt: number): Promise<boolean> {
+  async markViewed(connection: Connection, sessionId: string, idleAt: number, signal?: AbortSignal): Promise<boolean> {
     const response = await this.fetchAuthenticated(
       connection,
       `/api/session/${encodeURIComponent(sessionId)}/view`,
@@ -57,6 +57,7 @@ export class AuthenticatedOpenCodeClient {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ idle: idleAt }),
+        signal,
       },
     );
     return response.status >= 200 && response.status < 300;

@@ -12,19 +12,22 @@ export async function mapConcurrent<T, R>(
   values: readonly T[],
   concurrency: number,
   operation: (value: T, signal: AbortSignal) => Promise<R>,
+  signal?: AbortSignal,
 ): Promise<R[]> {
+  if (signal?.aborted) throw new Error("aborted");
   const results = new Array<R>(values.length);
   const controller = new AbortController();
+  const operationSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
   let next = 0;
   let failure: { error: unknown } | undefined;
   await Promise.all(
     Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-      while (!failure) {
+      while (!failure && !operationSignal.aborted) {
         const index = next++;
         const value = values[index];
         if (value === undefined) return;
         try {
-          results[index] = await operation(value, controller.signal);
+          results[index] = await operation(value, operationSignal);
         } catch (error) {
           if (!failure) {
             failure = { error };
@@ -36,6 +39,7 @@ export async function mapConcurrent<T, R>(
     }),
   );
   if (failure) throw failure.error;
+  if (signal?.aborted) throw new Error("aborted");
   return results;
 }
 
