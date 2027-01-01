@@ -56,17 +56,40 @@ export function createWatcherPolicyState(now = Date.now()): WatcherPolicyState {
   };
 }
 
-export function resumeWatcherPolicyState(stored: WatcherPolicyState | null, now = Date.now()): WatcherPolicyState {
-  if (!stored) return createWatcherPolicyState(now);
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function optionalGeneration(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function finiteNonNegativeNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function normalizeRecoveryAttempts(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0).slice(-16);
+}
+
+export function resumeWatcherPolicyState(stored: unknown, now = Date.now()): WatcherPolicyState {
+  if (!isPlainObject(stored)) return createWatcherPolicyState(now);
+  const recoveryPendingUntil = finiteNonNegativeNumber(stored.recoveryPendingUntil);
   return {
-    ...stored,
+    initialized: typeof stored.initialized === "boolean" ? stored.initialized : false,
     startupGraceUntil: now + DEFAULT_STARTUP_GRACE_MS,
+    lastGeneration: optionalGeneration(stored.lastGeneration),
+    suppressedInitialGeneration: optionalGeneration(stored.suppressedInitialGeneration),
     stoppedSince: null,
-    recoveryPendingUntil: Math.max(Number(stored.recoveryPendingUntil) || 0, now + DEFAULT_STARTUP_GRACE_MS),
-    recoveryCooldownUntil: Number(stored.recoveryCooldownUntil) || 0,
+    hadHealthyBridge: typeof stored.hadHealthyBridge === "boolean" ? stored.hadHealthyBridge : false,
+    recoveryPendingUntil: Math.max(recoveryPendingUntil, now + DEFAULT_STARTUP_GRACE_MS),
+    recoveryCooldownUntil: finiteNonNegativeNumber(stored.recoveryCooldownUntil),
     unbridgedGeneration: null,
     unbridgedSince: null,
-    recoveryAttempts: [...(stored.recoveryAttempts ?? [])].slice(-16),
+    recoveryAttempts: normalizeRecoveryAttempts(stored.recoveryAttempts),
   };
 }
 

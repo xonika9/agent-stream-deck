@@ -97,6 +97,189 @@ test("LaunchAgent startup race waits, preserves a fresh install, and recovers pr
   assert.equal(resumed.action.type, "restart-for-recovery");
 });
 
+test("resumeWatcherPolicyState falls back to initial state for non-plain-object inputs", () => {
+  const malformedInputs: unknown[] = [null, undefined, 123, "bad", true, [], ["gen-1"], new Date(0)];
+  for (const input of malformedInputs) {
+    const resumed = resumeWatcherPolicyState(input, 100_000);
+    assert.deepEqual(resumed, {
+      initialized: false,
+      startupGraceUntil: 130_000,
+      lastGeneration: null,
+      suppressedInitialGeneration: null,
+      stoppedSince: null,
+      hadHealthyBridge: false,
+      recoveryPendingUntil: 0,
+      recoveryCooldownUntil: 0,
+      unbridgedGeneration: null,
+      unbridgedSince: null,
+      recoveryAttempts: [],
+    });
+    const evaluated = evaluateWatcherPolicy(resumed, {
+      now: 100_000,
+      generation: "A",
+      bridgeHealthy: false,
+    });
+    assert.deepEqual(evaluated.action, { type: "preserve-initial-session" });
+    assert.equal(evaluated.state.initialized, true);
+    assert.equal(evaluated.state.suppressedInitialGeneration, "A");
+  }
+});
+
+test("resumeWatcherPolicyState normalizes malformed persisted fields without throwing or locking recovery", () => {
+  const corrupted = resumeWatcherPolicyState(
+    {
+      initialized: "true",
+      startupGraceUntil: Number.POSITIVE_INFINITY,
+      lastGeneration: 123,
+      suppressedInitialGeneration: "   ",
+      stoppedSince: "yesterday",
+      hadHealthyBridge: 1,
+      recoveryPendingUntil: Number.NaN,
+      recoveryCooldownUntil: Number.NEGATIVE_INFINITY,
+      unbridgedGeneration: {},
+      unbridgedSince: Number.POSITIVE_INFINITY,
+      recoveryAttempts: 42,
+      extra: "ignored",
+    },
+    100_000,
+  );
+  assert.deepEqual(corrupted, {
+    initialized: false,
+    startupGraceUntil: 130_000,
+    lastGeneration: null,
+    suppressedInitialGeneration: null,
+    stoppedSince: null,
+    hadHealthyBridge: false,
+    recoveryPendingUntil: 130_000,
+    recoveryCooldownUntil: 0,
+    unbridgedGeneration: null,
+    unbridgedSince: null,
+    recoveryAttempts: [],
+  });
+  assert.equal("extra" in corrupted, false);
+
+  const stringAttempts = resumeWatcherPolicyState({ recoveryAttempts: "bad" }, 100_000);
+  assert.deepEqual(stringAttempts.recoveryAttempts, []);
+
+  const negativeAndCoercible = resumeWatcherPolicyState(
+    {
+      lastGeneration: "",
+      suppressedInitialGeneration: 99,
+      recoveryPendingUntil: -50,
+      recoveryCooldownUntil: "999999",
+      recoveryAttempts: [
+        "g01",
+        42,
+        null,
+        undefined,
+        "",
+        "   ",
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        {},
+        "g02",
+        "g03",
+        "g04",
+        "g05",
+        "g06",
+        "g07",
+        "g08",
+        "g09",
+        "g10",
+        "g11",
+        "g12",
+        "g13",
+        "g14",
+        "g15",
+        "g16",
+        "g17",
+        "g18",
+      ],
+    },
+    100_000,
+  );
+  assert.equal(negativeAndCoercible.lastGeneration, null);
+  assert.equal(negativeAndCoercible.suppressedInitialGeneration, null);
+  assert.equal(negativeAndCoercible.recoveryPendingUntil, 130_000);
+  assert.equal(negativeAndCoercible.recoveryCooldownUntil, 0);
+  assert.deepEqual(negativeAndCoercible.recoveryAttempts, [
+    "g03",
+    "g04",
+    "g05",
+    "g06",
+    "g07",
+    "g08",
+    "g09",
+    "g10",
+    "g11",
+    "g12",
+    "g13",
+    "g14",
+    "g15",
+    "g16",
+    "g17",
+    "g18",
+  ]);
+
+  // JSON overflow numbers such as 1e309 parse to Infinity and must not permanently trip the circuit breaker.
+  const overflowJson = JSON.parse(
+    '{"initialized":true,"hadHealthyBridge":true,"recoveryPendingUntil":1e309,"recoveryCooldownUntil":1e309,"recoveryAttempts":42}',
+  ) as unknown;
+  const recovered = resumeWatcherPolicyState(overflowJson, 100_000);
+  assert.equal(recovered.recoveryPendingUntil, 130_000);
+  assert.equal(recovered.recoveryCooldownUntil, 0);
+  assert.deepEqual(recovered.recoveryAttempts, []);
+
+  let decision = evaluateWatcherPolicy(recovered, {
+    now: 101_000,
+    generation: "NEXT",
+    bridgeHealthy: false,
+  });
+  assert.deepEqual(decision.action, { type: "wait", reason: "bridge-startup-pending" });
+  decision = evaluateWatcherPolicy(decision.state, {
+    now: 130_000,
+    generation: "NEXT",
+    bridgeHealthy: false,
+  });
+  assert.deepEqual(decision.action, {
+    type: "restart-for-recovery",
+    generation: "NEXT",
+    reason: "previous-healthy-bridge-missing",
+  });
+});
+
+test("resumeWatcherPolicyState preserves valid persisted state unchanged", () => {
+  const stored = {
+    initialized: true,
+    startupGraceUntil: 30_000,
+    lastGeneration: "123:Sat Aug 22 16:03:23 2026:/Applications/Codex.app/Contents/MacOS/Codex",
+    suppressedInitialGeneration: "120:Sat Aug 22 15:00:00 2026:/Applications/Codex.app/Contents/MacOS/Codex",
+    stoppedSince: 50_000,
+    hadHealthyBridge: true,
+    recoveryPendingUntil: 150_000,
+    recoveryCooldownUntil: 640_000,
+    unbridgedGeneration: "123:Sat Aug 22 16:03:23 2026:/Applications/Codex.app/Contents/MacOS/Codex",
+    unbridgedSince: 45_000,
+    recoveryAttempts: ["gen-1", "gen-2"],
+  };
+  const resumed = resumeWatcherPolicyState(stored, 100_000);
+  assert.deepEqual(resumed, {
+    initialized: true,
+    startupGraceUntil: 130_000,
+    lastGeneration: "123:Sat Aug 22 16:03:23 2026:/Applications/Codex.app/Contents/MacOS/Codex",
+    suppressedInitialGeneration: "120:Sat Aug 22 15:00:00 2026:/Applications/Codex.app/Contents/MacOS/Codex",
+    stoppedSince: null,
+    hadHealthyBridge: true,
+    recoveryPendingUntil: 150_000,
+    recoveryCooldownUntil: 640_000,
+    unbridgedGeneration: null,
+    unbridgedSince: null,
+    recoveryAttempts: ["gen-1", "gen-2"],
+  });
+  stored.recoveryAttempts.push("mutated-after-resume");
+  assert.deepEqual(resumed.recoveryAttempts, ["gen-1", "gen-2"]);
+});
+
 test("stale port state is identified while the live port is retained", () => {
   assert.equal(isBridgeStateStale(56_871, 56_871), false);
   assert.equal(isBridgeStateStale(56_871, 56_872), true);
