@@ -1426,11 +1426,18 @@ test("macOS launcher never launches or terminates after an inconclusive process 
         throw new Error("Unexpected external command: " + command);
       };
       cp.spawn = (command, args) => { events.spawns.push([command, ...args]); save(); const child = new EventEmitter(); process.nextTick(() => child.emit("exit", Number(process.env.OPEN_STATUS ?? 0), null)); return child; };
-      globalThis.fetch = async () =>
-        new Response(JSON.stringify([{ type: "page", url: "app://index.html", webSocketDebuggerUrl: "ws://127.0.0.1:1/" }]), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+      globalThis.fetch = async (input) => {
+        const port = new URL(String(input)).port;
+        return new Response(
+          JSON.stringify([
+            { type: "page", url: "app://index.html", webSocketDebuggerUrl: "ws://127.0.0.1:" + port + "/" },
+          ]),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      };
       syncBuiltinESMExports();
     `,
     );
