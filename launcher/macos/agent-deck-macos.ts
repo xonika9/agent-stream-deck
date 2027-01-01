@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync, type Stats } from "node:fs";
+import { constants, realpathSync, type Stats } from "node:fs";
 import {
   chmod,
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   open,
@@ -529,7 +530,9 @@ async function enableBridge(
 
 async function rotateLog(): Promise<void> {
   try {
-    if ((await stat(statePaths.watcherLog)).size < LOG_LIMIT_BYTES) return;
+    const info = await lstat(statePaths.watcherLog);
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    if (!info.isFile() || (uid !== undefined && info.uid !== uid) || info.size < LOG_LIMIT_BYTES) return;
   } catch {
     return;
   }
@@ -548,8 +551,28 @@ async function rotateLog(): Promise<void> {
 async function log(message: string): Promise<void> {
   await mkdir(statePaths.root, { recursive: true, mode: 0o700 });
   await rotateLog();
-  const file = await open(statePaths.watcherLog, "a", 0o600);
+  let file: Awaited<ReturnType<typeof open>>;
   try {
+    file = await open(
+      statePaths.watcherLog,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      0o600,
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ELOOP" || code === "ENXIO" || code === "EISDIR" || code === "EOPNOTSUPP") {
+      console.error(`${new Date().toISOString()} [${process.pid}] Refusing to write to unsafe watcher log: ${code}`);
+      return;
+    }
+    throw error;
+  }
+  try {
+    const info = await file.stat();
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    if (!info.isFile() || (uid !== undefined && info.uid !== uid)) {
+      console.error(`${new Date().toISOString()} [${process.pid}] Refusing to write to unsafe watcher log.`);
+      return;
+    }
     await file.write(`${new Date().toISOString()} [${process.pid}] ${message}\n`);
   } finally {
     await file.close();
@@ -906,6 +929,29 @@ async function migrateLegacyStateRoot(): Promise<string> {
   return target;
 }
 
+async function stageRuntime(sourcePath: string, destinationPath: string): Promise<void> {
+  const contents = await readFile(sourcePath);
+  const staged = `${destinationPath}.${process.pid}.${randomUUID()}.tmp.mjs`;
+  const file = await open(
+    staged,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o700,
+  );
+  let openHandle = true;
+  try {
+    await file.writeFile(contents);
+    await file.chmod(0o700);
+    await file.sync();
+    openHandle = false;
+    await file.close();
+    await rename(staged, destinationPath);
+  } catch (error) {
+    if (openHandle) await file.close().catch(() => {});
+    await rm(staged, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
 async function installLaunchAgent(): Promise<void> {
   const source = builtRuntimeSource();
   if (
@@ -932,10 +978,7 @@ async function installLaunchAgent(): Promise<void> {
     statePaths.root = await migrateLegacyStateRoot();
     await mkdir(statePaths.root, { recursive: true, mode: 0o700 });
     await mkdir(dirname(LAUNCH_AGENT_PATH), { recursive: true });
-    const stagedRuntime = `${statePaths.runtime}.${process.pid}.tmp.mjs`;
-    await copyFile(temporaryRuntime, stagedRuntime);
-    await chmod(stagedRuntime, 0o700);
-    await rename(stagedRuntime, statePaths.runtime);
+    await stageRuntime(temporaryRuntime, statePaths.runtime);
     await rm(join(statePaths.root, LEGACY_RUNTIME_NAME), { force: true });
     await atomicWrite(statePaths.watcherLauncher, buildWatcherLaunchScript(statePaths.runtime, startupToken), 0o700);
     await atomicWrite(LAUNCH_AGENT_PATH, buildLaunchAgentPlist(), 0o644);

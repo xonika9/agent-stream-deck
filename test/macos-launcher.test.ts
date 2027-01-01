@@ -3,6 +3,7 @@ import test from "node:test";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { constants } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { build } from "esbuild";
 import { WebSocketServer } from "ws";
@@ -10,8 +11,10 @@ import { WebSocketServer } from "ws";
 import { buildOptions } from "../scripts/build-options.mjs";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   realpath,
@@ -2369,6 +2372,303 @@ test("macOS launcher aborts legacy state migration when T3 connect lock stays ac
       false,
       "LaunchAgent must not bootstrap after a failed migration",
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("macOS watcher refuses symlink and FIFO watcher.log targets without overwriting or hanging", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-log-hardening-")));
+  try {
+    const runtime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: runtime,
+      ...buildOptions("macos", true),
+    });
+    const mockPath = join(root, "mock.mjs");
+    await writeFile(
+      mockPath,
+      `
+      import cp from "node:child_process";
+      import fs from "node:fs";
+      import fsp from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      let clock = Date.now();
+      let polls = 0;
+      Date.now = () => clock;
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = (callback, delay, ...rest) => {
+        if (delay > 1_000) return realSetTimeout(callback, delay, ...rest);
+        return realSetTimeout(() => { clock += delay; callback(...rest); }, 0);
+      };
+      fsp.readdir = async () => [];
+      cp.spawn = () => { throw new Error("Unexpected child process"); };
+      cp.spawnSync = (command) => {
+        if (command === "/bin/ps") {
+          polls++;
+          if (polls === 2) return { status: 1, stdout: "", stderr: "transient ps failure" };
+          if (polls >= 4) {
+            fs.writeFileSync(process.env.RESULT_PATH, JSON.stringify({ polls }));
+            process.exit(0);
+          }
+          return { status: 0, stdout: "1 0 Tue Oct 13 10:00:00 2026 /sbin/launchd\\n", stderr: "" };
+        }
+        if (command === "/usr/bin/mdfind") return { status: 0, stdout: "", stderr: "" };
+        throw new Error("Unexpected external command " + command);
+      };
+      globalThis.fetch = () => { throw new Error("Unexpected network"); };
+      syncBuiltinESMExports();
+      `,
+    );
+
+    const runWatch = (home: string, resultPath: string) =>
+      spawnSync(process.execPath, ["--import", mockPath, runtime, "watch"], {
+        env: { ...process.env, HOME: home, CODEX_DECK_APP_PATH: "", RESULT_PATH: resultPath },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+
+    // Symlink target must not be overwritten or rotated, and the watcher loop must keep running.
+    const symlinkHome = join(root, "symlink-home");
+    const symlinkState = join(symlinkHome, "Library/Application Support/AgentDeck");
+    await mkdir(symlinkState, { recursive: true, mode: 0o700 });
+    const sentinel = join(root, "sentinel.txt");
+    await writeFile(sentinel, "untouched-sentinel\n");
+    const symlinkLog = join(symlinkState, "watcher.log");
+    await symlink(sentinel, symlinkLog);
+    const symlinkResultPath = join(root, "symlink-result.json");
+    const symlinkRun = runWatch(symlinkHome, symlinkResultPath);
+    assert.equal(symlinkRun.status, 0, symlinkRun.stderr || symlinkRun.stdout);
+    assert.match(symlinkRun.stderr, /Refusing to write to unsafe watcher log/);
+    assert.equal(await readFile(sentinel, "utf8"), "untouched-sentinel\n");
+    assert.equal((await lstat(symlinkLog)).isSymbolicLink(), true);
+    assert.deepEqual(JSON.parse(await readFile(symlinkResultPath, "utf8")), { polls: 4 });
+
+    // FIFO without a reader must return ENXIO immediately instead of hanging.
+    const fifoNoReaderHome = join(root, "fifo-no-reader-home");
+    const fifoNoReaderState = join(fifoNoReaderHome, "Library/Application Support/AgentDeck");
+    await mkdir(fifoNoReaderState, { recursive: true, mode: 0o700 });
+    const fifoNoReaderLog = join(fifoNoReaderState, "watcher.log");
+    const mkfifo1 = spawnSync("/usr/bin/mkfifo", [fifoNoReaderLog], { encoding: "utf8" });
+    assert.equal(mkfifo1.status, 0, mkfifo1.stderr);
+    const fifoNoReaderResultPath = join(root, "fifo-no-reader-result.json");
+    const fifoNoReaderRun = runWatch(fifoNoReaderHome, fifoNoReaderResultPath);
+    assert.equal(fifoNoReaderRun.status, 0, fifoNoReaderRun.stderr || fifoNoReaderRun.stdout);
+    assert.match(fifoNoReaderRun.stderr, /Refusing to write to unsafe watcher log/);
+    assert.equal((await lstat(fifoNoReaderLog)).isFIFO(), true);
+    assert.deepEqual(JSON.parse(await readFile(fifoNoReaderResultPath, "utf8")), { polls: 4 });
+
+    // FIFO with an active reader opens successfully, but fstat must reject it before any write.
+    const fifoReaderHome = join(root, "fifo-reader-home");
+    const fifoReaderState = join(fifoReaderHome, "Library/Application Support/AgentDeck");
+    await mkdir(fifoReaderState, { recursive: true, mode: 0o700 });
+    const fifoReaderLog = join(fifoReaderState, "watcher.log");
+    const mkfifo2 = spawnSync("/usr/bin/mkfifo", [fifoReaderLog], { encoding: "utf8" });
+    assert.equal(mkfifo2.status, 0, mkfifo2.stderr);
+    const reader = await open(fifoReaderLog, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const fifoReaderResultPath = join(root, "fifo-reader-result.json");
+      const fifoReaderRun = runWatch(fifoReaderHome, fifoReaderResultPath);
+      assert.equal(fifoReaderRun.status, 0, fifoReaderRun.stderr || fifoReaderRun.stdout);
+      assert.match(fifoReaderRun.stderr, /Refusing to write to unsafe watcher log/);
+      assert.equal((await lstat(fifoReaderLog)).isFIFO(), true);
+      assert.deepEqual(JSON.parse(await readFile(fifoReaderResultPath, "utf8")), { polls: 4 });
+      const probe = Buffer.alloc(64);
+      const bytesRead = await reader.read(probe, 0, probe.length, null).then(
+        (entry) => entry.bytesRead,
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "EAGAIN") return 0;
+          throw error;
+        },
+      );
+      assert.equal(bytesRead, 0, "watcher must not write any bytes into an open FIFO");
+    } finally {
+      await reader.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("macOS launcher runtime staging enforces mode 0700, ignores stale PID temp files, and cleans up on failure", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-runtime-stage-")));
+  try {
+    const fixtureNode = join(root, ".nvm/versions/node/v24.0.0/bin");
+    await mkdir(fixtureNode, { recursive: true });
+    await symlink(process.execPath, join(fixtureNode, "node"));
+    const fixtureRuntime = join(root, "runtime.mjs");
+    await build({
+      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+      outfile: fixtureRuntime,
+      ...buildOptions("macos", true),
+    });
+    const stateRoot = join(root, "Library/Application Support/AgentDeck");
+    const launchAgents = join(root, "Library/LaunchAgents");
+    await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+    await mkdir(launchAgents, { recursive: true });
+    const runtimePath = join(stateRoot, "agent-deck-macos.mjs");
+    const sentinelRuntime = "// existing runtime sentinel\n";
+    await writeFile(runtimePath, sentinelRuntime, { mode: 0o700 });
+    const staleTarget = join(root, "stale-target.txt");
+    await writeFile(staleTarget, "stale-target-untouched\n");
+
+    const mockPath = join(root, "mock.mjs");
+    await writeFile(
+      mockPath,
+      `
+      import childProcess from "node:child_process";
+      import fs from "node:fs";
+      import fsp from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      import { basename, join } from "node:path";
+
+      const stateRoot = process.env.FIXTURE_STATE_ROOT;
+      const failStage = process.env.FAIL_STAGE;
+      const stageLogPath = process.env.STAGE_LOG_PATH;
+      const stageLog = [];
+      const saveStageLog = () => fs.writeFileSync(stageLogPath, JSON.stringify(stageLog));
+      const isStagedRuntime = (path) =>
+        String(path).startsWith(stateRoot + "/") && basename(String(path)).endsWith(".tmp.mjs");
+
+      if (process.env.SEED_PREDICTABLE_TMP === "true") {
+        const predictableName = "agent-deck-macos.mjs." + process.pid + ".tmp.mjs";
+        fs.symlinkSync(process.env.STALE_TARGET, join(stateRoot, predictableName));
+        fs.writeFileSync(process.env.PREDICTABLE_TMP_NAME_PATH, predictableName);
+      }
+
+      const originalOpen = fsp.open;
+      fsp.open = async (path, flags, mode) => {
+        const handle = await originalOpen(path, flags, mode);
+        if (isStagedRuntime(path)) {
+          const entry = { name: basename(String(path)), flags, mode, closes: 0 };
+          stageLog.push(entry);
+          saveStageLog();
+          const originalClose = handle.close.bind(handle);
+          handle.close = async () => {
+            entry.closes++;
+            saveStageLog();
+            return originalClose();
+          };
+          if (failStage === "write") {
+            handle.writeFile = async () => {
+              throw Object.assign(new Error("fixture stage write failure"), { code: "EIO" });
+            };
+          } else if (failStage === "sync") {
+            handle.sync = async () => {
+              throw Object.assign(new Error("fixture stage sync failure"), { code: "EIO" });
+            };
+          }
+        }
+        return handle;
+      };
+
+      const originalRename = fsp.rename;
+      fsp.rename = async (from, to) => {
+        if (failStage === "rename" && isStagedRuntime(from)) {
+          throw Object.assign(new Error("fixture stage rename failure"), { code: "EIO" });
+        }
+        return originalRename(from, to);
+      };
+
+      const originalSpawnSync = childProcess.spawnSync;
+      childProcess.spawnSync = (command, args, options) => {
+        if (command === "/bin/launchctl") {
+          if (args[0] === "bootstrap") {
+            const launcher = fs.readFileSync(join(stateRoot, "watcher-launch.sh"), "utf8");
+            const token = launcher.match(/'([0-9a-f-]{36})'/)?.[1] ?? "";
+            const pid = 4242;
+            fs.mkdirSync(join(stateRoot, "watcher.lock"), { recursive: true });
+            fs.writeFileSync(join(stateRoot, "watcher.lock", "pid"), pid + "\\n");
+            fs.appendFileSync(join(stateRoot, "watcher.log"), "[" + pid + "] Watcher started. token=" + token + "\\n");
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          if (args[0] === "print") return { status: 0, stdout: "state = running; pid = 4242", stderr: "" };
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return originalSpawnSync(command, args, options);
+      };
+      syncBuiltinESMExports();
+      `,
+    );
+
+    const stageLogPath = join(root, "stage-log.json");
+    for (const operation of ["write", "sync", "rename"] as const) {
+      await writeFile(stageLogPath, "[]");
+      const result = spawnSync(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
+        env: {
+          ...process.env,
+          HOME: root,
+          FIXTURE_STATE_ROOT: stateRoot,
+          FAIL_STAGE: operation,
+          STAGE_LOG_PATH: stageLogPath,
+        },
+        encoding: "utf8",
+        timeout: 35_000,
+      });
+      assert.equal(result.status, 1, result.stderr || result.stdout);
+      assert.match(result.stderr, new RegExp(`fixture stage ${operation} failure`));
+      assert.equal(
+        await readFile(runtimePath, "utf8"),
+        sentinelRuntime,
+        "existing runtime must survive failed staging",
+      );
+      assert.deepEqual(
+        (await readdir(stateRoot)).filter((name) => name.endsWith(".tmp.mjs")),
+        [],
+        `${operation} failure must not leave .tmp.mjs files behind`,
+      );
+      const entries = JSON.parse(await readFile(stageLogPath, "utf8")) as Array<{
+        name: string;
+        mode: number;
+        closes: number;
+      }>;
+      assert.equal(entries.length, 1);
+      assert.match(entries[0]!.name, /^agent-deck-macos\.mjs\.\d+\.[0-9a-f-]{36}\.tmp\.mjs$/i);
+      assert.equal(entries[0]!.mode, 0o700);
+      assert.equal(entries[0]!.closes, 1, `${operation} failure must close the staged handle once`);
+    }
+
+    const predictableNamePath = join(root, "predictable-name.txt");
+    await writeFile(stageLogPath, "[]");
+    const success = spawnSync(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
+      env: {
+        ...process.env,
+        HOME: root,
+        FIXTURE_STATE_ROOT: stateRoot,
+        FAIL_STAGE: "",
+        STAGE_LOG_PATH: stageLogPath,
+        SEED_PREDICTABLE_TMP: "true",
+        STALE_TARGET: staleTarget,
+        PREDICTABLE_TMP_NAME_PATH: predictableNamePath,
+      },
+      encoding: "utf8",
+      timeout: 35_000,
+    });
+    assert.equal(success.status, 0, success.stderr || success.stdout);
+    assert.match(success.stdout, /installed and watcher running/);
+    assert.equal((await stat(runtimePath)).mode & 0o777, 0o700);
+    assert.equal((await readFile(runtimePath)).equals(await readFile(fixtureRuntime)), true);
+    assert.equal(await readFile(staleTarget, "utf8"), "stale-target-untouched\n");
+    const predictableName = await readFile(predictableNamePath, "utf8");
+    assert.equal((await lstat(join(stateRoot, predictableName))).isSymbolicLink(), true);
+    assert.deepEqual(
+      (await readdir(stateRoot)).filter((name) => name.endsWith(".tmp.mjs")),
+      [predictableName],
+      "staging must not leave any new .tmp.mjs files behind",
+    );
+    const successEntries = JSON.parse(await readFile(stageLogPath, "utf8")) as Array<{
+      name: string;
+      mode: number;
+      closes: number;
+    }>;
+    assert.equal(successEntries.length, 1);
+    assert.equal(successEntries[0]!.mode, 0o700);
+    assert.equal(successEntries[0]!.closes, 1);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
