@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -84,6 +86,7 @@ test("Windows polls reuse a failed process scan for 15 seconds but follow a new 
   const originalPlatform = process.platform;
   const originalPath = process.env.PATH;
   const originalLocalAppData = process.env.LOCALAPPDATA;
+  const originalSystemRoot = process.env.SystemRoot;
   const server = createServer((request, response) => {
     const { port } = server.address() as AddressInfo;
     const target = { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main` };
@@ -105,6 +108,8 @@ test("Windows polls reuse a failed process scan for 15 seconds but follow a new 
     process.env.PATH = originalPath;
     if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = originalLocalAppData;
+    if (originalSystemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = originalSystemRoot;
     for (const socket of sockets.clients) socket.terminate();
     sockets.close();
     server.close();
@@ -114,10 +119,11 @@ test("Windows polls reuse a failed process scan for 15 seconds but follow a new 
   const scans = join(directory, "scans");
   await writeFile(scans, "");
   await writeFile(
-    join(directory, "powershell.exe"),
+    join(directory, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
     `#!/bin/sh\necho scan >> "${scans}"\necho __CODEX_DECK_NOT_RUNNING__\n`,
     { mode: 0o755 },
   );
+  delete process.env.SystemRoot;
   const scanCount = async () => (await readFile(scans, "utf8")).split("\n").length - 1;
   process.env.PATH = `${directory}${delimiter}${originalPath}`;
   // Windows state paths use backslashes, which POSIX reads as one relative name; keep it inside the fixture.
@@ -223,10 +229,16 @@ test("Windows discovery rejects a stale state-file port without a Codex target a
   const scans = join(directory, "scans");
   await writeFile(scans, "");
   await writeFile(
-    join(directory, "powershell.exe"),
+    join(directory, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
     `#!/bin/sh\necho scan >> "${scans}"\necho "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=${realPort}"\n`,
     { mode: 0o755 },
   );
+  const originalSystemRoot = process.env.SystemRoot;
+  context.after(() => {
+    if (originalSystemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = originalSystemRoot;
+  });
+  delete process.env.SystemRoot;
   process.env.PATH = `${directory}${delimiter}${originalPath}`;
   process.chdir(directory);
   process.env.LOCALAPPDATA = "state";
@@ -312,10 +324,16 @@ test("Windows discovery continues past candidates whose debug target list is inv
   const scans = join(directory, "scans");
   await writeFile(scans, "");
   await writeFile(
-    join(directory, "powershell.exe"),
+    join(directory, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
     `#!/bin/sh\necho scan >> "${scans}"\necho "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=${badPort}"\necho "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=${realPort}"\n`,
     { mode: 0o755 },
   );
+  const originalSystemRoot = process.env.SystemRoot;
+  context.after(() => {
+    if (originalSystemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = originalSystemRoot;
+  });
+  delete process.env.SystemRoot;
   process.env.PATH = `${directory}${delimiter}${originalPath}`;
   process.chdir(directory);
   process.env.LOCALAPPDATA = "state";
@@ -397,7 +415,7 @@ test("Windows process scanning adopts only loopback-bound debug commands", {
   });
 
   await writeFile(
-    join(directory, "powershell.exe"),
+    join(directory, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
     [
       "#!/bin/sh",
       `echo "ChatGPT.exe --remote-debugging-port=${decoy.port}"`,
@@ -407,6 +425,12 @@ test("Windows process scanning adopts only loopback-bound debug commands", {
     ].join("\n"),
     { mode: 0o755 },
   );
+  const originalSystemRoot = process.env.SystemRoot;
+  context.after(() => {
+    if (originalSystemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = originalSystemRoot;
+  });
+  delete process.env.SystemRoot;
   process.env.PATH = `${directory}${delimiter}${originalPath}`;
   process.chdir(directory);
   process.env.LOCALAPPDATA = "state";
@@ -507,10 +531,16 @@ test("Windows discovery keeps CodexNotRunningError even after a stale port-file 
   const scans = join(directory, "scans");
   await writeFile(scans, "");
   await writeFile(
-    join(directory, "powershell.exe"),
+    join(directory, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
     `#!/bin/sh\necho scan >> "${scans}"\necho __CODEX_DECK_NOT_RUNNING__\n`,
     { mode: 0o755 },
   );
+  const originalSystemRoot = process.env.SystemRoot;
+  context.after(() => {
+    if (originalSystemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = originalSystemRoot;
+  });
+  delete process.env.SystemRoot;
   process.env.PATH = `${directory}${delimiter}${originalPath}`;
   process.chdir(directory);
   process.env.LOCALAPPDATA = "state";
@@ -579,7 +609,7 @@ test("process discovery skips out-of-range debug ports without probing them", {
   await once(realServer, "listening");
   realPort = (realServer.address() as AddressInfo).port;
   await writeFile(
-    join(directory, "powershell.exe"),
+    join(directory, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
     [
       "#!/bin/sh",
       'echo "ChatGPT.exe --remote-debugging-address=127.0.0.1 --remote-debugging-port=0"',
@@ -589,6 +619,12 @@ test("process discovery skips out-of-range debug ports without probing them", {
     ].join("\n"),
     { mode: 0o755 },
   );
+  const originalSystemRoot = process.env.SystemRoot;
+  context.after(() => {
+    if (originalSystemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = originalSystemRoot;
+  });
+  delete process.env.SystemRoot;
   process.env.PATH = `${directory}${delimiter}${originalPath}`;
   process.chdir(directory);
   process.env.LOCALAPPDATA = "state";
@@ -597,6 +633,259 @@ test("process discovery skips out-of-range debug ports without probing them", {
   await bridge.sendEncoder(1);
   assert.equal(evaluations, 1);
   assert.deepEqual(probedUrls, [`http://127.0.0.1:${realPort}/json/version`, `http://127.0.0.1:${realPort}/json/list`]);
+});
+
+test("Windows discovery uses the canonical PowerShell path from SystemRoot and macOS invokes /bin/ps -ww with a 4 MiB buffer", {
+  skip: process.platform === "win32" ? "/bin/ps is unavailable on Windows" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-exec-hardening-"));
+  const originalDirectory = process.cwd();
+  const originalPlatform = process.platform;
+  const originalHome = process.env.HOME;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  const originalSystemRoot = process.env.SystemRoot;
+  const calls: Array<{ file: string; args: string[]; maxBuffer?: number }> = [];
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    process.chdir(originalDirectory);
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    if (originalSystemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = originalSystemRoot;
+    await rm(directory, { recursive: true, force: true });
+  });
+  context.mock.method(childProcess, "execFile", ((
+    file: string,
+    args: string[],
+    options: { maxBuffer?: number },
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    calls.push({ file, args: [...args], ...(options.maxBuffer !== undefined ? { maxBuffer: options.maxBuffer } : {}) });
+    if (file === "/bin/ps") {
+      callback(null, "", "");
+      return {} as childProcess.ChildProcess;
+    }
+    callback(null, "__CODEX_DECK_NOT_RUNNING__\n", "");
+    return {} as childProcess.ChildProcess;
+  }) as typeof childProcess.execFile);
+  syncBuiltinESMExports();
+
+  process.chdir(directory);
+  process.env.LOCALAPPDATA = "state";
+  Object.defineProperty(process, "platform", { value: "win32" });
+  delete process.env.SystemRoot;
+  await assert.rejects(bridge.sendEncoder(1), CodexNotRunningError);
+  assert.equal(calls[0]?.file, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+
+  bridge.close();
+  process.env.SystemRoot = "C:\\CustomWindows";
+  await assert.rejects(bridge.sendEncoder(1), CodexNotRunningError);
+  assert.equal(calls[1]?.file, "C:\\CustomWindows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+
+  bridge.close();
+  process.env.HOME = directory;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  await writeFile(
+    join(stateRoot, "watcher-state.json"),
+    JSON.stringify({ lastGeneration: "123:Sat Aug 22 16:03:23 2026:/Applications/ChatGPT.app/Contents/MacOS/ChatGPT" }),
+  );
+  await assert.rejects(bridge.sendEncoder(1), CodexNotRunningError);
+  assert.deepEqual(calls[2], {
+    file: "/bin/ps",
+    args: ["-ww", "-axo", "command="],
+    maxBuffer: 4 * 1024 * 1024,
+  });
+});
+
+test("process discovery anchors --remote-debugging-port on both ends and accepts = and space forms", {
+  skip: process.platform === "win32" ? "/bin/ps is unavailable on Windows" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-port-regex-"));
+  const originalPlatform = process.platform;
+  const originalHome = process.env.HOME;
+  const executablePath = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT";
+  let realPort = 0;
+  const realServer = createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      request.url === "/json/list"
+        ? JSON.stringify([
+            { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${realPort}/main` },
+          ])
+        : "{}",
+    );
+  });
+  const realSockets = new WebSocketServer({ server: realServer });
+  let evaluations = 0;
+  realSockets.on("connection", (socket) =>
+    socket.on("message", (raw) => {
+      evaluations++;
+      socket.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: { result: { value: true } } }));
+    }),
+  );
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    for (const socket of realSockets.clients) socket.terminate();
+    realSockets.close();
+    realServer.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  realServer.listen(0, "127.0.0.1");
+  await once(realServer, "listening");
+  realPort = (realServer.address() as AddressInfo).port;
+  const decoyPort = realPort === 9222 ? 9223 : 9222;
+  let psLines: string[] = [];
+  context.mock.method(childProcess, "execFile", ((
+    file: string,
+    _args: string[],
+    _options: unknown,
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    if (file === "/bin/ps") callback(null, `${psLines.join("\n")}\n`, "");
+    else callback(new Error(`unexpected command: ${file}`), "", "");
+    return {} as childProcess.ChildProcess;
+  }) as typeof childProcess.execFile);
+  syncBuiltinESMExports();
+  const originalFetch = globalThis.fetch;
+  const probedUrls: string[] = [];
+  context.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    probedUrls.push(String(input));
+    return originalFetch(input, init);
+  });
+
+  process.env.HOME = directory;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  await writeFile(
+    join(stateRoot, "watcher-state.json"),
+    JSON.stringify({ lastGeneration: `123:Sat Aug 22 16:03:23 2026:${executablePath}` }),
+  );
+
+  psLines = [
+    `${executablePath} --remote-debugging-address=127.0.0.1 --other--remote-debugging-port=${decoyPort}`,
+    `${executablePath} --remote-debugging-address=127.0.0.1 --remote-debugging-port=${decoyPort}abc`,
+    `${executablePath} --remote-debugging-address=127.0.0.1 --remote-debugging-port=${realPort}`,
+  ];
+  await bridge.sendEncoder(1);
+  assert.equal(evaluations, 1);
+  assert.deepEqual(probedUrls, [`http://127.0.0.1:${realPort}/json/version`, `http://127.0.0.1:${realPort}/json/list`]);
+
+  bridge.close();
+  probedUrls.length = 0;
+  psLines = [
+    `${executablePath} --remote-debugging-address=127.0.0.1 --other--remote-debugging-port=${decoyPort}`,
+    `${executablePath} --remote-debugging-address=127.0.0.1 --remote-debugging-port=${decoyPort}abc`,
+    `${executablePath} --remote-debugging-address=127.0.0.1 --remote-debugging-port ${realPort}`,
+  ];
+  await bridge.sendEncoder(1);
+  assert.equal(evaluations, 2);
+  assert.deepEqual(probedUrls, [`http://127.0.0.1:${realPort}/json/version`, `http://127.0.0.1:${realPort}/json/list`]);
+});
+
+test("macOS state-file readers reject symlinks, FIFOs, and oversized files without probing spoofed ports", {
+  skip: process.platform === "win32" ? "POSIX symlinks and FIFOs require a POSIX platform" : false,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-state-file-hardening-"));
+  const originalPlatform = process.platform;
+  const originalHome = process.env.HOME;
+  let psCalls = 0;
+  let decoyHits = 0;
+  const decoyServer = createServer((_request, response) => {
+    decoyHits++;
+    response.statusCode = 404;
+    response.end();
+  });
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", { value: originalPlatform });
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    decoyServer.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  context.mock.method(childProcess, "execFile", ((
+    file: string,
+    _args: string[],
+    _options: unknown,
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    if (file === "/bin/ps") psCalls++;
+    callback(null, "", "");
+    return {} as childProcess.ChildProcess;
+  }) as typeof childProcess.execFile);
+  syncBuiltinESMExports();
+  decoyServer.listen(0, "127.0.0.1");
+  await once(decoyServer, "listening");
+  const decoyPort = (decoyServer.address() as AddressInfo).port;
+
+  process.env.HOME = directory;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  const portFile = join(stateRoot, "codex-micro-bridge.json");
+  const watcherFile = join(stateRoot, "watcher-state.json");
+  const portTarget = join(directory, "real-bridge.json");
+  const watcherTarget = join(directory, "real-watcher.json");
+  await writeFile(portTarget, JSON.stringify({ port: decoyPort }));
+  await writeFile(
+    watcherTarget,
+    JSON.stringify({ lastGeneration: "123:Sat Aug 22 16:03:23 2026:/Applications/ChatGPT.app/Contents/MacOS/ChatGPT" }),
+  );
+  await writeFile(watcherFile, JSON.stringify({ lastGeneration: null }));
+
+  await symlink(portTarget, portFile);
+  await assert.rejects(bridge.sendEncoder(1), CodexNotRunningError);
+  assert.equal(decoyHits, 0, "symlinked port file must not be followed");
+
+  await rm(portFile);
+  await writeFile(portFile, JSON.stringify({ port: decoyPort, pad: "x".repeat(65 * 1024) }));
+  await assert.rejects(bridge.sendEncoder(1), CodexNotRunningError);
+  assert.equal(decoyHits, 0, "oversized port file must not be read");
+
+  await rm(portFile);
+  childProcess.execFileSync("/usr/bin/mkfifo", [portFile]);
+  await assert.rejects(bridge.sendEncoder(1), CodexNotRunningError);
+  assert.equal(decoyHits, 0, "FIFO port file must not block or be read");
+
+  await rm(portFile);
+  await rm(watcherFile);
+  await symlink(watcherTarget, watcherFile);
+  await assert.rejects(bridge.sendEncoder(1), /Codex launcher state is unavailable\./);
+  assert.equal(psCalls, 0, "symlinked watcher state must not be followed");
+
+  await rm(watcherFile);
+  await writeFile(
+    watcherFile,
+    JSON.stringify({
+      lastGeneration: "123:Sat Aug 22 16:03:23 2026:/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+      pad: "x".repeat(65 * 1024),
+    }),
+  );
+  await assert.rejects(bridge.sendEncoder(1), /Codex launcher state is unavailable\./);
+  assert.equal(psCalls, 0, "oversized watcher state must not be read");
+
+  await rm(watcherFile);
+  childProcess.execFileSync("/usr/bin/mkfifo", [watcherFile]);
+  await assert.rejects(bridge.sendEncoder(1), /Codex launcher state is unavailable\./);
+  assert.equal(psCalls, 0, "FIFO watcher state must not block or be read");
 });
 
 test("pinned sendAgent acknowledges canonical rollouts without activeCatalog while isolating temporary and untrusted entries", async (context) => {

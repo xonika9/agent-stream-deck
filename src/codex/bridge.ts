@@ -2,9 +2,9 @@ import { fetchDiscoveryJson, isDebugPort, validateDebuggerSocketUrl } from "./di
 import { buildModuleDiscoveryExpression } from "./module-discovery.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { promisify } from "node:util";
+import { constants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
+import { join, win32 } from "node:path";
 import WebSocket from "ws";
 import { agentDeckStateRoot } from "../runtime/paths.js";
 import { OFFICIAL_KEYCAP_IDS, type OfficialKeycapId } from "./keycaps.js";
@@ -63,7 +63,19 @@ export function resolveAgentDispatch(
     : { kind: "direct", slot: requestedSlot, threadKey };
 }
 
-const execFileAsync = promisify(execFile);
+function execFileText(
+  file: string,
+  args: string[],
+  options: { timeout: number; signal: AbortSignal; windowsHide?: boolean; maxBuffer?: number },
+): Promise<{ stdout: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, options, (error, stdout) => (error ? reject(error) : resolve({ stdout: String(stdout) })));
+  });
+}
+
+function windowsPowerShellPath(): string {
+  return win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
 
 const REASONING_ENCODER_KEYS: Record<ReasoningAdjustment, "ENC_CW" | "ENC_CC"> = {
   decrease: "ENC_CW",
@@ -72,6 +84,8 @@ const REASONING_ENCODER_KEYS: Record<ReasoningAdjustment, "ENC_CW" | "ENC_CC"> =
 
 const SOCKET_CLOSE_TIMEOUT_MS = 500;
 const WINDOWS_PROCESS_SCAN_INTERVAL_MS = 15_000;
+const MAC_PS_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+const STATE_FILE_MAX_BYTES = 64 * 1024;
 
 /** The last failed Windows process scan; each one costs a PowerShell launch. */
 type WindowsScanCache = { failure?: { at: number; error: Error } };
@@ -620,7 +634,7 @@ function validPort(value: number): number | null {
 }
 
 function extractDebugPort(command: string): number | null {
-  const match = command.match(/--remote-debugging-port(?:=|\s+)(\d+)/);
+  const match = command.match(/(?:^|\s)--remote-debugging-port(?:=|\s+)(\d+)(?=\s|$)/);
   return match ? validPort(Number.parseInt(match[1]!, 10)) : null;
 }
 
@@ -646,7 +660,11 @@ async function discoverDebugPort(signal: AbortSignal, windowsScan: WindowsScanCa
     signal.throwIfAborted();
     if (executablePath === null) throw new CodexNotRunningError();
     if (executablePath === undefined) throw lastProbeError ?? new Error("Codex launcher state is unavailable.");
-    const { stdout } = await execFileAsync("/bin/ps", ["-axo", "command="], { timeout: 4000, signal });
+    const { stdout } = await execFileText("/bin/ps", ["-ww", "-axo", "command="], {
+      timeout: 4000,
+      maxBuffer: MAC_PS_MAX_BUFFER_BYTES,
+      signal,
+    });
     const commands = stdout.split("\n");
     if (!hasMacCodexExecutable(commands, executablePath)) throw new CodexNotRunningError();
     for (const line of commands) {
@@ -691,11 +709,15 @@ async function scanWindowsDebugPort(
 ): Promise<DebugDiscovery> {
   const command =
     "$processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -notmatch '--type=' }); if ($processes.Count -eq 0) { '__CODEX_DECK_NOT_RUNNING__' } else { $processes | Where-Object { $_.CommandLine -match '--remote-debugging-port=(\\d+)' -and $_.CommandLine -match '(?:^|\\s)--remote-debugging-address(?:=|\\s+)127\\.0\\.0\\.1(?:\\s|$)' -and $_.CommandLine -notmatch '(?:^|\\s)--remote-debugging-address(?:=|\\s+)(?!127\\.0\\.0\\.1(?:\\s|$))' } | ForEach-Object { $_.CommandLine } }";
-  const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
-    windowsHide: true,
-    timeout: 4000,
-    signal,
-  });
+  const { stdout } = await execFileText(
+    windowsPowerShellPath(),
+    ["-NoProfile", "-NonInteractive", "-Command", command],
+    {
+      windowsHide: true,
+      timeout: 4000,
+      signal,
+    },
+  );
   if (stdout.includes("__CODEX_DECK_NOT_RUNNING__")) throw new CodexNotRunningError();
   for (const line of stdout.split(/\r?\n/)) {
     if (!hasLoopbackDebugAddress(line)) continue;
@@ -708,11 +730,34 @@ async function scanWindowsDebugPort(
   throw new Error("Codex wurde nicht über den Micro-Aktivierungsstarter geöffnet.");
 }
 
+async function readBoundedStateFile(path: string, maxBytes = STATE_FILE_MAX_BYTES): Promise<string | undefined> {
+  const entry = await lstat(path);
+  if (entry.isSymbolicLink() || !entry.isFile() || entry.size > maxBytes) return undefined;
+  const noFollow = "O_NOFOLLOW" in constants ? constants.O_NOFOLLOW : 0;
+  const nonBlocking = "O_NONBLOCK" in constants ? constants.O_NONBLOCK : 0;
+  const handle = await open(path, constants.O_RDONLY | noFollow | nonBlocking);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > maxBytes || stat.dev !== entry.dev || stat.ino !== entry.ino) return undefined;
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > maxBytes) return undefined;
+    return buffer.subarray(0, total).toString("utf8");
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 async function readPortFile(): Promise<number | null> {
   try {
-    const data = JSON.parse(await readFile(join(agentDeckStateRoot(), "codex-micro-bridge.json"), "utf8")) as {
-      port?: unknown;
-    };
+    const content = await readBoundedStateFile(join(agentDeckStateRoot(), "codex-micro-bridge.json"));
+    if (content === undefined) return null;
+    const data = JSON.parse(content) as { port?: unknown };
     return validPort(Number(data.port));
   } catch {
     return null;
@@ -721,9 +766,9 @@ async function readPortFile(): Promise<number | null> {
 
 async function readMacCodexExecutablePath(): Promise<string | null | undefined> {
   try {
-    return macCodexExecutablePathFromWatcherState(
-      await readFile(join(agentDeckStateRoot(), "watcher-state.json"), "utf8"),
-    );
+    const content = await readBoundedStateFile(join(agentDeckStateRoot(), "watcher-state.json"));
+    if (content === undefined) return undefined;
+    return macCodexExecutablePathFromWatcherState(content);
   } catch {
     return undefined;
   }
