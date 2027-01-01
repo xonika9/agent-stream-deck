@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { constants } from "node:fs";
 import fsPromises, {
+  appendFile,
   chmod,
   lstat,
   mkdtemp,
@@ -156,4 +159,90 @@ test("keeps malformed, symlinked, and permissive existing keys untouched", {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("rejects a FIFO at opencode-identity.key without hanging", {
+  skip: process.platform === "win32" ? "POSIX FIFO test" : false,
+  timeout: 5_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-secret-"));
+  const path = join(root, "opencode-identity.key");
+  let writer: Awaited<ReturnType<typeof fsPromises.open>> | undefined;
+  context.after(async () => {
+    await writer?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  execFileSync("/usr/bin/mkfifo", [path]);
+  await chmod(path, 0o600);
+
+  await assert.rejects(() => getOrCreateOpenCodeIdentitySecret(root), /OpenCode identity secret is unsafe\./u);
+
+  writer = await fsPromises.open(path, constants.O_RDWR | constants.O_NONBLOCK);
+  await assert.rejects(() => getOrCreateOpenCodeIdentitySecret(root), /OpenCode identity secret is unsafe\./u);
+
+  assert.ok((await lstat(path)).isFIFO());
+  assert.deepEqual(await readdir(root), ["opencode-identity.key"]);
+});
+
+test("stops reading at limit + 1 bytes and rejects when the identity secret grows after stat", {
+  skip: process.platform === "win32" ? "POSIX permissions test" : false,
+  timeout: 5_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-secret-"));
+  const path = join(root, "opencode-identity.key");
+  await writeFile(path, Buffer.alloc(32, 0x41), { mode: 0o600 });
+
+  const originalOpen = fsPromises.open;
+  let readFileCalls = 0;
+  let totalBytesRead = 0;
+  let closed = false;
+  const mockedOpen = context.mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+    const handle = await originalOpen(...args);
+    if (args[0] === path) {
+      const originalStat = handle.stat.bind(handle);
+      let grew = false;
+      context.mock.method(handle, "stat", async (...statArgs: Parameters<typeof handle.stat>) => {
+        const info = await originalStat(...statArgs);
+        if (!grew) {
+          grew = true;
+          await appendFile(path, Buffer.alloc(1024, 0x42));
+        }
+        return info;
+      });
+      const originalReadFile = handle.readFile.bind(handle);
+      context.mock.method(handle, "readFile", async (...readFileArgs: Parameters<typeof handle.readFile>) => {
+        readFileCalls += 1;
+        return originalReadFile(...readFileArgs);
+      });
+      const originalRead = handle.read.bind(handle);
+      context.mock.method(
+        handle,
+        "read",
+        async (buffer: Buffer, offset?: number | null, length?: number | null, position?: number | null) => {
+          const capped = typeof length === "number" ? Math.min(length, 8) : length;
+          const result = await originalRead(buffer, offset, capped, position);
+          totalBytesRead += result.bytesRead;
+          return result;
+        },
+      );
+      const originalClose = handle.close.bind(handle);
+      context.mock.method(handle, "close", async () => {
+        closed = true;
+        return originalClose();
+      });
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  context.after(async () => {
+    mockedOpen.mock.restore();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(() => getOrCreateOpenCodeIdentitySecret(root), /OpenCode identity secret is invalid\./u);
+  assert.equal(readFileCalls, 0);
+  assert.equal(totalBytesRead, 33);
+  assert.equal(closed, true);
 });

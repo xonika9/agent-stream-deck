@@ -18,6 +18,8 @@ export async function getOrCreateOpenCodeIdentitySecret(root = agentDeckStateRoo
     (uid != null && rootMetadata.uid !== uid)
   )
     throw new Error("Agent Deck state directory is unsafe.");
+  const noFollow = "O_NOFOLLOW" in constants ? constants.O_NOFOLLOW : 0;
+  const nonBlocking = "O_NONBLOCK" in constants ? constants.O_NONBLOCK : 0;
   const path = join(root, "opencode-identity.key");
   let exists = true;
   try {
@@ -33,7 +35,7 @@ export async function getOrCreateOpenCodeIdentitySecret(root = agentDeckStateRoo
     try {
       const stagedHandle = await open(
         staged,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow,
         0o600,
       );
       ownsStaged = true;
@@ -53,7 +55,7 @@ export async function getOrCreateOpenCodeIdentitySecret(root = agentDeckStateRoo
     }
   }
 
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await open(path, constants.O_RDONLY | noFollow | nonBlocking);
   try {
     const metadata = await handle.stat();
     if (
@@ -63,10 +65,16 @@ export async function getOrCreateOpenCodeIdentitySecret(root = agentDeckStateRoo
       (uid != null && metadata.uid !== uid)
     )
       throw new Error("OpenCode identity secret is unsafe.");
-    const value = await handle.readFile();
-    if (value.length !== SECRET_BYTES) throw new Error("OpenCode identity secret is invalid.");
-    return value;
+    const buffer = Buffer.alloc(SECRET_BYTES + 1);
+    let length = 0;
+    while (length <= SECRET_BYTES) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length !== SECRET_BYTES) throw new Error("OpenCode identity secret is invalid.");
+    return Buffer.from(buffer.subarray(0, length));
   } finally {
-    await handle.close();
+    await handle.close().catch(() => undefined);
   }
 }

@@ -1,5 +1,20 @@
 import assert from "node:assert/strict";
-import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { constants } from "node:fs";
+import fsPromises, {
+  appendFile,
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -132,4 +147,95 @@ test("lists directory entries and treats missing directories as empty", async ()
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("rejects a FIFO without hanging", {
+  skip: process.platform === "win32" ? "POSIX FIFO test" : false,
+  timeout: 5_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-files-"));
+  const fifoPath = join(root, "service.json");
+  let writer: Awaited<ReturnType<typeof fsPromises.open>> | undefined;
+  context.after(async () => {
+    await writer?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  execFileSync("/usr/bin/mkfifo", [fifoPath]);
+  await chmod(fifoPath, 0o600);
+
+  await assert.rejects(
+    () => nodeOpenCodeFileAccess.readSecure(fifoPath, 1024, process.getuid?.()),
+    UnsafeOpenCodeFileError,
+  );
+
+  writer = await fsPromises.open(fifoPath, constants.O_RDWR | constants.O_NONBLOCK);
+  await assert.rejects(
+    () => nodeOpenCodeFileAccess.readSecure(fifoPath, 1024, process.getuid?.()),
+    UnsafeOpenCodeFileError,
+  );
+
+  assert.ok((await lstat(fifoPath)).isFIFO());
+});
+
+test("stops reading at limit + 1 bytes and rejects when a private file grows after stat", {
+  skip: process.platform === "win32" ? "POSIX permissions test" : false,
+  timeout: 5_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-files-"));
+  const path = join(root, "settings.json");
+  await writeFile(path, "0123456789", { mode: 0o600 });
+
+  const originalOpen = fsPromises.open;
+  let readFileCalls = 0;
+  let totalBytesRead = 0;
+  let closed = false;
+  const mockedOpen = context.mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+    const handle = await originalOpen(...args);
+    if (args[0] === path) {
+      const originalStat = handle.stat.bind(handle);
+      let grew = false;
+      context.mock.method(handle, "stat", async (...statArgs: Parameters<typeof handle.stat>) => {
+        const info = await originalStat(...statArgs);
+        if (!grew) {
+          grew = true;
+          await appendFile(path, Buffer.alloc(1024, 0x78));
+        }
+        return info;
+      });
+      const originalReadFile = handle.readFile.bind(handle);
+      context.mock.method(handle, "readFile", async (...readFileArgs: Parameters<typeof handle.readFile>) => {
+        readFileCalls += 1;
+        return originalReadFile(...readFileArgs);
+      });
+      const originalRead = handle.read.bind(handle);
+      context.mock.method(
+        handle,
+        "read",
+        async (buffer: Buffer, offset?: number | null, length?: number | null, position?: number | null) => {
+          const capped = typeof length === "number" ? Math.min(length, 8) : length;
+          const result = await originalRead(buffer, offset, capped, position);
+          totalBytesRead += result.bytesRead;
+          return result;
+        },
+      );
+      const originalClose = handle.close.bind(handle);
+      context.mock.method(handle, "close", async () => {
+        closed = true;
+        return originalClose();
+      });
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  context.after(async () => {
+    mockedOpen.mock.restore();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await assert.rejects(() => nodeOpenCodeFileAccess.readSecure(path, 16, process.getuid?.()), UnsafeOpenCodeFileError);
+  assert.equal(readFileCalls, 0);
+  assert.equal(totalBytesRead, 17);
+  assert.equal(closed, true);
 });
