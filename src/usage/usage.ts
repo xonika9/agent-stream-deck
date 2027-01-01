@@ -168,10 +168,11 @@ export function selectAccountUsage(
   localHealth: HostHealth,
   codexBarUsage: UsageSnapshot | undefined,
   source: UsageSource = "codex-auto",
+  platform: NodeJS.Platform = process.platform,
 ): AccountUsageSource {
   const bridgeStopped = localHealth.state === "degraded" && localHealth.reason === "codex-not-running";
   const bridgeUsage = bridgeStopped ? undefined : localSnapshot?.snapshot.usage;
-  if (localHost?.platform !== "darwin") {
+  if ((localHost?.platform ?? platform) !== "darwin") {
     const localUsageHealth: HostHealth = bridgeUsage
       ? { state: "ready", changedAt: bridgeUsage.observedAt }
       : localHealth;

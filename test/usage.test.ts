@@ -131,6 +131,42 @@ test("macOS auto without CodexBar or bridge shows empty and unhealthy", () => {
   assert.notEqual(source.health.state, "ready");
 });
 
+test("selectAccountUsage uses fallback platform when localHost is unresolved", () => {
+  const connecting: HostHealth = { state: "connecting", changedAt: 1 };
+  const codexBar: UsageSnapshot = {
+    windows: [weekly],
+    observedAt: 1_700_000_000_123,
+    resetCreditsAvailable: 2,
+    resetCreditsApplicable: 1,
+  };
+  const expectedMac = {
+    health: { state: "ready", changedAt: 1_700_000_000_123 },
+    usage: {
+      windows: [weekly],
+      observedAt: 1_700_000_000_123,
+      resetCreditsAvailable: null,
+      resetCreditsApplicable: null,
+    },
+    theme: undefined,
+  };
+  const expectedNonMac = {
+    health: { state: "connecting", changedAt: 1 },
+    usage: undefined,
+    theme: undefined,
+  };
+
+  assert.deepEqual(selectAccountUsage(undefined, undefined, connecting, codexBar, "codex-auto", "darwin"), expectedMac);
+  assert.deepEqual(
+    selectAccountUsage(undefined, undefined, connecting, codexBar, "codex-auto", "win32"),
+    expectedNonMac,
+  );
+  assert.deepEqual(
+    selectAccountUsage(winHost, undefined, connecting, codexBar, "codex-auto", "darwin"),
+    expectedNonMac,
+  );
+  assert.deepEqual(selectAccountUsage(macHost, undefined, connecting, codexBar, "codex-auto", "win32"), expectedMac);
+});
+
 test("codex-bar source ignores bridge windows", () => {
   const bridge = usage([fiveHour]);
   const source = selectAccountUsage(macHost, localSnapshotWith(bridge), localReady, undefined, "codex-bar");
