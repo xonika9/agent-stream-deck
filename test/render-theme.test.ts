@@ -476,3 +476,106 @@ test("imported SVGs strip dangerous links while keeping safe references and shap
   assert.match(output, /<a xlink:href="https:\/\/example\.test"><rect width="4" height="4"\/><\/a>/);
   assert.match(output, /<path id="shape" d="M1 1h4"\/>/);
 });
+
+test("imported SVGs strip obfuscated dangerous href schemes and active data URIs", () => {
+  const decode = (icon: string) =>
+    decodeURIComponent(renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">' +
+    '<defs><path id="shape" d="M1 1h4"/></defs>' +
+    '<use href="&#106;avascript:alert(1)"/>' +
+    '<use href="&#x6a;avascript:alert(2)"/>' +
+    '<use xlink:href="java&#x09;script:alert(3)"/>' +
+    '<use href="java&#10;script&#58;alert(4)"/>' +
+    '<use href="&#0000106;avascript:alert(5)"/>' +
+    '<use href="&#106avascript:alert(51)"/>' +
+    '<use href="java&Tab;script&colon;alert(6)"/>' +
+    '<use href="java\tscript:alert(7)"/>' +
+    '<use href="java\nscript:alert(8)"/>' +
+    '<use xlink:href="java\rscript:alert(9)"/>' +
+    '<use href="\u0001vb\tscript:msgbox(1)"/>' +
+    '<use x:href="javascript:alert(11)"/>' +
+    '<use href="data:application/xhtml+xml,&lt;html/&gt;"/>' +
+    '<use xlink:href="data:image/svg+xml,&lt;svg/&gt;"/>' +
+    '<use href="data:image/svg+xml;base64,PHN2Zy8+"/>' +
+    '<use href="data:\timage/svg+xml,&lt;svg/&gt;"/>' +
+    '<use href="&#100;ata:application/xhtml+xml,&lt;html/&gt;"/>' +
+    '<use href="data:text/xml,&lt;svg/&gt;"/>' +
+    '<use href="data:text/javascript,alert(10)"/>' +
+    '<use href="#shape" fill="#000"/>' +
+    '<a xlink:href="https://example.test/docs?a=1&amp;b=2"><rect width="4" height="4"/></a>' +
+    '<a href="&#999999999999;safe"><rect width="1" height="1"/></a>' +
+    '<image href="data:image/png;base64,iVBORw0KGgo=" width="4" height="4"/>' +
+    "</svg>";
+  const output = decode(icon);
+  assert.doesNotMatch(
+    output,
+    /javascript|vbscript|alert\(|msgbox|xhtml\+xml|image\/svg\+xml|data:text\/xml|data:text\/javascript|&#106;|&#106a|&#x6a;|&#x09;|&#100;/i,
+  );
+  assert.match(output, /<use href="#shape" fill="#F2F2EE"\/>/);
+  assert.match(output, /<a xlink:href="https:\/\/example\.test\/docs\?a=1&amp;b=2"><rect width="4" height="4"\/><\/a>/);
+  assert.match(output, /<image href="data:image\/png;base64,iVBORw0KGgo=" width="4" height="4"\/>/);
+});
+
+test("imported SVGs strip dangerous style vectors while preserving legitimate SVG CSS", () => {
+  const decode = (icon: string) =>
+    decodeURIComponent(renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    '<defs><linearGradient id="grad"><stop stop-color="#000"/></linearGradient><clipPath id="clip-1"/><filter id="fx"/></defs>' +
+    "<style>" +
+    '/* <" */' +
+    '@import url("https://evil.test/x.css");' +
+    "@import 'https://evil.test/y.css';" +
+    '@\\69 mport url("https://evil.test/escaped.css");' +
+    '&#64;import url("https://evil.test/entity.css");' +
+    '@imp<![CDATA[ort]]> url("https://evil.test/cdata-split.css");' +
+    ".bad-js { fill: url(javascript:alert(1)); stroke: #000; }" +
+    ".bad-ent { fill: url(&#106;avascript:alert(11)); }" +
+    ".bad-esc { fill: url(\\6a avascript:alert(2)); }" +
+    '.bad-cont { fill: url("java\\\nscript:alert(12)"); }' +
+    '.bad-data { fill: url("data:image/svg+xml,<svg/>"); }' +
+    '.bad-data-b64 { fill: url("data:image/svg+xml;base64,PHN2Zy8+"); }' +
+    '.bad-ext { background-image: url("https://evil.test/track.png"); }' +
+    ".bad-expr { width: expression(alert(3)); color: #fff; }" +
+    ".bad-expr-esc { width: expr/*c*/\\65 ssion(alert(4)); }" +
+    ".bad-ie { behavior: url(xss.htc); -moz-binding: url(xss.xml#x); }" +
+    '.bad-set { background: image-set("https://evil.test/x.png" 1x); }' +
+    "@media screen { .m { fill: #000; background: url(javascript:alert(5)); } }" +
+    ".safe { fill: url(#grad); stroke: #000; stroke-width: 2; transform: translate(1px, 2px); color: #1683FF; }" +
+    ".safe-quoted { clip-path: url(\"#clip-1\"); filter: url('#fx'); }" +
+    "</style>" +
+    '<style><![CDATA[@import url("https://evil.test/cdata.css"); .cdata-bad{fill:url(javascript:alert(6))} .cdata-safe{fill:#000}]]></style>' +
+    '<path class="safe" d="M2 2h20v20H2z" fill="url(#grad)"/>' +
+    '<path d="M1 1h2" fill="url(javascript:alert(7))" style="fill: #000; width: expression(alert(8)); background: url(&#106;avascript:alert(9))"/>' +
+    "</svg>";
+  const output = decode(icon);
+  assert.doesNotMatch(
+    output,
+    /@import|evil\.test|javascript:|expression|alert\(|behavior|-moz-binding|image-set|xss\.htc|xss\.xml|image\/svg\+xml/i,
+  );
+  assert.match(output, /\.bad-js\s*\{\s*stroke:\s*#F2F2EE;\s*\}/);
+  assert.match(output, /\.bad-expr\s*\{\s*color:\s*#F2F2EE;\s*\}/);
+  assert.match(output, /@media screen\s*\{\s*\.m\s*\{\s*fill:\s*#F2F2EE;\s*\}\s*\}/);
+  assert.match(
+    output,
+    /\.safe\s*\{\s*fill:\s*url\(#grad\);\s*stroke:\s*#F2F2EE;\s*stroke-width:\s*2;\s*transform:\s*translate\(1px, 2px\);\s*color:\s*#1683FF;\s*\}/,
+  );
+  assert.match(output, /\.safe-quoted\s*\{\s*clip-path:\s*url\("#clip-1"\);\s*filter:\s*url\('#fx'\);\s*\}/);
+  assert.match(output, /\.cdata-safe\{fill:#F2F2EE\}/);
+  assert.match(output, /<path class="safe" d="M2 2h20v20H2z" fill="url\(#grad\)"\/>/);
+  assert.match(output, /<path d="M1 1h2" style="fill: #F2F2EE;"\/>/);
+});
+
+test("imported SVGs neutralize CDATA closing-tag breakout inside style elements", () => {
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    "<style><![CDATA[</style><script>alert(1)</script>]]>.a{fill:#000}</style>" +
+    '<path class="a" d="M2 2h20v20H2z"/>' +
+    "</svg>";
+  const output = decodeURIComponent(
+    renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
+  );
+  assert.doesNotMatch(output, /<script\b/i);
+  assert.match(output, /\.a\{fill:#F2F2EE\}/);
+});
