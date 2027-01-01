@@ -1958,6 +1958,70 @@ test("controller stop notifies T3 usage once and a restarted lifecycle polls imm
   assert.equal(deck.t3Usage.refreshCalls, 3, "the restarted lifecycle polls again after 60 seconds");
 });
 
+test("a T3 usage snapshot older than five minutes stays expired across stop and start until a fresh poll succeeds", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const deck = createDeck();
+  deck.codex.localHealth = { state: "ready", changedAt: 1 };
+  deck.t3Usage.snapshots = { "t3-opencode": t3UsageSnapshot(monthlyNine) };
+  deck.t3Usage.health = { state: "ready", changedAt: 1 };
+  await startDeck(context, deck);
+
+  const key = fakeKey("t3-usage-retention-restart");
+  deck.controller.registerUsageLimit(key.action, {
+    source: "t3-opencode",
+    mode: "monthly",
+    topWindow: "five-hour",
+    bottomWindow: "monthly",
+    showRemaining: false,
+    overviewLayout: "bars",
+  });
+  await drain();
+  assert.match(key.images.at(-1)!, /data-usage-used="9"/, "initial poll renders fresh limits");
+
+  await deck.controller.stop();
+  context.mock.timers.tick(300_001);
+
+  let resolvePending!: () => void;
+  let restartAttempt = 0;
+  deck.t3Usage.refresh = async () => {
+    deck.t3Usage.refreshCalls++;
+    restartAttempt++;
+    if (restartAttempt === 1) {
+      await new Promise<void>((resolve) => {
+        resolvePending = resolve;
+      });
+      throw new Error("T3 usage poll failed");
+    }
+    deck.t3Usage.snapshots = { "t3-opencode": t3UsageSnapshot(monthlyNine) };
+    deck.t3Usage.health = { state: "ready", changedAt: Date.now() };
+  };
+
+  await deck.controller.start();
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 2, "restart polls immediately after stop");
+  assert.doesNotMatch(
+    key.images.at(-1)!,
+    /data-usage-used=/,
+    "expired snapshot stays hidden while restart poll is pending",
+  );
+  assert.match(key.images.at(-1)!, />—<\/text>/);
+
+  resolvePending();
+  await drain();
+  await deck.controller.toggleTargetHost();
+  assert.doesNotMatch(
+    key.images.at(-1)!,
+    /data-usage-used=/,
+    "expired snapshot stays hidden when the restart poll fails",
+  );
+  assert.match(key.images.at(-1)!, />—<\/text>/);
+
+  context.mock.timers.tick(60_000);
+  await drain();
+  assert.equal(deck.t3Usage.refreshCalls, 3, "the next poll retries after 60 seconds");
+  assert.match(key.images.at(-1)!, /data-usage-used="9"/, "a fresh successful poll restores the limits");
+});
+
 test("T3 usage shows retained windows while degraded and a dash while offline", async () => {
   const deck = createDeck();
   deck.t3Usage.snapshots = { "t3-opencode": t3UsageSnapshot(monthlyNine) };
