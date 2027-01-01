@@ -761,6 +761,7 @@ type CatalogHarness = {
   descriptors: Map<string, unknown>;
   descriptorCalls: string[];
   setKeys: (keys: string[]) => void;
+  setAttention: (key: string, value: unknown) => void;
   setInconsistentSidebar: () => void;
   setSidebarUnavailable: (unavailable: boolean) => void;
   setNamespace: (namespace: Record<string, unknown>) => void;
@@ -887,6 +888,9 @@ function createCatalogHarness(initialKeys: string[], sidebarShape: "legacy" | "s
     descriptors,
     descriptorCalls,
     setKeys,
+    setAttention: (key, value) => {
+      (state.readable.threadAttentionStateByKey as Map<string, unknown>).set(key, value);
+    },
     setInconsistentSidebar: () => {
       state.allSidebar = {
         allSidebarThreadKeys: [...state.allSidebar.allSidebarThreadKeys],
@@ -927,6 +931,108 @@ test("active catalog discovery executes semantic normalization and preserves nat
   );
   assert.equal(result.activeCatalog?.candidates[0]?.status, "awaiting-response");
   assert.equal(result.activeCatalog?.candidates[1]?.status, "working");
+});
+
+test("off-slot attention and approval states map properly and sort ahead of newer idle entries", async () => {
+  const cases = [
+    ["approval", "awaiting-approval"],
+    ["awaiting-approval", "awaiting-approval"],
+    ["awaiting_approval", "awaiting-approval"],
+    ["attention", "attention"],
+  ] as const;
+
+  const localKeys = [...cases.map((_, index) => catalogKey(10 + index)), catalogKey(19)];
+  const localHarness = createCatalogHarness(localKeys);
+  localHarness.setAttention(localKeys[1]!, "idle");
+  for (const [index, [raw]] of cases.entries()) {
+    const key = localKeys[index]!;
+    localHarness.setAttention(key, raw);
+    localHarness.descriptors.set(key, {
+      kind: "local",
+      key,
+      conversation: {
+        id: key.slice(-36),
+        title: `Local ${raw}`,
+        threadRuntimeStatus: { type: index % 2 === 0 ? "active" : "idle" },
+      },
+    });
+  }
+  const localResult = (await localHarness.poll()) as {
+    activeCatalog?: { complete: boolean; candidates: Array<Record<string, unknown>> };
+  };
+  assert.equal(localResult.activeCatalog?.complete, true);
+  assert.deepEqual(
+    Array.from(localResult.activeCatalog?.candidates ?? [], ({ threadKey, status }) => [threadKey, status]),
+    [
+      [localKeys[3], "attention"],
+      [localKeys[2], "awaiting-approval"],
+      [localKeys[1], "awaiting-approval"],
+      [localKeys[0], "awaiting-approval"],
+      [localKeys[4], "idle"],
+    ],
+  );
+
+  const remoteKeys = [...cases.map((_, index) => catalogKey(20 + index)), catalogKey(29)];
+  const remoteHarness = createCatalogHarness(remoteKeys);
+  remoteHarness.setAttention(remoteKeys[1]!, "idle");
+  for (const [index, [raw]] of cases.entries()) {
+    const key = remoteKeys[index]!;
+    remoteHarness.descriptors.set(key, {
+      kind: "remote",
+      key,
+      task: {
+        id: key.slice(-36),
+        title: `Remote ${raw}`,
+        task_status_display: { latest_turn_status_display: { turn_status: raw } },
+      },
+    });
+  }
+  const remoteResult = (await remoteHarness.poll()) as {
+    activeCatalog?: { complete: boolean; candidates: Array<Record<string, unknown>> };
+  };
+  assert.equal(remoteResult.activeCatalog?.complete, true);
+  assert.deepEqual(
+    Array.from(remoteResult.activeCatalog?.candidates ?? [], ({ threadKey, status }) => [threadKey, status]),
+    [
+      [remoteKeys[3], "attention"],
+      [remoteKeys[2], "awaiting-approval"],
+      [remoteKeys[1], "awaiting-approval"],
+      [remoteKeys[0], "awaiting-approval"],
+      [remoteKeys[4], "idle"],
+    ],
+  );
+
+  const nativeKeys = [catalogKey(30), catalogKey(31), catalogKey(32)];
+  const nativeHarness = createCatalogHarness(nativeKeys);
+  nativeHarness.setAttention(nativeKeys[0]!, "approval");
+  nativeHarness.setAttention(nativeKeys[1]!, "idle");
+  (nativeHarness.context.slots as Array<Record<string, unknown>>)[0] = {
+    id: 0,
+    threadKey: nativeKeys[0],
+    title: "Native working",
+    status: "working",
+    selected: false,
+    activityAt: 1_000,
+  };
+  (nativeHarness.context.slots as Array<Record<string, unknown>>)[1] = {
+    id: 1,
+    threadKey: nativeKeys[1],
+    title: "Native attention",
+    status: "attention",
+    selected: false,
+    activityAt: 1_001,
+  };
+  const nativeResult = (await nativeHarness.poll()) as {
+    activeCatalog?: { complete: boolean; candidates: Array<Record<string, unknown>> };
+  };
+  assert.deepEqual(
+    Array.from(nativeResult.activeCatalog?.candidates ?? [], ({ threadKey, status }) => [threadKey, status]),
+    [
+      [nativeKeys[1], "attention"],
+      [nativeKeys[0], "working"],
+      [nativeKeys[2], "idle"],
+    ],
+  );
 });
 
 test("split sidebar state keeps working chats beyond the six native slots with trusted identities", async () => {

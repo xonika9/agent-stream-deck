@@ -169,6 +169,8 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
               : typeof value?.state === 'string' ? value.state : 'idle';
           const mapStatus = (value) => {
             const state = stateName(value).toLowerCase();
+            if (state === 'attention') return 'attention';
+            if (['approval', 'awaiting-approval', 'awaiting_approval'].includes(state)) return 'awaiting-approval';
             if (['waiting', 'needs-input', 'needs_input', 'awaiting-response', 'awaiting_response'].includes(state)) {
               return 'awaiting-response';
             }
@@ -227,7 +229,7 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
             }
             const native = nativeByKey.get(key);
             const mappedAttention = mapStatus(attentionName);
-            const explicitAttention = ['awaiting-response', 'unread', 'error'].includes(mappedAttention)
+            const explicitAttention = ['attention', 'awaiting-approval', 'awaiting-response', 'unread', 'error'].includes(mappedAttention)
               ? mappedAttention
               : undefined;
             const status = native?.status ?? explicitAttention ?? descriptorStatus ?? mappedAttention;
@@ -242,7 +244,7 @@ export function buildActiveCatalogDiscoveryExpression(moduleLoaderExpression = "
               ...(native ? { nativeSlot: native.id } : {})
             });
           }
-          const knownNonIdle = new Set(['awaiting-response', 'unread', 'working', 'error', 'approval', 'awaiting-approval']);
+          const knownNonIdle = new Set(['attention', 'approval', 'awaiting-approval', 'awaiting-response', 'unread', 'working', 'error']);
           candidates.sort((left, right) =>
             Number(knownNonIdle.has(right.status)) - Number(knownNonIdle.has(left.status)) ||
             (right.activityAt ?? 0) - (left.activityAt ?? 0) ||
