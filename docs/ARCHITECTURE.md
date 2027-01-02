@@ -12,7 +12,8 @@ Only shared state paths, local host identity, the shared bounded regular-file
 reader (`src/runtime/file-read.ts`), and the shared bounded HTTP body reader
 (`src/runtime/http.ts`) remain under `src/runtime`.
 The launcher imports the SDK-free Codex entry. Its Windows runtime bundles
-internal code while retaining the explicitly allowlisted `ws` dependency.
+internal code and `ws` into a single autonomous module (`runtime-override.mjs`)
+with no packaged `node_modules` directory.
 
 ### Launcher
 

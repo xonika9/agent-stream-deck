@@ -183,6 +183,23 @@ function processRows(): ReturnType<typeof parseProcessRows> {
   return rows;
 }
 
+function processRowByPid(pid: number): ProcessRow | null {
+  const result = spawnSync("/bin/ps", ["-p", String(pid), "-o", "pid=,ppid=,lstart=,command="], {
+    encoding: "utf8",
+    timeout: PROCESS_LISTING_TIMEOUT_MS,
+    env: { ...process.env, LC_ALL: "C" },
+  });
+  if (result.error != null) throw result.error;
+  if (result.status !== 0) {
+    // On macOS, `/bin/ps -p <pid>` exits 1 with empty stderr when the process no longer exists.
+    if (result.status === 1 && !(result.stderr || "").trim()) return null;
+    const detail = (result.stderr || result.stdout || `/bin/ps exited ${result.status}`).trim();
+    throw new Error(detail);
+  }
+  if (typeof result.stdout !== "string") throw new Error("/bin/ps produced no output.");
+  return parseProcessRows(result.stdout.trim()).find((row) => row.pid === pid) ?? null;
+}
+
 function appPathFromExecutable(command: string): string | null {
   const match = command.match(/^(.+?\.app)\/Contents\/MacOS\/[^/]+(?:\s|$)/);
   return match?.[1] ?? null;
@@ -247,7 +264,7 @@ async function standardAppCandidates(): Promise<string[]> {
 
 type ProcessRow = ReturnType<typeof parseProcessRows>[number];
 
-async function discoverCodexInstallationWithProcesses(): Promise<{
+async function discoverCodexInstallationWithProcesses(existingRows?: ProcessRow[]): Promise<{
   installation: CodexInstallation;
   rows: ProcessRow[];
 }> {
@@ -256,7 +273,7 @@ async function discoverCodexInstallationWithProcesses(): Promise<{
   if (process.env.CODEX_DECK_APP_PATH) candidates.push(resolve(process.env.CODEX_DECK_APP_PATH));
 
   // One process snapshot supplies both candidate discovery and running priority for this iteration.
-  const rows = processRows();
+  const rows = existingRows ?? processRows();
   for (const row of rows) {
     if (row.ppid !== 1) continue;
     const appPath = appPathFromExecutable(row.command);
@@ -707,6 +724,69 @@ async function continueRelaunch(pending: PendingRelaunch): Promise<PendingRelaun
   }
 }
 
+type WatcherObservationCache = {
+  installation: CodexInstallation | null;
+  main: MainProcess | null;
+};
+
+// Reuse the discovered bundle across steady ticks so the 1 s loop avoids repeating
+// Spotlight queries and Applications scans until the running process generation changes.
+async function observeWatcherTarget(
+  cache: WatcherObservationCache,
+): Promise<{ installation: CodexInstallation; main: MainProcess | null }> {
+  if (cache.installation && cache.main) {
+    const row = processRowByPid(cache.main.pid);
+    if (row && row.ppid === 1 && row.startedAt === cache.main.startedAt && row.command === cache.main.command) {
+      return { installation: cache.installation, main: cache.main };
+    }
+    cache.installation = null;
+    cache.main = null;
+  }
+
+  if (cache.installation) {
+    const rows = processRows();
+    const cachedMain = findMainProcess(cache.installation, rows);
+    if (cachedMain) {
+      const fresh = await installationFromApp(cache.installation.appPath);
+      const freshMain = fresh ? findMainProcess(fresh, rows) : null;
+      if (fresh && freshMain) {
+        cache.installation = fresh;
+        cache.main = freshMain;
+        return { installation: fresh, main: freshMain };
+      }
+      cache.installation = null;
+      cache.main = null;
+      const discovered = await discoverCodexInstallationWithProcesses(rows);
+      const main = findMainProcess(discovered.installation, discovered.rows);
+      cache.installation = discovered.installation;
+      cache.main = main;
+      return { installation: discovered.installation, main };
+    }
+
+    const seenApps = new Set<string>([cache.installation.appPath]);
+    for (const row of rows) {
+      if (row.ppid !== 1) continue;
+      const appPath = appPathFromExecutable(row.command);
+      if (!appPath || seenApps.has(appPath)) continue;
+      seenApps.add(appPath);
+      const candidate = await installationFromApp(appPath);
+      const candidateMain = candidate ? findMainProcess(candidate, rows) : null;
+      if (candidate && candidateMain) {
+        cache.installation = candidate;
+        cache.main = candidateMain;
+        return { installation: candidate, main: candidateMain };
+      }
+    }
+    return { installation: cache.installation, main: null };
+  }
+
+  const discovered = await discoverCodexInstallationWithProcesses();
+  const main = findMainProcess(discovered.installation, discovered.rows);
+  cache.installation = discovered.installation;
+  cache.main = main;
+  return { installation: discovered.installation, main };
+}
+
 async function runWatcher(): Promise<number> {
   const release = await acquirePidLock();
   if (!release) {
@@ -737,11 +817,11 @@ async function runWatcher(): Promise<number> {
   let lastWrittenPolicyJson = "";
   let enabledSignature = "";
   let pendingRelaunch = null as PendingRelaunch | null;
+  const observationCache: WatcherObservationCache = { installation: null, main: null };
   try {
     while (true) {
       try {
-        const { installation, rows } = await discoverCodexInstallationWithProcesses();
-        const main = findMainProcess(installation, rows);
+        const { installation, main } = await observeWatcherTarget(observationCache);
         // The process that got SIGTERM may outlive the wait for its exit; only another one ends the restart.
         if (main && main.generation !== pendingRelaunch?.generation) pendingRelaunch = null;
         const port = await healthyDebugPort(main);
@@ -775,6 +855,8 @@ async function runWatcher(): Promise<number> {
               attempts: 0,
               deadline: Date.now() + RELAUNCH_WINDOW_MS,
             };
+            observationCache.installation = null;
+            observationCache.main = null;
             await terminateCodex(main, () => {
               pendingRelaunch = nextRelaunch;
             });

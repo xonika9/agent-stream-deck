@@ -23,12 +23,8 @@ export function buildOptions(target, release = false) {
     minify: false,
     ...(release && target === "plugin" ? { minifyWhitespace: true, minifySyntax: true, minifyIdentifiers: false } : {}),
     ...(target === "plugin" ? { sourcemap: true, sourcesContent: !release, plugins: [elgatoUtilsOptionSchemas] } : {}),
-    ...(target === "windows"
-      ? { external: ["ws"] }
-      : {
-          banner: {
-            js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
-          },
-        }),
+    banner: {
+      js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
+    },
   };
 }

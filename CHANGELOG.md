@@ -2,6 +2,20 @@
 
 Versions through `0.7.0.2` below are the historical upstream releases by Dazer. Starting with `1.0.0`, releases belong to the xonika9 fork and use its own plugin identity. Releases after `2.2.2` use calendar versions `YY.M.D.N` (UTC date, daily release number).
 
+## 27.1.2.2 - 2027-01-02
+
+### Highlights
+
+- **Lighter macOS watcher steady-state polling:** the macOS background watcher (`launcher/macos/agent-deck-macos.ts`) now separates full app discovery from live bridge checks by caching the verified `Codex.app` bundle until the tracked main process generation changes. While Codex stays open with a healthy bridge, steady 1-second ticks probe only the tracked PID (`/bin/ps -p`) and loopback debug endpoint without running `/usr/bin/mdfind`, scanning `/Applications`, or listing all system processes (cutting steady-state tick time from ~58 ms to ~3.4 ms in isolated local benchmarks; and from ~55 ms to ~23 ms while Codex is closed). Process exits, generation changes, `Info.plist` changes, and recovery restarts invalidate the cache and re-verify the OpenAI code signature (`2DC432GLL2`) before adopting or launching a bundle.
+- **Self-contained Windows launcher runtime without `node_modules/ws`:** the Windows launcher build now bundles `ws` directly into `runtime-override.mjs` (matching the macOS launcher and Stream Deck plugin), removing the packaged `node_modules/ws` directory from `agent-deck-launcher-windows-v27.1.2.2.zip`. Running `Start-AgentDeck.ps1 -InstallStartup` on an existing Windows installation automatically cleans up the retired `node_modules\ws` folder (and empty `node_modules`) after preflighting the standalone runtime.
+
+### Compatibility
+
+- Reinstall the macOS launcher (`start-agent-deck.sh install` from the new macOS archive) to pick up the lighter cached watcher loop.
+- Reinstall the Windows watcher (`Start-AgentDeck.ps1 -InstallStartup` from the new Windows archive) to switch to the standalone `runtime-override.mjs` and remove the retired `node_modules\ws` directory; Node.js 24 or newer is still required on Windows.
+- Profiles, saved settings, existing Codex / OpenCode / T3 Code connections, and plugin/action UUIDs (including legacy `rate-limit-reset`) are unchanged.
+- Automated checks (clean `npm ci`, lint, boundaries, typecheck, version check, unit/integration suite with two Windows-only skips, plugin validation, packaging, ZIP integrity tests, `SHA256SUMS.txt` verification, and release audit) passed on macOS in an isolated copy. Live Stream Deck app, installed macOS `LaunchAgent` restart, physical Stream Deck hardware, native Windows execution, and live remote SSH hosts were not tested for this release.
+
 ## 27.1.2.1 - 2027-01-02
 
 ### Highlights

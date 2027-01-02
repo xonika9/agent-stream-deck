@@ -1607,3 +1607,50 @@ ESM-сборки `esbuild` (`bundle: true`, `platform: node`, `format: esm`,
 `codex-local-state`, `micro-bridge`, `source-isolation`, `opencode-collector`,
 `t3code-usage` — 143/143; `npm run check:boundaries` и `npm run check` прошли.
 
+## 2027-01-02 — кэширование пути бандла в цикле наблюдателя macOS и встраивание `ws` в Windows-лаунчер
+
+База: `9b6f581`. В `launcher/macos/agent-deck-macos.ts` цикл `runWatcher` отделён
+от полного ежесекундного переобнаружения через `observeWatcherTarget` и точечный
+`processRowByPid`:
+- пока активен тот же главный процесс Codex (`pid`, `ppid === 1`, `startedAt`,
+  `command`), такт `POLL_MS = 1000` проверяет только этот PID (`/bin/ps -p`) и
+  живой loopback-мост без запуска `/usr/bin/mdfind`, сканирования
+  `/Applications` и полного `/bin/ps -axo`;
+- когда Codex закрыт, такт берёт один снимок `/bin/ps -axo` без `mdfind` и
+  сканирования каталогов приложений; при запуске Codex из кэшированного или
+  нового пути проверяет `Info.plist` и подпись `codesign` (`2DC432GLL2`);
+- при выходе процесса, смене поколения или перед перезапуском восстановления
+  кэш сбрасывается; полная проверка `codesign --verify --strict` перед запуском
+  в `launchCodex` и правила `watcher-policy.ts` сохранены без изменений.
+
+Параллельно в `scripts/build-options.mjs`, `scripts/build-launcher.mjs` и
+`launcher/Start-AgentDeck.ps1` библиотека `ws` вшита в автономный
+`runtime-override.mjs` для Windows (как уже делалось на macOS), папка
+`node_modules/ws` убрана из поставки Windows-лаунчера и очищается при обновлении
+установленного наблюдателя.
+
+Условия `measured`: macOS arm64, Node `24.16.0`, одинаковые сборки `esbuild`
+(`bundle: true`, `platform: node`, `format: esm`, `target: node24`) базы
+`9b6f581` и изменённого дерева. Изолированный наблюдатель `watch` в системном
+временном каталоге против локальной HTTP/WebSocket-заглушки loopback и фикстуры
+`Codex.app`; выполнялись реальные `/bin/ps`, `/usr/bin/mdfind`, `/usr/bin/plutil`
+и `readdir("/Applications")` (запуски, сигналы и сеть вне заглушки запрещены;
+строки хостовых `Codex.app`/`ChatGPT.app` отфильтрованы). Три исходных прогона
+до правок, затем пять чередующихся пар (1 холодный + 10 установившихся тактов на
+прогон) в режимах запущенного и закрытого Codex.
+
+| Режим и метрика | До (медиана 5 пар) | После (медиана 5 пар) | Изменение |
+|---|---:|---:|---:|
+| Запущенный Codex: установившийся такт, мс | 57,95 (55,87–60,35) | 3,35 (3,30–3,69) | −94,22% |
+| Запущенный Codex: сумма 10 тактов, мс | 590,76 | 35,31 | −94,02% |
+| Запущенный Codex: `/bin/ps -axo` / `-p` / `mdfind` / `readdir` на такт | 1 / 0 / 1 / 2 | 0 / 1 / 0 / 0 | −100% `mdfind`/`readdir`/`ps -axo` |
+| Запущенный Codex: холодный первый такт, мс | 292,96 | 295,43 | +0,84% (шум) |
+| Закрытый Codex: установившийся такт, мс | 54,93 (53,03–56,76) | 22,81 (22,55–26,24) | −58,47% |
+| Закрытый Codex: сумма 10 тактов, мс | 551,17 | 230,97 | −58,09% |
+| Закрытый Codex: `/bin/ps -axo` / `mdfind` / `readdir` на такт | 1 / 1 / 2 | 1 / 0 / 0 | −100% `mdfind`/`readdir` |
+
+Каждый изменённый прогон быстрее каждого исходного в обоих режимах; порог 10%
+пройден с запасом. Живое приложение Stream Deck, Windows PowerShell
+(`test/windows-update-fixture.ps1`), Fedora SSH и физическое устройство —
+`NOT_PROVEN`. Временный каталог измерений удалён.
+

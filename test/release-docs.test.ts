@@ -366,8 +366,6 @@ test("both launcher packages resolve T3 compatibility links from shipped guides 
     for (const name of ["docs", "launcher", "README.md", "README.ru.md", "LICENSE", "SECURITY.md", "CONTRIBUTING.md"]) {
       await cp(new URL(`../${name}`, import.meta.url), join(root, name), { recursive: true });
     }
-    await mkdir(join(root, "node_modules"));
-    await cp(new URL("../node_modules/ws", import.meta.url), join(root, "node_modules/ws"), { recursive: true });
     // Public docs packaging is the boundary here; unrelated runtime bundles use empty entries.
     await writeFile(join(root, "launcher/runtime-override.ts"), "export {};\n");
     await writeFile(join(root, "launcher/macos/agent-deck-macos.ts"), "export {};\n");

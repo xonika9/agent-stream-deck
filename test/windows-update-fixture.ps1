@@ -36,12 +36,10 @@ try {
   foreach ($name in @('Start-AgentDeck.ps1', 'Watch-AgentDeck.ps1')) { Copy-Item (Join-Path $Repository "launcher/$name") (Join-Path $source $name) }
   $fallback = Join-Path $fixture 'release/agent-deck-launcher'
   New-Item -ItemType Directory -Path $fallback -Force | Out-Null
-  # Exercise the actual autonomous CLI bundle, including its entry-point guard.
+  # Exercise the actual autonomous CLI bundle, including its entry-point guard, with ws bundled in.
   # Single-quoted JS literals: Windows PowerShell strips embedded double quotes from native arguments.
-  & node --input-type=module -e 'import { build } from ''esbuild''; await build({entryPoints:[process.argv[1]],outfile:process.argv[2],bundle:true,external:[''ws''],platform:''node'',format:''esm'',target:''node24''});' (Join-Path $Repository 'launcher/runtime-override.ts') (Join-Path $fallback 'runtime-override.mjs')
+  & node --input-type=module -e 'import { build } from ''esbuild''; import { pathToFileURL } from ''node:url''; const { buildOptions } = await import(pathToFileURL(process.argv[3]).href); await build({ ...buildOptions(''windows'', true), entryPoints:[process.argv[1]], outfile:process.argv[2] });' (Join-Path $Repository 'launcher/runtime-override.ts') (Join-Path $fallback 'runtime-override.mjs') (Join-Path $Repository 'scripts/build-options.mjs')
   if ($LASTEXITCODE -ne 0) { throw 'Fixture runtime build failed' }
-  New-Item -ItemType Directory -Path (Join-Path $fixture 'node_modules') | Out-Null
-  Copy-Item (Join-Path $Repository 'node_modules/ws') (Join-Path $fixture 'node_modules/ws') -Recurse
   $originalScriptRoot = $PSScriptRoot
   $originalSystemRoot = $env:SystemRoot
   if ($IsWindows -eq $false) {
@@ -57,12 +55,13 @@ try {
     # intrinsic path to the fixture, retaining the executed function body.
     Invoke-Expression ($bundleFunction.Extent.Text.Replace('$PSScriptRoot', ("'" + $source.Replace("'", "''") + "'")))
     $prepared = Get-WatcherBundle
-    if (-not (Test-Path (Join-Path $prepared.SourceRoot 'node_modules/ws/lib/websocket.js'))) { throw 'Split fallback bundle was not assembled' }
+    if (-not (Test-Path (Join-Path $prepared.SourceRoot 'runtime-override.mjs'))) { throw 'Autonomous runtime bundle was not staged' }
+    if (Test-Path (Join-Path $prepared.SourceRoot 'node_modules')) { throw 'Staged launcher bundle must not include node_modules' }
     Remove-Item -LiteralPath $prepared.SourceRoot -Recurse -Force
-    Remove-Item -LiteralPath (Join-Path $fixture 'node_modules/ws/lib/websocket.js') -Force
+    [IO.File]::WriteAllText((Join-Path $fallback 'runtime-override.mjs'), 'throw new Error("broken runtime");')
     $failed = $false
     try { Get-WatcherBundle | Out-Null } catch { $failed = $_.Exception.Message -match 'runtime cannot load' }
-    if (-not $failed) { throw 'Broken autonomous dependency must fail before watcher stop' }
+    if (-not $failed) { throw 'Broken autonomous runtime must fail before watcher stop' }
   } finally { $PSScriptRoot = $originalScriptRoot; $env:SystemRoot = $originalSystemRoot }
   # Execute the actual readiness consumer against the OS process boundary.
   $readyPath = Join-Path $state 'watcher-ready.json'
@@ -128,9 +127,12 @@ try {
   if ((Get-Content -LiteralPath (Join-Path $agentState 'relay-client.json') -Raw) -cne $privateConfig) { throw 'Newer data was overwritten' }
   if ((Get-StateRoot) -ne $agentState) { throw 'The new root must win when both exist' }
   foreach ($name in @('Configure-CodexDeckRelay.ps1', 'Configure-CodexDeckMobile.ps1', 'mobile-pairing.mjs', 'Start-CodexDeck.ps1', 'Watch-CodexDeck.ps1', 'retained.txt')) { [IO.File]::WriteAllText((Join-Path $fixture $name), 'fixture') }
+  New-Item -ItemType Directory -Path (Join-Path $fixture 'node_modules\ws\lib') -Force | Out-Null
+  [IO.File]::WriteAllText((Join-Path $fixture 'node_modules\ws\lib\websocket.js'), 'legacy')
   Install-WatcherBundle ([pscustomobject]@{ SourceRoot = $fixture }) $fixture | Out-Null
   if (Test-Path (Join-Path $fixture 'Configure-CodexDeckRelay.ps1')) { throw 'Same-root update retained retired script' }
   if (Test-Path (Join-Path $fixture 'Watch-CodexDeck.ps1')) { throw 'Same-root update retained the pre-rename watcher' }
+  if (Test-Path (Join-Path $fixture 'node_modules')) { throw 'Same-root update retained legacy node_modules/ws' }
   if (-not (Test-Path (Join-Path $fixture 'retained.txt'))) { throw 'Unrelated file deleted' }
   Write-Host 'Windows update ownership, state-root migration, and same-root cleanup fixture passed.'
 } finally {

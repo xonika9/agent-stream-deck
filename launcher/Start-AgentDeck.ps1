@@ -90,21 +90,17 @@ function Get-WatcherBundle {
   if (-not (Test-Path -LiteralPath $runtimeSource)) {
     $runtimeSource = Join-Path $sourceRoot '..\release\agent-deck-launcher\runtime-override.mjs'
   }
-  $wsSource = Join-Path $sourceRoot 'node_modules\ws'
-  if (-not (Test-Path -LiteralPath $wsSource)) { $wsSource = Join-Path $sourceRoot '..\node_modules\ws' }
   foreach ($required in @(
     (Join-Path $sourceRoot 'Start-AgentDeck.ps1'),
     (Join-Path $sourceRoot 'Watch-AgentDeck.ps1'),
-    $runtimeSource,
-    (Join-Path $wsSource 'package.json'),
-    (Join-Path $wsSource 'wrapper.mjs')
+    $runtimeSource
   )) {
     if (-not (Test-Path -LiteralPath $required)) { throw "Required launcher component not found: $required" }
   }
   $node = Get-Command node -ErrorAction Stop
   $major = [int]((& $node.Source --version).TrimStart('v').Split('.')[0])
   if ($major -lt 24) { throw 'Node.js 24 or newer is required; the installed watcher was not stopped.' }
-  $bundle = [pscustomobject]@{ SourceRoot = $sourceRoot; Runtime = $runtimeSource; Ws = $wsSource }
+  $bundle = [pscustomobject]@{ SourceRoot = $sourceRoot; Runtime = $runtimeSource }
   $preflightRoot = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
   try {
     Install-WatcherBundle $bundle $preflightRoot | Out-Null
@@ -117,7 +113,6 @@ function Get-WatcherBundle {
     [pscustomobject]@{
       SourceRoot = $preflightRoot
       Runtime = Join-Path $preflightRoot 'runtime-override.mjs'
-      Ws = Join-Path $preflightRoot 'node_modules\ws'
     }
   } catch {
     Remove-Item -LiteralPath $preflightRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -130,6 +125,12 @@ function Remove-RetiredBundleFiles([string]$Root) {
     $path = Join-Path $Root $obsolete
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
   }
+  $legacyWs = Join-Path $Root 'node_modules\ws'
+  if (Test-Path -LiteralPath $legacyWs) { Remove-Item -LiteralPath $legacyWs -Recurse -Force -ErrorAction Stop }
+  $legacyNodeModules = Join-Path $Root 'node_modules'
+  if ((Test-Path -LiteralPath $legacyNodeModules -PathType Container) -and @(Get-ChildItem -LiteralPath $legacyNodeModules -Force).Count -eq 0) {
+    Remove-Item -LiteralPath $legacyNodeModules -Force -ErrorAction Stop
+  }
 }
 
 function Install-WatcherBundle($Bundle, [string]$Destination = (Get-InstalledLauncherRoot)) {
@@ -137,15 +138,12 @@ function Install-WatcherBundle($Bundle, [string]$Destination = (Get-InstalledLau
     Remove-RetiredBundleFiles $Destination
     return $Destination
   }
-  New-Item -ItemType Directory -Force -Path (Join-Path $Destination 'node_modules') | Out-Null
+  New-Item -ItemType Directory -Force -Path $Destination | Out-Null
   foreach ($filename in @('Start-AgentDeck.ps1', 'Watch-AgentDeck.ps1', 'README.txt')) {
     $source = Join-Path $Bundle.SourceRoot $filename
     if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $Destination $filename) -Force }
   }
   Copy-Item -LiteralPath $Bundle.Runtime -Destination (Join-Path $Destination 'runtime-override.mjs') -Force
-  $wsDestination = Join-Path $Destination 'node_modules\ws'
-  Remove-Item -LiteralPath $wsDestination -Recurse -Force -ErrorAction SilentlyContinue
-  Copy-Item -LiteralPath $Bundle.Ws -Destination $wsDestination -Recurse -Force
   Remove-RetiredBundleFiles $Destination
   return $Destination
 }

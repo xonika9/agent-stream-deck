@@ -3121,3 +3121,256 @@ setInterval(() => {}, 10_000);
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("macOS watcher caches bundle discovery across steady ticks and re-verifies on generation change", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-cache-")));
+  const httpServer = createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    if (request.url === "/json/version") {
+      response.end("{}");
+      return;
+    }
+    if (request.url === "/json/list") {
+      response.end(
+        JSON.stringify([
+          {
+            type: "page",
+            url: "app://-/index.html",
+            webSocketDebuggerUrl: `ws://127.0.0.1:${wsPort}/devtools/page/1`,
+          },
+        ]),
+      );
+      return;
+    }
+    response.statusCode = 404;
+    response.end();
+  });
+  const wss = new WebSocketServer({ server: httpServer });
+  wss.on("connection", (socket) => {
+    let evaluations = 0;
+    socket.on("message", (raw) => {
+      const { id } = JSON.parse(String(raw)) as { id: number };
+      evaluations++;
+      const value = evaluations === 2 ? { slots: [{}, {}, {}, {}, {}, {}] } : { ready: true };
+      socket.send(JSON.stringify({ id, result: { result: { value } } }));
+    });
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const wsPort = (httpServer.address() as AddressInfo).port;
+
+  try {
+    const makeApp = async (name: string, version: string, forged = false) => {
+      const appPath = join(root, name);
+      await mkdir(join(appPath, "Contents", "MacOS"), { recursive: true });
+      await writeFile(
+        join(appPath, "Contents", "Info.plist"),
+        JSON.stringify({
+          CFBundleIdentifier: "com.openai.codex",
+          CFBundleExecutable: "Codex",
+          CFBundleShortVersionString: version,
+          CFBundleVersion: "100",
+        }),
+      );
+      await writeFile(join(appPath, "Contents", "MacOS", "Codex"), "fixture executable");
+      if (forged) await writeFile(join(appPath, "forged"), "unsigned");
+      return appPath;
+    };
+
+    const app1 = await makeApp("Codex.app", "26.1.0");
+    const forgedApp = await makeApp("ForgedCodex.app", "26.2.0", true);
+    const app2 = await makeApp("CodexNew.app", "26.3.0");
+    const runtime = join(root, "runtime.mjs");
+    await writeMacosRuntime(runtime);
+
+    const home = join(root, "home");
+    const stateRoot = join(home, "Library/Application Support/AgentDeck");
+    await mkdir(stateRoot, { recursive: true });
+    const summaryPath = join(root, "summary.json");
+    const mockPath = join(root, "mock.mjs");
+
+    await writeFile(
+      mockPath,
+      `
+      import cp from "node:child_process";
+      import fs from "node:fs";
+      import fsp from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+
+      const app1 = ${JSON.stringify(app1)};
+      const forgedApp = ${JSON.stringify(forgedApp)};
+      const app2 = ${JSON.stringify(app2)};
+      const wsPort = ${wsPort};
+      const summaryPath = ${JSON.stringify(summaryPath)};
+
+      const origReaddir = fsp.readdir;
+      const origRename = fsp.rename;
+      const origSetTimeout = globalThis.setTimeout;
+
+      let tick = 0;
+      const counts = {
+        psAll: 0,
+        psPid: 0,
+        mdfind: 0,
+        readdirApps: 0,
+        codesign: [],
+        watcherStateWrites: 0,
+        bridgeWrites: 0,
+      };
+      const checkpoints = {};
+
+      fsp.readdir = (path, ...args) => {
+        if (path === "/Applications" || String(path).endsWith("/Applications")) {
+          counts.readdirApps++;
+          return Promise.resolve([]);
+        }
+        return origReaddir(path, ...args);
+      };
+      fsp.rename = async (from, to) => {
+        if (String(to).endsWith("/watcher-state.json")) counts.watcherStateWrites++;
+        if (String(to).endsWith("/codex-micro-bridge.json")) counts.bridgeWrites++;
+        return origRename(from, to);
+      };
+
+      const currentProcess = () => {
+        if (tick <= 3) return { pid: 4242, app: app1 };
+        if (tick <= 6) return null;
+        if (tick === 7) return { pid: 4848, app: forgedApp };
+        return { pid: 5353, app: app2 };
+      };
+
+      const processLine = (entry) =>
+        entry.pid +
+        " 1 Tue Oct 13 10:00:00 2026 " +
+        entry.app +
+        "/Contents/MacOS/Codex --remote-debugging-address=127.0.0.1 --remote-debugging-port=" +
+        wsPort;
+
+      cp.spawn = () => { throw new Error("Unexpected spawn"); };
+      cp.spawnSync = (command, args = []) => {
+        if (command === "/bin/ps") {
+          const active = currentProcess();
+          if (args[0] === "-p") {
+            counts.psPid++;
+            if (active && String(active.pid) === args[1]) {
+              return { status: 0, stdout: processLine(active) + "\\n", stderr: "" };
+            }
+            return { status: 1, stdout: "", stderr: "" };
+          }
+          counts.psAll++;
+          const extra = active ? processLine(active) + "\\n" : "";
+          return { status: 0, stdout: "1 0 Tue Oct 13 10:00:00 2026 /sbin/launchd\\n" + extra, stderr: "" };
+        }
+        if (command === "/usr/bin/mdfind") {
+          counts.mdfind++;
+          return { status: 0, stdout: app1 + "\\n", stderr: "" };
+        }
+        if (command === "/usr/bin/codesign") {
+          counts.codesign.push(args[4]);
+          ${codesignMock}
+        }
+        if (command === "/usr/bin/plutil") {
+          return { status: 0, stdout: JSON.parse(fs.readFileSync(args[5], "utf8"))[args[1]], stderr: "" };
+        }
+        if (command === "/usr/sbin/scutil") return { status: 0, stdout: "CacheMac\\n", stderr: "" };
+        throw new Error("Unexpected command: " + command);
+      };
+
+      globalThis.setTimeout = (cb, delay, ...rest) => {
+        if (delay === 1000) {
+          checkpoints["tick" + tick] = {
+            ...counts,
+            codesign: [...counts.codesign],
+          };
+          tick++;
+          if (tick > 9) {
+            fs.writeFileSync(summaryPath, JSON.stringify({ checkpoints }));
+            process.exit(0);
+          }
+          return origSetTimeout(() => cb(...rest), 0);
+        }
+        return origSetTimeout(cb, delay, ...rest);
+      };
+      syncBuiltinESMExports();
+      `,
+    );
+
+    const result = await runNodeAsync(["--import", mockPath, runtime, "watch"], {
+      env: { ...process.env, HOME: home, CODEX_DECK_APP_PATH: "" },
+      timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+
+    const { checkpoints } = JSON.parse(await readFile(summaryPath, "utf8")) as {
+      checkpoints: Record<
+        string,
+        {
+          psAll: number;
+          psPid: number;
+          mdfind: number;
+          readdirApps: number;
+          codesign: string[];
+          watcherStateWrites: number;
+          bridgeWrites: number;
+        }
+      >;
+    };
+
+    // Ticks 1..3 keep the same running process generation: no mdfind, no Applications scan, no full ps, no rewrites.
+    assert.equal(checkpoints.tick0!.mdfind, 1);
+    assert.equal(checkpoints.tick3!.mdfind, 1, "steady running ticks must not repeat mdfind");
+    assert.equal(checkpoints.tick3!.psAll, 1, "steady running ticks must not repeat full ps");
+    assert.equal(checkpoints.tick3!.psPid, 3, "steady running ticks must probe only the tracked PID");
+    assert.equal(
+      checkpoints.tick3!.readdirApps,
+      checkpoints.tick0!.readdirApps,
+      "steady running ticks must not re-scan Applications directories",
+    );
+    assert.equal(
+      checkpoints.tick3!.watcherStateWrites,
+      checkpoints.tick0!.watcherStateWrites,
+      "steady running ticks must not rewrite unchanged watcher-state.json",
+    );
+    assert.equal(
+      checkpoints.tick3!.bridgeWrites,
+      checkpoints.tick0!.bridgeWrites,
+      "steady running ticks must not rewrite unchanged codex-micro-bridge.json",
+    );
+
+    // Tick 4 detects process exit via cache miss; ticks 5..6 stay closed without repeating mdfind or Applications scans.
+    assert.equal(checkpoints.tick4!.mdfind, 2, "process exit invalidates the cache and rediscovers once");
+    assert.equal(checkpoints.tick6!.mdfind, 2, "steady closed ticks must not repeat mdfind");
+    assert.equal(
+      checkpoints.tick6!.readdirApps,
+      checkpoints.tick4!.readdirApps,
+      "steady closed ticks must not re-scan Applications directories",
+    );
+
+    // Tick 7 rejects the forged replacement bundle after codesign verification.
+    assert.ok(checkpoints.tick7!.codesign.includes(forgedApp), "forged running replacement must be signature-checked");
+    assert.equal(
+      checkpoints.tick7!.bridgeWrites,
+      checkpoints.tick0!.bridgeWrites,
+      "forged replacement bundle must never be adopted into bridge state",
+    );
+
+    // Tick 8 adopts the signed replacement bundle immediately and tick 9 stays cached on PID 5353.
+    assert.ok(checkpoints.tick8!.codesign.includes(app2), "signed replacement bundle must be signature-checked");
+    assert.ok(checkpoints.tick8!.bridgeWrites > checkpoints.tick7!.bridgeWrites, "signed replacement updates bridge");
+    assert.equal(checkpoints.tick9!.mdfind, checkpoints.tick8!.mdfind, "replacement stays cached across steady ticks");
+    assert.equal(checkpoints.tick9!.psPid, checkpoints.tick8!.psPid + 1);
+
+    const bridge = JSON.parse(await readFile(join(stateRoot, "codex-micro-bridge.json"), "utf8")) as {
+      codexVersion: string;
+      port: number;
+    };
+    assert.equal(bridge.codexVersion, "26.3.0");
+    assert.equal(bridge.port, wsPort);
+  } finally {
+    for (const socket of wss.clients) socket.terminate();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});

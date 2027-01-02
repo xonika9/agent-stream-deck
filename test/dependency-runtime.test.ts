@@ -6,7 +6,7 @@ import { build, type Plugin } from "esbuild";
 import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { SourceMap } from "node:module";
+import { isBuiltin, SourceMap } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -31,9 +31,6 @@ let bundledVerifyMicroRuntime: typeof verifyMicroRuntime;
 let bundledApplyRuntimeOverride: typeof applyRuntimeOverride;
 before(async () => {
   launcherDirectory = await mkdtemp(join(tmpdir(), "codex-launcher-bundle-"));
-  await cp(fileURLToPath(new URL("../node_modules/ws", import.meta.url)), join(launcherDirectory, "node_modules/ws"), {
-    recursive: true,
-  });
   const outfile = join(launcherDirectory, "runtime.mjs");
   const result = await build({
     ...buildOptions("windows", true),
@@ -46,10 +43,16 @@ before(async () => {
     metafile: true,
   });
   assert.ok(
-    Object.values(result.metafile!.outputs).some((output) =>
-      output.imports.some((dependency) => dependency.path === "ws" && dependency.external),
+    Object.values(result.metafile!.outputs).every((output) =>
+      output.imports.every(
+        (dependency) =>
+          !dependency.external ||
+          isBuiltin(dependency.path) ||
+          dependency.path === "bufferutil" ||
+          dependency.path === "utf-8-validate",
+      ),
     ),
-    "ws must stay external",
+    "Windows launcher runtime must bundle ws without external package dependencies",
   );
   ({ applyRuntimeOverride: bundledApplyRuntimeOverride, verifyMicroRuntime: bundledVerifyMicroRuntime } = await import(
     pathToFileURL(outfile).href

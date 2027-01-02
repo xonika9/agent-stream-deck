@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 import { execFile } from "node:child_process";
-import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -234,15 +234,12 @@ test("Windows CDP health checks require a loopback-bound debug address", async (
   }
 });
 
-test("launcher build packages ws from an allowlist, normalizes macOS scripts to LF, and links the public JPEG", async () => {
+test("launcher build bundles Windows runtime without node_modules/ws, normalizes macOS scripts to LF, and links the public JPEG", async () => {
   const root = await mkdtemp(join(tmpdir(), "codex-launcher-docs-"));
   try {
     for (const name of ["docs", "launcher", "README.md", "README.ru.md", "LICENSE", "SECURITY.md", "CONTRIBUTING.md"]) {
       await cp(new URL(`../${name}`, import.meta.url), join(root, name), { recursive: true });
     }
-    await mkdir(join(root, "node_modules"));
-    await cp(new URL("../node_modules/ws", import.meta.url), join(root, "node_modules/ws"), { recursive: true });
-    await writeFile(join(root, "node_modules/ws/index 3.js"), "// cloud conflict copy\n");
     for (const filename of ["start-agent-deck.sh", "Start Agent Deck.command"]) {
       const script = await readFile(join(root, "launcher", filename), "utf8");
       await writeFile(join(root, "launcher", filename), script.replace(/\r?\n/g, "\r\n"));
@@ -254,17 +251,10 @@ test("launcher build packages ws from an allowlist, normalizes macOS scripts to 
     });
 
     const windowsOutput = join(root, "release/agent-deck-launcher");
-    for (const filename of [
-      "Start-AgentDeck.ps1",
-      "Watch-AgentDeck.ps1",
-      "node_modules/ws/package.json",
-      "node_modules/ws/browser.js",
-      "node_modules/ws/index.js",
-      "node_modules/ws/wrapper.mjs",
-    ]) {
+    for (const filename of ["Start-AgentDeck.ps1", "Watch-AgentDeck.ps1", "runtime-override.mjs"]) {
       await access(join(windowsOutput, filename));
     }
-    await assert.rejects(access(join(windowsOutput, "node_modules/ws/index 3.js")), { code: "ENOENT" });
+    await assert.rejects(access(join(windowsOutput, "node_modules")), { code: "ENOENT" });
 
     const macOutput = join(root, "release/agent-deck-launcher-macos");
     for (const filename of ["start-agent-deck.sh", "Start Agent Deck.command"]) {

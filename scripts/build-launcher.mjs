@@ -16,30 +16,6 @@ await build({
   outfile: resolve(output, "runtime-override.mjs"),
 });
 
-const wsSource = resolve("node_modules/ws");
-const wsOutput = resolve(output, "node_modules/ws");
-await mkdir(resolve(wsOutput, "lib"), { recursive: true });
-for (const filename of ["LICENSE", "package.json", "browser.js", "index.js", "wrapper.mjs"]) {
-  await cp(resolve(wsSource, filename), resolve(wsOutput, filename));
-}
-for (const filename of [
-  "buffer-util.js",
-  "constants.js",
-  "event-target.js",
-  "extension.js",
-  "limiter.js",
-  "permessage-deflate.js",
-  "receiver.js",
-  "sender.js",
-  "stream.js",
-  "subprotocol.js",
-  "validation.js",
-  "websocket.js",
-  "websocket-server.js",
-]) {
-  await cp(resolve(wsSource, "lib", filename), resolve(wsOutput, "lib", filename));
-}
-
 for (const filename of ["Start Agent Deck.cmd", "Start-AgentDeck.ps1", "Watch-AgentDeck.ps1", "README.txt"]) {
   await cp(resolve("launcher", filename), resolve(output, filename));
 }
