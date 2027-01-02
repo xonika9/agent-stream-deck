@@ -734,6 +734,7 @@ async function runWatcher(): Promise<number> {
 
   await log(`Watcher started. token=${process.argv[3] ?? ""}`);
   let policy = resumeWatcherPolicyState(await readJson<WatcherPolicyState>(statePaths.watcherState));
+  let lastWrittenPolicyJson = "";
   let enabledSignature = "";
   let pendingRelaunch = null as PendingRelaunch | null;
   try {
@@ -750,7 +751,11 @@ async function runWatcher(): Promise<number> {
           bridgeHealthy: port != null,
         });
         policy = decision.state;
-        await atomicWriteJson(statePaths.watcherState, policy);
+        const policyJson = JSON.stringify(policy);
+        if (policyJson !== lastWrittenPolicyJson) {
+          await atomicWriteJson(statePaths.watcherState, policy);
+          lastWrittenPolicyJson = policyJson;
+        }
 
         if (port != null) {
           const signature = `${main!.generation}:${port}`;
