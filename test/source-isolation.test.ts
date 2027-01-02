@@ -363,6 +363,8 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     assert.ok(address && typeof address !== "string");
     const port = address.port;
     const old = gate<void>();
+    const firstList = gate<void>();
+    const secondList = gate<void>();
     let lists = 0;
     let connections = 0;
     server.on("connection", (socket) => {
@@ -376,6 +378,8 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     let firstWork: Promise<unknown> | undefined;
     context.after(async () => {
       old.resolve();
+      firstList.resolve();
+      secondList.resolve();
       await Promise.allSettled([firstWork, currentWork]);
       for (const socket of server.clients) socket.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -383,7 +387,13 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     await writeBridgeState(port);
     context.mock.method(globalThis, "fetch", async (input: unknown) => {
       if (String(input).endsWith("/json/list")) {
-        if (++lists === 1) await old.promise;
+        const list = ++lists;
+        if (list === 1) {
+          firstList.resolve();
+          await old.promise;
+        } else if (list === 2) {
+          secondList.resolve();
+        }
         return new Response(
           JSON.stringify([
             { type: "page", url: "app://deck/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}` },
@@ -399,13 +409,13 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       () => "retired",
     );
     firstWork = first;
-    await drain();
+    await firstList.promise;
     assert.equal(lists, 1, "the first discovery is observably held");
     bridge.close();
     const current = bridge.refresh();
     currentWork = current;
     void current.catch(() => {});
-    await drain();
+    await secondList.promise;
     assert.equal(lists, 2, "restart must not join the retired discovery");
     await current;
     old.resolve();
