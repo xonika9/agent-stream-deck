@@ -83,6 +83,13 @@ function runNodeAsync(
   });
 }
 
+async function awaitAllSettled(tasks: Promise<unknown>[]): Promise<void> {
+  const results = await Promise.allSettled(tasks);
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
+  }
+}
+
 // Fixture bundles are unsigned. A bundle counts as signed by OpenAI unless its folder holds a "forged" file.
 const codesignMock = `if (command === "/usr/bin/codesign") {
   const [verify, strict, flag, requirement, bundle] = args;
@@ -712,7 +719,7 @@ test("macOS watcher finishes the restart it began and never launches a Codex the
       ["eperm-then-closed", ["terminate-eperm"]],
       ["user-closed", []],
     ] as const;
-    await Promise.all(
+    await awaitAllSettled(
       scenarios.map(async ([scenario, expected]) => {
         const scenarioRoot = await realpath(await mkdtemp(join(tmpdir(), `codex-watcher-relaunch-${scenario}-`)));
         try {
@@ -1601,7 +1608,7 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
         () => true,
         () => false,
       );
-    await Promise.all(
+    await awaitAllSettled(
       ["preflight", "busy", "live", "bootstrap", "no-ready", "both"].map(async (scenario) => {
         const scenarioRoot = await realpath(await mkdtemp(join(tmpdir(), `codex-watcher-install-${scenario}-`)));
         let connect: ReturnType<typeof spawn> | undefined;
@@ -2998,7 +3005,10 @@ setInterval(() => {}, 10_000);
         });
       } finally {
         for (const child of spawnedChildren) {
-          if (child.exitCode === null) child.kill("SIGKILL");
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGKILL");
+            await once(child, "exit", { signal: AbortSignal.timeout(2_000) }).catch(() => {});
+          }
         }
         await readTrackedWatcherPid();
         for (const pid of trackedWatcherPids) {
@@ -3009,7 +3019,7 @@ setInterval(() => {}, 10_000);
     };
 
     const oldLockTime = new Date(Date.now() - 60_000);
-    await Promise.all([
+    await awaitAllSettled([
       // 1. Old current watcher takes ~350 ms after launchctl bootout to release watcher.lock and exit.
       withScenarioRoot("delayed", async ({ bootstrapStatePath, spawnedChildren, runInstall, spawnOldWatcher }) => {
         const delayed = await spawnOldWatcher("delayed-exit");
