@@ -166,15 +166,18 @@ as socket waits, so it stops even if its SSH client disconnects mid-scan. The
 ordinary plugin collection still makes the final status, freshness and exact
 acknowledgement checks.
 
-The installed T3 HTTP shell has no filter or pagination. Its WebSocket
-`orchestration.subscribeShell` supports deltas but begins with the same full
-snapshot; switching transports alone would retain the startup size problem.
-The read-only HTTP session is not accepted at `/mcp`. Collection therefore
-continues through the existing authenticated shell API. History growth no
-longer requires raising a whole-snapshot byte or row limit in the plugin, but
-the server still sends all history over its loopback HTTP connection and must
-finish within the existing time budget. A server-side filtered API is still
-needed to remove that remaining scan and transfer cost.
+The T3 HTTP shell supports the server-side `omitIdleSubagents=1` and
+`omitOlderSettled=1` trims described above, so settled threads and idle
+subagents are skipped on supported servers, but it has no pagination or
+active-only filter. Its WebSocket `orchestration.subscribeShell` supports deltas
+but begins with an initial shell snapshot; switching transports alone would
+retain the startup size problem. The read-only HTTP session is not accepted at
+`/mcp`. Collection therefore continues through the existing authenticated shell
+API. History growth no longer requires raising a whole-snapshot byte or row
+limit in the plugin, but non-omitted threads (and all history on servers that
+predate the trims) are still sent over the loopback HTTP connection on each poll
+and must finish within the existing time budget. Pagination or an active-only
+server-side API is still needed to remove that remaining scan and transfer cost.
 Acknowledgements are process-local and are never distributed or persisted.
 
 ## Usage limits
