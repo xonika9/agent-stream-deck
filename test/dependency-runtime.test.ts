@@ -19,6 +19,13 @@ import { buildOptions } from "../scripts/build-options.mjs";
 import type { DeckController } from "#stream-deck";
 import type { Fast } from "#stream-deck";
 
+async function awaitAllSettled(tasks: readonly Promise<unknown>[]): Promise<void> {
+  const results = await Promise.allSettled(tasks);
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
+  }
+}
+
 let launcherDirectory: string;
 let bundledVerifyMicroRuntime: typeof verifyMicroRuntime;
 let bundledApplyRuntimeOverride: typeof applyRuntimeOverride;
@@ -59,33 +66,37 @@ test("plugin maps preserve fault coordinates without release source text", async
   const contents =
     'export function fail() {\n  const message = "DIAGNOSTIC_FAULT";\n  throw new Error(message);\n}\nfail();\n';
   await writeFile(source, contents);
-  for (const [mode, release] of [
-    ["development", false],
-    ["release", true],
-  ] as const) {
-    const outfile = join(directory, mode, "plugin.mjs");
-    await build({ ...buildOptions("plugin", release), entryPoints: [source], outfile });
-    const javascript = await readFile(outfile, "utf8");
-    assert.match(javascript, /sourceMappingURL=plugin\.mjs\.map/);
-    const payload = JSON.parse(await readFile(`${outfile}.map`, "utf8"));
-    for (const path of payload.sources) {
-      assert.ok(!isAbsolute(path) && !/^(?:file:|[a-z]:)/i.test(path), "maps must use portable source paths");
-    }
-    if (release) assert.equal(payload.sourcesContent, undefined);
-    else assert.deepEqual(payload.sourcesContent, [contents]);
-    const { stdout } = await promisify(execFile)(process.execPath, [
-      "--input-type=module",
-      "-e",
-      `try { await import(${JSON.stringify(pathToFileURL(outfile).href)}); } catch (error) { process.stdout.write(error.stack); }`,
-    ]);
-    assert.match(stdout, /Error: DIAGNOSTIC_FAULT/);
-    const position = /plugin\.mjs:(\d+):(\d+)/.exec(stdout);
-    assert.ok(position, stdout);
-    const original = new SourceMap(payload).findEntry(Number(position[1]) - 1, Number(position[2]) - 1);
-    assert.ok("originalSource" in original, "the map must resolve the exception frame");
-    assert.match(original.originalSource, /fault\.ts$/);
-    assert.equal(original.originalLine, 2, "the exception must map to source line 3");
-  }
+  await awaitAllSettled(
+    (
+      [
+        ["development", false],
+        ["release", true],
+      ] as const
+    ).map(async ([mode, release]) => {
+      const outfile = join(directory, mode, "plugin.mjs");
+      await build({ ...buildOptions("plugin", release), entryPoints: [source], outfile });
+      const javascript = await readFile(outfile, "utf8");
+      assert.match(javascript, /sourceMappingURL=plugin\.mjs\.map/);
+      const payload = JSON.parse(await readFile(`${outfile}.map`, "utf8"));
+      for (const path of payload.sources) {
+        assert.ok(!isAbsolute(path) && !/^(?:file:|[a-z]:)/i.test(path), "maps must use portable source paths");
+      }
+      if (release) assert.equal(payload.sourcesContent, undefined);
+      else assert.deepEqual(payload.sourcesContent, [contents]);
+      const { stdout } = await promisify(execFile)(process.execPath, [
+        "--input-type=module",
+        "-e",
+        `try { await import(${JSON.stringify(pathToFileURL(outfile).href)}); } catch (error) { process.stdout.write(error.stack); }`,
+      ]);
+      assert.match(stdout, /Error: DIAGNOSTIC_FAULT/);
+      const position = /plugin\.mjs:(\d+):(\d+)/.exec(stdout);
+      assert.ok(position, stdout);
+      const original = new SourceMap(payload).findEntry(Number(position[1]) - 1, Number(position[2]) - 1);
+      assert.ok("originalSource" in original, "the map must resolve the exception frame");
+      assert.match(original.originalSource, /fault\.ts$/);
+      assert.equal(original.originalLine, 2, "the exception must map to source line 3");
+    }),
+  );
 });
 
 test("bundled ESM actions retain SDK decoration and native press/release behavior", async (context) => {
@@ -201,22 +212,24 @@ test("runtime override rejects discovery redirects before contacting a redirect 
   await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
   await new Promise<void>((resolve) => redirect.listen(0, "127.0.0.1", resolve));
   const port = (redirect.address() as import("node:net").AddressInfo).port;
-  for (const call of [bundledApplyRuntimeOverride, bundledVerifyMicroRuntime]) {
-    let guard: NodeJS.Timeout | undefined;
-    try {
-      await assert.rejects(
-        Promise.race([
-          call(port, 120),
-          new Promise((_, reject) => {
-            guard = setTimeout(() => reject(new Error("TEST_GUARD_EXPIRED")), 1_500);
-          }),
-        ]),
-        (error) => error instanceof Error && !error.message.includes("TEST_GUARD_EXPIRED"),
-      );
-    } finally {
-      clearTimeout(guard);
-    }
-  }
+  await awaitAllSettled(
+    [bundledApplyRuntimeOverride, bundledVerifyMicroRuntime].map(async (call) => {
+      let guard: NodeJS.Timeout | undefined;
+      try {
+        await assert.rejects(
+          Promise.race([
+            call(port, 120),
+            new Promise((_, reject) => {
+              guard = setTimeout(() => reject(new Error("TEST_GUARD_EXPIRED")), 1_500);
+            }),
+          ]),
+          (error) => error instanceof Error && !error.message.includes("TEST_GUARD_EXPIRED"),
+        );
+      } finally {
+        clearTimeout(guard);
+      }
+    }),
+  );
   assert.equal(sinkRequests, 0, "redirect targets must never be requested");
 });
 
@@ -238,52 +251,66 @@ test("runtime override connects only to literal loopback ws destinations on the 
   });
   await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
   const sinkPort = (sink.address() as import("node:net").AddressInfo).port;
-  let targetUrl = "";
+  const targetsByPort = new Map<string, string>();
   context.mock.method(globalThis, "fetch", async (input: unknown) => {
-    assert.equal(String(input).endsWith("/json/list"), true);
-    return new Response(JSON.stringify([{ type: "page", url: "app://-/index.html", webSocketDebuggerUrl: targetUrl }]));
+    const url = String(input);
+    assert.equal(url.endsWith("/json/list"), true);
+    return new Response(
+      JSON.stringify([
+        {
+          type: "page",
+          url: "app://-/index.html",
+          webSocketDebuggerUrl: targetsByPort.get(new URL(url).port) ?? "",
+        },
+      ]),
+    );
   });
 
-  for (const [name, port, url] of [
-    ["nonlocal name", fixture.port, `ws://localhost:${fixture.port}/main`],
-    ["nonlocal domain", fixture.port, `ws://example.invalid:${fixture.port}/main`],
-    ["wrong port", fixture.port, `ws://127.0.0.1:${sinkPort}/main`],
-    ["credentials", fixture.port, `ws://user:secret@127.0.0.1:${fixture.port}/main`],
-    ["wss scheme", fixture.port, `wss://127.0.0.1:${fixture.port}/main`],
-  ] as const) {
-    targetUrl = url;
-    const beforeAttempts = attempts.length;
-    const beforeFixture = fixture.connections;
-    const beforeSink = sinkConnections;
-    let guard: NodeJS.Timeout | undefined;
-    try {
-      await assert.rejects(
-        Promise.race([
-          bundledVerifyMicroRuntime(port, 120),
-          new Promise((_, reject) => {
-            guard = setTimeout(() => reject(new Error("TEST_GUARD_EXPIRED")), 2_000);
-          }),
-        ]),
-        (error) => error instanceof Error && !error.message.includes("TEST_GUARD_EXPIRED"),
-        name,
-      );
-    } finally {
-      clearTimeout(guard);
-    }
-    assert.equal(attempts.length, beforeAttempts, `${name} must not open an outbound socket`);
-    assert.equal(fixture.connections, beforeFixture, `${name} must not reach the fixture listener`);
-    assert.equal(sinkConnections, beforeSink, `${name} must not reach the redirect sink`);
-  }
+  const beforeAttempts = attempts.length;
+  const beforeSink = sinkConnections;
+  const negativeCases = [
+    ["nonlocal name", (port: number) => `ws://localhost:${port}/main`],
+    ["nonlocal domain", (port: number) => `ws://example.invalid:${port}/main`],
+    ["wrong port", () => `ws://127.0.0.1:${sinkPort}/main`],
+    ["credentials", (port: number) => `ws://user:secret@127.0.0.1:${port}/main`],
+    ["wss scheme", (port: number) => `wss://127.0.0.1:${port}/main`],
+  ] as const;
+  await awaitAllSettled(
+    negativeCases.map(async ([name, buildUrl]) => {
+      const caseFixture = await startCdpFixture("127.0.0.1", "verify");
+      targetsByPort.set(String(caseFixture.port), buildUrl(caseFixture.port));
+      let guard: NodeJS.Timeout | undefined;
+      try {
+        await assert.rejects(
+          Promise.race([
+            bundledVerifyMicroRuntime(caseFixture.port, 120),
+            new Promise((_, reject) => {
+              guard = setTimeout(() => reject(new Error("TEST_GUARD_EXPIRED")), 2_000);
+            }),
+          ]),
+          (error) => error instanceof Error && !error.message.includes("TEST_GUARD_EXPIRED"),
+          name,
+        );
+        assert.equal(caseFixture.connections, 0, `${name} must not reach the fixture listener`);
+      } finally {
+        clearTimeout(guard);
+        targetsByPort.delete(String(caseFixture.port));
+        await caseFixture.close();
+      }
+    }),
+  );
+  assert.equal(attempts.length, beforeAttempts, "negative cases must not open an outbound socket");
+  assert.equal(sinkConnections, beforeSink, "negative cases must not reach the redirect sink");
 
-  targetUrl = `ws://127.0.0.1:${fixture.port}/main`;
+  targetsByPort.set(String(fixture.port), `ws://127.0.0.1:${fixture.port}/main`);
   assert.deepEqual(await bundledVerifyMicroRuntime(fixture.port, 1_000), { ready: true });
   assert.equal(fixture.connections, 1);
 
-  targetUrl = `ws://[::1]:${ipv6Fixture.port}/main`;
+  targetsByPort.set(String(ipv6Fixture.port), `ws://[::1]:${ipv6Fixture.port}/main`);
   assert.deepEqual(await bundledVerifyMicroRuntime(ipv6Fixture.port, 1_000), { ready: true });
   assert.equal(ipv6Fixture.connections, 1);
 
-  targetUrl = `ws://127.0.0.1:${overrideFixture.port}/main`;
+  targetsByPort.set(String(overrideFixture.port), `ws://127.0.0.1:${overrideFixture.port}/main`);
   assert.deepEqual(await bundledApplyRuntimeOverride(overrideFixture.port, 1_000), {
     ready: true,
     slotsReady: true,
@@ -337,35 +364,45 @@ test("bundled plugin and actions contain rejected SDK connect, command, and aler
       builder.onResolve({ filter: /^@elgato\/streamdeck$/ }, () => ({ path: stub }));
     },
   };
-  for (const entry of ["plugin", "actions"] as const) {
-    await build({
-      ...buildOptions("plugin", true),
-      entryPoints: [
-        fileURLToPath(
-          new URL(`../src/${entry === "plugin" ? "plugin.ts" : "stream-deck/actions.ts"}`, import.meta.url),
-        ),
-      ],
-      outfile: join(directory, `${entry}.mjs`),
-      plugins: [stubSdk as never],
-    });
-  }
+  await awaitAllSettled(
+    (["plugin", "actions"] as const).map((entry) =>
+      build({
+        ...buildOptions("plugin", true),
+        entryPoints: [
+          fileURLToPath(
+            new URL(`../src/${entry === "plugin" ? "plugin.ts" : "stream-deck/actions.ts"}`, import.meta.url),
+          ),
+        ],
+        outfile: join(directory, `${entry}.mjs`),
+        plugins: [stubSdk as never],
+      }),
+    ),
+  );
+  const pluginUrl = pathToFileURL(join(directory, "plugin.mjs")).href;
+  const actionsUrl = pathToFileURL(join(directory, "actions.mjs")).href;
   const run = async (script: string, marker: string) => {
-    const file = join(directory, `${marker}.mjs`);
-    await writeFile(file, script);
-    const result = await promisify(execFile)(process.execPath, [file], {
-      cwd: directory,
-      env: { ...process.env, HOME: directory, LOCALAPPDATA: directory },
-      timeout: 8_000,
-    });
-    assert.match(result.stdout, new RegExp(marker));
-    return result;
+    const runDirectory = await mkdtemp(join(tmpdir(), `codex-deck-failure-${marker}-`));
+    try {
+      const file = join(runDirectory, `${marker}.mjs`);
+      await writeFile(file, script);
+      const result = await promisify(execFile)(process.execPath, [file], {
+        cwd: runDirectory,
+        env: { ...process.env, HOME: runDirectory, LOCALAPPDATA: runDirectory },
+        timeout: 8_000,
+      });
+      assert.match(result.stdout, new RegExp(marker));
+      return result;
+    } finally {
+      await rm(runDirectory, { recursive: true, force: true });
+    }
   };
-  await run(
-    `
+  await awaitAllSettled([
+    run(
+      `
     import assert from "node:assert/strict";
     const failures = [];
     process.on("unhandledRejection", (error) => failures.push(String(error)));
-    await import("./plugin.mjs");
+    await import(${JSON.stringify(pluginUrl)});
     const events = globalThis.__sdkEvents;
     const settled = () =>
       events.some(([kind, message]) => kind === "error" && /Stream Deck connection failed/.test(message)) &&
@@ -387,14 +424,14 @@ test("bundled plugin and actions contain rejected SDK connect, command, and aler
     process.stdout.write("PLUGIN_CONNECT_CONTAINED\\n");
     process.exit(0);
     `,
-    "PLUGIN_CONNECT_CONTAINED",
-  );
-  await run(
-    `
+      "PLUGIN_CONNECT_CONTAINED",
+    ),
+    run(
+      `
     import assert from "node:assert/strict";
     const failures = [];
     process.on("unhandledRejection", (error) => failures.push(String(error)));
-    const { Agent1, NewTask, HostToggle, ReasoningUp } = await import("./actions.mjs");
+    const { Agent1, NewTask, HostToggle, ReasoningUp } = await import(${JSON.stringify(actionsUrl)});
     const events = globalThis.__sdkEvents;
     let alerts = 0;
     let rejectAlert = true;
@@ -459,8 +496,9 @@ test("bundled plugin and actions contain rejected SDK connect, command, and aler
     process.stdout.write("ACTIONS_FAILURES_CONTAINED\\n");
     process.exit(0);
     `,
-    "ACTIONS_FAILURES_CONTAINED",
-  );
+      "ACTIONS_FAILURES_CONTAINED",
+    ),
+  ]);
 });
 
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -693,7 +731,7 @@ test("bundled plugin exits by itself after its parent process disappears", async
   assert.equal(exitCode, "0", "the orphan stops cleanly; 9 marks the fixture deadline");
 });
 
-test("plugin action verification rejects missing registrations and duplicate UUIDs", async (context) => {
+test("plugin action verification rejects missing registrations and duplicate UUIDs", async () => {
   const scenarios = [
     {
       name: "missing-registration",
@@ -724,19 +762,24 @@ test("plugin action verification rejects missing registrations and duplicate UUI
       message: /manifest action UUIDs must be unique: com\.xonika9\.codex-deck\.agent-1/,
     },
   ];
-  for (const scenario of scenarios) {
-    const root = await mkdtemp(join(tmpdir(), `codex-deck-${scenario.name}-`));
-    context.after(() => rm(root, { recursive: true, force: true }));
-    await cp(join(repositoryRoot, "src"), join(root, "src"), { recursive: true });
-    await cp(join(repositoryRoot, "static"), join(root, "static"), { recursive: true });
-    await cp(join(repositoryRoot, "package.json"), join(root, "package.json"));
-    const path = join(root, scenario.file);
-    const original = await readFile(path, "utf8");
-    const mutated = scenario.mutate(original);
-    assert.notEqual(mutated, original, `${scenario.name} mutation must change the fixture`);
-    await writeFile(path, mutated);
-    await assert.rejects(verifyPluginManifest(root, join(root, "plugin.mjs")), scenario.message);
-  }
+  await awaitAllSettled(
+    scenarios.map(async (scenario) => {
+      const root = await mkdtemp(join(tmpdir(), `codex-deck-${scenario.name}-`));
+      try {
+        await cp(join(repositoryRoot, "src"), join(root, "src"), { recursive: true });
+        await cp(join(repositoryRoot, "static"), join(root, "static"), { recursive: true });
+        await cp(join(repositoryRoot, "package.json"), join(root, "package.json"));
+        const path = join(root, scenario.file);
+        const original = await readFile(path, "utf8");
+        const mutated = scenario.mutate(original);
+        assert.notEqual(mutated, original, `${scenario.name} mutation must change the fixture`);
+        await writeFile(path, mutated);
+        await assert.rejects(verifyPluginManifest(root, join(root, "plugin.mjs")), scenario.message);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }),
+  );
 });
 
 test("ESM launcher verifies the runtime over loopback HTTP and WebSocket CDP", async (context) => {
@@ -1019,80 +1062,111 @@ test("launcher CDP client ignores malformed envelopes and nonnumeric request IDs
   assert.equal(requests, 1);
 });
 
-test("bundled runtime override bounds discovery JSON and recovers after oversized replies", async (context) => {
-  let port = 0;
-  let mode: "small" | "exact" | "advertised" | "chunked-overflow" = "small";
-  const target = () => [
-    { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main` },
-  ];
-  const sizedTargets = (size: number) => {
-    const base = JSON.stringify([{ ...target()[0], padding: "" }]);
+test("bundled runtime override bounds discovery JSON and recovers after oversized replies", async () => {
+  const sizedTargets = (serverPort: number, size: number) => {
+    const base = JSON.stringify([
+      {
+        type: "page",
+        url: "app://-/index.html",
+        webSocketDebuggerUrl: `ws://127.0.0.1:${serverPort}/main`,
+        padding: "",
+      },
+    ]);
     const overhead = Buffer.byteLength(base);
     return base.replace('"padding":""', `"padding":"${"x".repeat(size - overhead)}"`);
   };
-  const responses = new Set<import("node:http").ServerResponse>();
-  const server = createServer((_request, response) => {
-    responses.add(response);
-    response.once("close", () => responses.delete(response));
-    if (mode === "small") {
-      response.setHeader("Content-Type", "application/json");
-      response.end(JSON.stringify(target()));
-    } else if (mode === "exact") {
-      const body = sizedTargets(1024 * 1024);
-      response.writeHead(200, {
-        "Content-Type": "application/json",
-        "Content-Length": String(Buffer.byteLength(body)),
-      });
-      response.end(body);
-    } else if (mode === "advertised") {
-      const body = sizedTargets(1024 * 1024 + 1);
-      response.writeHead(200, {
-        "Content-Type": "application/json",
-        "Content-Length": String(Buffer.byteLength(body)),
-      });
-      response.end(body);
-    } else {
-      const body = sizedTargets(1024 * 1024 + 1);
-      response.writeHead(200, { "Content-Type": "application/json" });
-      response.write(body.slice(0, 512 * 1024));
-      response.end(body.slice(512 * 1024));
-    }
-  });
-  let upgrades = 0;
-  const sockets = new WebSocketServer({ server });
-  sockets.on("connection", (socket) => {
-    upgrades++;
-    socket.on("message", (raw) => {
-      const { id } = JSON.parse(String(raw)) as { id: number };
-      socket.send(JSON.stringify({ id, result: { result: { value: { ready: true } } } }));
+  const startDiscoveryServer = async (
+    initialMode: "small" | "exact" | "advertised" | "chunked-overflow",
+    run: (
+      port: number,
+      state: { mode: "small" | "exact" | "advertised" | "chunked-overflow"; readonly upgrades: number },
+    ) => Promise<void>,
+  ) => {
+    let port = 0;
+    let upgrades = 0;
+    const state = {
+      mode: initialMode,
+      get upgrades() {
+        return upgrades;
+      },
+    };
+    const responses = new Set<import("node:http").ServerResponse>();
+    const server = createServer((_request, response) => {
+      responses.add(response);
+      response.once("close", () => responses.delete(response));
+      if (state.mode === "small") {
+        response.setHeader("Content-Type", "application/json");
+        response.end(
+          JSON.stringify([
+            { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main` },
+          ]),
+        );
+      } else if (state.mode === "exact") {
+        const body = sizedTargets(port, 1024 * 1024);
+        response.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(body)),
+        });
+        response.end(body);
+      } else if (state.mode === "advertised") {
+        const body = sizedTargets(port, 1024 * 1024 + 1);
+        response.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(body)),
+        });
+        response.end(body);
+      } else {
+        const body = sizedTargets(port, 1024 * 1024 + 1);
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.write(body.slice(0, 512 * 1024));
+        response.end(body.slice(512 * 1024));
+      }
     });
-  });
-  context.after(async () => {
-    for (const response of responses) response.destroy();
-    for (const socket of sockets.clients) socket.terminate();
-    await new Promise<void>((resolve) => sockets.close(() => resolve()));
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  port = (server.address() as import("node:net").AddressInfo).port;
+    const sockets = new WebSocketServer({ server });
+    sockets.on("connection", (socket) => {
+      upgrades++;
+      socket.on("message", (raw) => {
+        const { id } = JSON.parse(String(raw)) as { id: number };
+        socket.send(JSON.stringify({ id, result: { result: { value: { ready: true } } } }));
+      });
+    });
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      port = (server.address() as import("node:net").AddressInfo).port;
+      await run(port, state);
+    } finally {
+      for (const response of responses) response.destroy();
+      for (const socket of sockets.clients) socket.terminate();
+      await new Promise<void>((resolve) => sockets.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  };
 
-  assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
-  assert.equal(upgrades, 1);
+  await awaitAllSettled([
+    startDiscoveryServer("small", async (port, state) => {
+      assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
+      assert.equal(state.upgrades, 1);
 
-  mode = "exact";
-  assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
-  assert.equal(upgrades, 2);
+      state.mode = "exact";
+      assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
+      assert.equal(state.upgrades, 2);
 
-  mode = "advertised";
-  await assert.rejects(bundledVerifyMicroRuntime(port, 150), /Timed out waiting for the Codex renderer/);
-  assert.equal(upgrades, 2, "an oversized advertised reply must not open a socket");
+      state.mode = "advertised";
+      await assert.rejects(bundledVerifyMicroRuntime(port, 150), /Timed out waiting for the Codex renderer/);
+      assert.equal(state.upgrades, 2, "an oversized advertised reply must not open a socket");
 
-  mode = "chunked-overflow";
-  await assert.rejects(bundledVerifyMicroRuntime(port, 150), /Timed out waiting for the Codex renderer/);
-  assert.equal(upgrades, 2, "a chunked overflow must not open a socket");
+      state.mode = "small";
+      assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
+      assert.equal(state.upgrades, 3, "a subsequent small reply must work");
+    }),
+    startDiscoveryServer("chunked-overflow", async (port, state) => {
+      await assert.rejects(bundledVerifyMicroRuntime(port, 150), /Timed out waiting for the Codex renderer/);
+      assert.equal(state.upgrades, 0, "a chunked overflow must not open a socket");
 
-  mode = "small";
-  assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
-  assert.equal(upgrades, 3, "a subsequent small reply must work");
+      state.mode = "small";
+      assert.deepEqual(await bundledVerifyMicroRuntime(port, 2_000), { ready: true });
+      assert.equal(state.upgrades, 1, "a subsequent small reply must work");
+    }),
+  ]);
 });
