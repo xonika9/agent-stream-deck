@@ -42,6 +42,47 @@ import { agentDeckStateRoot, stateRoots } from "../src/runtime/paths.js";
 
 const execFileAsync = promisify(execFile);
 
+let cachedMacosRuntime: Promise<Uint8Array> | undefined;
+async function writeMacosRuntime(outfile: string): Promise<void> {
+  cachedMacosRuntime ??= build({
+    entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
+    write: false,
+    ...buildOptions("macos", true),
+  }).then((result) => {
+    const file = result.outputFiles?.[0];
+    if (!file) throw new Error("esbuild produced no output file for macOS launcher runtime");
+    return file.contents;
+  });
+  await writeFile(outfile, await cachedMacosRuntime);
+}
+
+function runNodeAsync(
+  args: string[],
+  options: { env: NodeJS.ProcessEnv; timeout: number },
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      args,
+      { env: options.env, encoding: "utf8", timeout: options.timeout },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolve({ status: 0, stdout, stderr });
+          return;
+        }
+        const status = typeof error.code === "number" ? error.code : null;
+        resolve({
+          status,
+          stdout,
+          stderr:
+            stderr ||
+            (error.killed ? `Process killed (${error.signal ?? "timeout"}): ${error.message}` : error.message),
+        });
+      },
+    );
+  });
+}
+
 // Fixture bundles are unsigned. A bundle counts as signed by OpenAI unless its folder holds a "forged" file.
 const codesignMock = `if (command === "/usr/bin/codesign") {
   const [verify, strict, flag, requirement, bundle] = args;
@@ -57,11 +98,7 @@ test("macOS launcher self-test still runs when invoked through a symlinked path"
     const realDir = join(root, "real");
     await mkdir(realDir);
     const runtime = join(realDir, "agent-deck-macos.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: runtime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(runtime);
     const linkedDir = join(root, "link");
     await symlink(realDir, linkedDir);
     const result = spawnSync(process.execPath, [join(linkedDir, "agent-deck-macos.mjs"), "self-test"], {
@@ -201,11 +238,7 @@ test("macOS launcher writes runtime-compatible host identity and preserves stabl
     };
     await writeApp("26.930.31730");
     const runtime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: runtime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(runtime);
     const home = join(root, "home");
     await mkdir(home, { recursive: true });
     const hostNamePath = join(root, "host-name.txt");
@@ -596,24 +629,8 @@ test("macOS watcher finishes the restart it began and never launches a Codex the
 }, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-relaunch-")));
   try {
-    const app = join(root, "Codex.app");
-    await mkdir(join(app, "Contents/MacOS"), { recursive: true });
-    await writeFile(
-      join(app, "Contents/Info.plist"),
-      JSON.stringify({
-        CFBundleIdentifier: "com.openai.codex",
-        CFBundleExecutable: "Codex",
-        CFBundleShortVersionString: "1.0",
-        CFBundleVersion: "100",
-      }),
-    );
-    await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
     const runtime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: runtime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(runtime);
     const mockPath = join(root, "mock.mjs");
     await writeFile(
       mockPath,
@@ -624,7 +641,7 @@ test("macOS watcher finishes the restart it began and never launches a Codex the
       import fsp from "node:fs/promises";
       import { syncBuiltinESMExports } from "node:module";
       const scenario = process.env.SCENARIO;
-      const app = ${JSON.stringify(app)};
+      const app = process.env.FIXTURE_APP_PATH;
       const events = [];
       let clock = Date.now();
       const startedAt = clock;
@@ -687,33 +704,58 @@ test("macOS watcher finishes the restart it began and never launches a Codex the
       syncBuiltinESMExports();
     `,
     );
-    for (const [scenario, expected] of [
+    const scenarios = [
       ["open-fails-once", ["terminate", "open 1", "open 0"]],
       ["open-always-fails", ["terminate", "open 1", "open 1", "open 1"]],
       ["slow-exit", ["terminate", "open 0"]],
       ["forged-after-stop", ["terminate"]],
       ["eperm-then-closed", ["terminate-eperm"]],
       ["user-closed", []],
-    ] as const) {
-      await rm(join(app, "forged"), { force: true });
-      const home = join(root, scenario);
-      const state = join(home, "Library/Application Support/AgentDeck");
-      await mkdir(state, { recursive: true });
-      // A previously healthy bridge makes the running, now unbridged process eligible for recovery.
-      await writeFile(
-        join(state, "watcher-state.json"),
-        JSON.stringify({ initialized: true, hadHealthyBridge: true, recoveryAttempts: [] }),
-      );
-      const eventsPath = join(home, "events.json");
-      const result = spawnSync(process.execPath, ["--import", mockPath, runtime, "watch"], {
-        env: { ...process.env, HOME: home, CODEX_DECK_APP_PATH: "", SCENARIO: scenario, EVENTS_PATH: eventsPath },
-        encoding: "utf8",
-        timeout: 30_000,
-      });
-      assert.equal(result.status, 0, `${scenario}: ${result.stderr}`);
-      const log = await readFile(join(state, "watcher.log"), "utf8");
-      assert.deepEqual(JSON.parse(await readFile(eventsPath, "utf8")), expected, `${scenario}\n${log}`);
-    }
+    ] as const;
+    await Promise.all(
+      scenarios.map(async ([scenario, expected]) => {
+        const scenarioRoot = await realpath(await mkdtemp(join(tmpdir(), `codex-watcher-relaunch-${scenario}-`)));
+        try {
+          const app = join(scenarioRoot, "Codex.app");
+          await mkdir(join(app, "Contents/MacOS"), { recursive: true });
+          await writeFile(
+            join(app, "Contents/Info.plist"),
+            JSON.stringify({
+              CFBundleIdentifier: "com.openai.codex",
+              CFBundleExecutable: "Codex",
+              CFBundleShortVersionString: "1.0",
+              CFBundleVersion: "100",
+            }),
+          );
+          await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
+          const home = join(scenarioRoot, "home");
+          const state = join(home, "Library/Application Support/AgentDeck");
+          await mkdir(state, { recursive: true });
+          // A previously healthy bridge makes the running, now unbridged process eligible for recovery.
+          await writeFile(
+            join(state, "watcher-state.json"),
+            JSON.stringify({ initialized: true, hadHealthyBridge: true, recoveryAttempts: [] }),
+          );
+          const eventsPath = join(home, "events.json");
+          const result = await runNodeAsync(["--import", mockPath, runtime, "watch"], {
+            env: {
+              ...process.env,
+              HOME: home,
+              CODEX_DECK_APP_PATH: "",
+              SCENARIO: scenario,
+              EVENTS_PATH: eventsPath,
+              FIXTURE_APP_PATH: app,
+            },
+            timeout: 30_000,
+          });
+          assert.equal(result.status, 0, `${scenario}: ${result.stderr}`);
+          const log = await readFile(join(state, "watcher.log"), "utf8");
+          assert.deepEqual(JSON.parse(await readFile(eventsPath, "utf8")), expected, `${scenario}\n${log}`);
+        } finally {
+          await rm(scenarioRoot, { recursive: true, force: true });
+        }
+      }),
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1136,11 +1178,7 @@ test("macOS watcher pending relaunch uses one process snapshot per iteration", {
     );
     await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
     const runtime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: runtime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(runtime);
     const mockPath = join(root, "mock.mjs");
     await writeFile(
       mockPath,
@@ -1310,11 +1348,7 @@ test("macOS launcher bounds discovery JSON and recovers after oversized replies"
   const executable = join(fixtureApp, "Contents/MacOS/Codex");
   await writeFile(executable, "fixture executable");
   const runtime = join(root, "agent-deck-macos.mjs");
-  await build({
-    entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-    outfile: runtime,
-    ...buildOptions("macos", true),
-  });
+  await writeMacosRuntime(runtime);
   const mockPath = join(root, "mock.mjs");
   await writeFile(
     mockPath,
@@ -1369,11 +1403,7 @@ test("macOS launcher never launches or terminates after an inconclusive process 
   const root = await realpath(await mkdtemp(join(tmpdir(), "codex-launch-guard-")));
   try {
     const runtime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: runtime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(runtime);
     const app = join(root, "Codex.app");
     await mkdir(join(app, "Contents/MacOS"), { recursive: true });
     await writeFile(
@@ -1503,19 +1533,9 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
 }, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-install-")));
   try {
-    // The installed launch script only searches fixed Node locations; give the fixture HOME one so the
-    // test does not depend on Homebrew or a Codex app providing Node 24 on this machine.
-    const fixtureNode = join(root, ".nvm/versions/node/v24.0.0/bin");
-    await mkdir(fixtureNode, { recursive: true });
-    await symlink(process.execPath, join(fixtureNode, "node"));
     const fixtureRuntime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: fixtureRuntime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(fixtureRuntime);
     const mockPath = join(root, "mock.mjs");
-    const callsPath = join(root, "calls.json");
     await writeFile(
       mockPath,
       `
@@ -1538,7 +1558,7 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
         if (!watcher) return;
         const child = watcher;
         watcher = undefined;
-        child.once("exit", () => writeFileSync(${JSON.stringify(join(root, "watcher-exited"))}, "exited"));
+        child.once("exit", () => writeFileSync(join(process.env.HOME, "watcher-exited"), "exited"));
         child.ref();
         child.kill();
       });
@@ -1548,6 +1568,7 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
         if (process.env.CHILD_WATCHER === "true") throw new Error("Fixture blocked external process launch");
         return originalSpawn(...args);
       };
+      const callsPath = process.env.CALLS_PATH;
       const calls = [];
       childProcess.spawnSync = (command, args, options) => {
         if (process.env.CHILD_WATCHER === "true") {
@@ -1557,7 +1578,7 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
         }
         if (command === "/bin/launchctl") {
           calls.push(args);
-          writeFileSync(${JSON.stringify(callsPath)}, JSON.stringify(calls));
+          writeFileSync(callsPath, JSON.stringify(calls));
           if (process.env.INSTALL_SCENARIO === "live" || process.env.INSTALL_SCENARIO === "both") {
             if (args[0] === "bootstrap") watcher = childProcess.spawn("/bin/zsh", [join(process.env.HOME, "Library/Application Support/AgentDeck/watcher-launch.sh")], { env: { ...process.env, CHILD_WATCHER: "true", NODE_OPTIONS: "--import=" + JSON.stringify(${JSON.stringify(mockPath)}) }, stdio: "ignore" });
             watcher?.unref();
@@ -1575,144 +1596,175 @@ test("macOS watcher update fails before stopping on preflight failure, migrates 
       syncBuiltinESMExports();
     `,
     );
-    const support = join(root, "Library/Application Support");
-    const legacy = join(support, "CodexDeck");
-    const current = join(support, "AgentDeck");
-    const legacyPlist = join(root, "Library/LaunchAgents/com.simeo.codex-deck.watcher.plist");
     const exists = (path: string) =>
       stat(path).then(
         () => true,
         () => false,
       );
-    // A pre-rename install: private files, user icons, the old runtime, and a lock left by a killed watcher.
-    await mkdir(join(legacy, "icons"), { recursive: true, mode: 0o700 });
-    await mkdir(join(legacy, "watcher.lock"), { mode: 0o700 });
-    await writeFile(join(legacy, "watcher.lock/pid"), "999999\n");
-    await writeFile(join(legacy, "t3code.json"), '{"token":"legacy-fixture"}\n', { mode: 0o600 });
-    await writeFile(join(legacy, "opencode-identity.key"), Buffer.alloc(32, 7), { mode: 0o600 });
-    await writeFile(
-      join(legacy, "host.json"),
-      '{"hostId":"8d3c8f7e-4b4e-4a49-9c43-2d1b1f6d1a10","hostName":"fixture"}\n',
-    );
-    await writeFile(join(legacy, "icons/FAST.svg"), "<svg/>");
-    await writeFile(join(legacy, "codex-deck-macos.mjs"), "// old runtime\n");
-    await mkdir(dirname(legacyPlist), { recursive: true });
-    await writeFile(legacyPlist, "<plist/>\n");
-    for (const scenario of ["preflight", "busy", "live", "bootstrap", "no-ready", "both"]) {
-      const preflightFails = scenario === "preflight";
-      await writeFile(callsPath, "[]");
-      if (scenario === "both") {
-        await mkdir(join(legacy, "watcher.lock"), { recursive: true, mode: 0o700 });
-        await writeFile(join(legacy, "watcher.lock/pid"), `${process.pid}\n`);
-        await writeFile(join(legacy, "t3code.json"), '{"token":"stale-fixture"}\n', { mode: 0o600 });
-      }
-      let connect: ReturnType<typeof spawn> | undefined;
-      if (scenario === "live") {
-        // A T3 connect command still pairing after both watchers stopped; it releases its lock when done.
-        connect = spawn(
-          process.execPath,
-          [
-            "-e",
-            `const fs = require("node:fs"), [calls, legacy, seen] = process.argv.slice(1);
-            const lock = legacy + "/t3code-connect.lock";
-            fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "a".repeat(32) }), { mode: 0o600 });
-            const timer = setInterval(() => {
-              let stopped = 0;
-              try { stopped = JSON.parse(fs.readFileSync(calls, "utf8")).length; } catch {}
-              if (stopped < 2) return;
-              clearInterval(timer);
-              setTimeout(() => { fs.writeFileSync(seen, String(fs.existsSync(legacy))); fs.rmSync(lock, { force: true }); }, 400);
-            }, 10);`,
-            callsPath,
-            legacy,
-            join(root, "legacy-during-connect"),
-          ],
-          { stdio: "ignore" },
-        );
-        const lockDeadline = Date.now() + 15_000;
-        while (!(await exists(join(legacy, "t3code-connect.lock")))) {
-          if (connect.exitCode !== null) {
-            throw new Error(`fixture connect process exited with ${connect.exitCode}`);
+    await Promise.all(
+      ["preflight", "busy", "live", "bootstrap", "no-ready", "both"].map(async (scenario) => {
+        const scenarioRoot = await realpath(await mkdtemp(join(tmpdir(), `codex-watcher-install-${scenario}-`)));
+        let connect: ReturnType<typeof spawn> | undefined;
+        try {
+          // The installed launch script only searches fixed Node locations; give the fixture HOME one so the
+          // test does not depend on Homebrew or a Codex app providing Node 24 on this machine.
+          const fixtureNode = join(scenarioRoot, ".nvm/versions/node/v24.0.0/bin");
+          await mkdir(fixtureNode, { recursive: true });
+          await symlink(process.execPath, join(fixtureNode, "node"));
+          const callsPath = join(scenarioRoot, "calls.json");
+          await writeFile(callsPath, "[]");
+          const support = join(scenarioRoot, "Library/Application Support");
+          const legacy = join(support, "CodexDeck");
+          const current = join(support, "AgentDeck");
+          const legacyPlist = join(scenarioRoot, "Library/LaunchAgents/com.simeo.codex-deck.watcher.plist");
+          if (scenario === "both") {
+            // Seed both an existing migrated state root and a stale legacy directory.
+            await mkdir(join(current, "icons"), { recursive: true, mode: 0o700 });
+            await writeFile(join(current, "t3code.json"), '{"token":"legacy-fixture"}\n', { mode: 0o600 });
+            await writeFile(join(current, "opencode-identity.key"), Buffer.alloc(32, 7), { mode: 0o600 });
+            await writeFile(
+              join(current, "host.json"),
+              '{"hostId":"8d3c8f7e-4b4e-4a49-9c43-2d1b1f6d1a10","hostName":"fixture"}\n',
+            );
+            await writeFile(join(current, "icons/FAST.svg"), "<svg/>");
+            await mkdir(join(legacy, "watcher.lock"), { recursive: true, mode: 0o700 });
+            await writeFile(join(legacy, "watcher.lock/pid"), `${process.pid}\n`);
+            await writeFile(join(legacy, "t3code.json"), '{"token":"stale-fixture"}\n', { mode: 0o600 });
+          } else {
+            // A pre-rename install: private files, user icons, the old runtime, and a lock left by a killed watcher.
+            await mkdir(join(legacy, "icons"), { recursive: true, mode: 0o700 });
+            await mkdir(join(legacy, "watcher.lock"), { mode: 0o700 });
+            await writeFile(join(legacy, "watcher.lock/pid"), "999999\n");
+            await writeFile(join(legacy, "t3code.json"), '{"token":"legacy-fixture"}\n', { mode: 0o600 });
+            await writeFile(join(legacy, "opencode-identity.key"), Buffer.alloc(32, 7), { mode: 0o600 });
+            await writeFile(
+              join(legacy, "host.json"),
+              '{"hostId":"8d3c8f7e-4b4e-4a49-9c43-2d1b1f6d1a10","hostName":"fixture"}\n',
+            );
+            await writeFile(join(legacy, "icons/FAST.svg"), "<svg/>");
+            await writeFile(join(legacy, "codex-deck-macos.mjs"), "// old runtime\n");
+            await mkdir(dirname(legacyPlist), { recursive: true });
+            await writeFile(legacyPlist, "<plist/>\n");
           }
-          if (Date.now() >= lockDeadline) throw new Error("fixture connect process did not create its lock");
-          await new Promise((resolve) => setTimeout(resolve, 10));
+          const preflightFails = scenario === "preflight";
+          if (scenario === "live") {
+            // A T3 connect command still pairing after both watchers stopped; it releases its lock when done.
+            connect = spawn(
+              process.execPath,
+              [
+                "-e",
+                `const fs = require("node:fs"), [calls, legacy, seen] = process.argv.slice(1);
+                const lock = legacy + "/t3code-connect.lock";
+                fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "a".repeat(32) }), { mode: 0o600 });
+                const timer = setInterval(() => {
+                  let stopped = 0;
+                  try { stopped = JSON.parse(fs.readFileSync(calls, "utf8")).length; } catch {}
+                  if (stopped < 2) return;
+                  clearInterval(timer);
+                  setTimeout(() => { fs.writeFileSync(seen, String(fs.existsSync(legacy))); fs.rmSync(lock, { force: true }); }, 400);
+                }, 10);`,
+                callsPath,
+                legacy,
+                join(scenarioRoot, "legacy-during-connect"),
+              ],
+              { stdio: "ignore" },
+            );
+            const lockDeadline = Date.now() + 15_000;
+            while (!(await exists(join(legacy, "t3code-connect.lock")))) {
+              if (connect.exitCode !== null) {
+                throw new Error(`fixture connect process exited with ${connect.exitCode}`);
+              }
+              if (Date.now() >= lockDeadline) throw new Error("fixture connect process did not create its lock");
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+          }
+          const result = await runNodeAsync(["--import", mockPath, fixtureRuntime, "install"], {
+            env: {
+              ...process.env,
+              HOME: scenarioRoot,
+              CALLS_PATH: callsPath,
+              PREFLIGHT_FAIL: String(preflightFails),
+              INSTALL_SCENARIO: scenario,
+            },
+            timeout: 35_000,
+          });
+          assert.equal(result.status, scenario === "live" || scenario === "both" ? 0 : 1, result.stderr);
+          const calls = JSON.parse(await readFile(callsPath, "utf8")) as string[][];
+          if (preflightFails || scenario === "busy") {
+            assert.equal(await exists(current), false, `${scenario} must not move the legacy state root`);
+            assert.equal(await readFile(join(legacy, "t3code.json"), "utf8"), '{"token":"legacy-fixture"}\n');
+            assert.equal(await exists(legacyPlist), true);
+          }
+          if (preflightFails) {
+            assert.match(result.stderr, /fixture runtime preflight failure/);
+            assert.deepEqual(calls, [], "preflight failure must not stop the existing service");
+          } else if (scenario === "busy") {
+            assert.match(result.stderr, /runtime was left unchanged/);
+            assert.deepEqual(
+              calls.map((args) => args[0]),
+              ["bootout", "print"],
+            );
+            assert.match(calls[0]![1]!, /com\.simeo\.codex-deck\.watcher$/);
+          } else if (scenario === "no-ready") {
+            assert.match(result.stderr, /did not acquire its lock and confirm startup/);
+            assert.doesNotMatch(result.stdout, /installed and watcher running/);
+            assert.ok(calls.some((args) => args[0] === "bootstrap"));
+            assert.ok(calls.some((args) => args[0] === "print"));
+          } else if (scenario === "live") {
+            assert.match(result.stdout, /installed and watcher running/);
+            assert.match(result.stdout, /Moved Agent Deck data/);
+            assert.equal(
+              await readFile(join(scenarioRoot, "legacy-during-connect"), "utf8"),
+              "true",
+              "the state root must not move while a T3 connect command holds its lock",
+            );
+            assert.deepEqual(
+              calls.slice(0, 2).map((args) => args[0]),
+              ["bootout", "bootout"],
+            );
+            assert.match(calls[0]![1]!, /com\.simeo\.codex-deck\.watcher$/);
+            assert.match(calls[1]![1]!, /com\.xonika9\.agent-deck\.watcher$/);
+            assert.equal(await readFile(join(scenarioRoot, "watcher-exited"), "utf8"), "exited");
+            await assert.rejects(readFile(join(current, "watcher.lock/pid")));
+            assert.equal(await exists(legacy), false, "the legacy state root is moved, not copied");
+            assert.equal(await exists(legacyPlist), false, "the old LaunchAgent plist is removed");
+            assert.equal(await exists(join(current, "codex-deck-macos.mjs")), false, "the old runtime is removed");
+            assert.equal(await exists(join(current, "agent-deck-macos.mjs")), true);
+            assert.match(
+              await readFile(join(scenarioRoot, "Library/LaunchAgents/com.xonika9.agent-deck.watcher.plist"), "utf8"),
+              /<string>com\.xonika9\.agent-deck\.watcher<\/string>[\s\S]*AgentDeck\/watcher-launch\.sh/,
+            );
+            assert.equal(await readFile(join(current, "t3code.json"), "utf8"), '{"token":"legacy-fixture"}\n');
+            assert.equal(await readFile(join(current, "icons/FAST.svg"), "utf8"), "<svg/>");
+            assert.equal(
+              JSON.parse(await readFile(join(current, "host.json"), "utf8")).hostId,
+              "8d3c8f7e-4b4e-4a49-9c43-2d1b1f6d1a10",
+            );
+            assert.equal((await stat(current)).mode & 0o777, 0o700);
+            for (const name of ["t3code.json", "opencode-identity.key"]) {
+              assert.equal((await stat(join(current, name))).mode & 0o777, 0o600, `${name} keeps its private mode`);
+            }
+          } else if (scenario === "both") {
+            assert.match(result.stdout, /installed and watcher running/);
+            assert.match(result.stderr, /Both .*CodexDeck and .*AgentDeck exist/);
+            assert.equal(await readFile(join(legacy, "t3code.json"), "utf8"), '{"token":"stale-fixture"}\n');
+            assert.equal(await readFile(join(current, "t3code.json"), "utf8"), '{"token":"legacy-fixture"}\n');
+          } else {
+            assert.match(result.stderr, /partially failed after stopping the old service/);
+            assert.deepEqual(
+              calls.map((args) => args[0]),
+              ["bootout", "bootout", "bootstrap"],
+            );
+          }
+        } finally {
+          if (connect && connect.exitCode === null) {
+            connect.kill();
+            await once(connect, "exit").catch(() => {});
+          }
+          await rm(scenarioRoot, { recursive: true, force: true });
         }
-      }
-      const result = spawnSync(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
-        env: { ...process.env, HOME: root, PREFLIGHT_FAIL: String(preflightFails), INSTALL_SCENARIO: scenario },
-        encoding: "utf8",
-        timeout: 35_000,
-      });
-      connect?.kill();
-      assert.equal(result.status, scenario === "live" || scenario === "both" ? 0 : 1, result.stderr);
-      const calls = JSON.parse(await readFile(callsPath, "utf8")) as string[][];
-      if (preflightFails || scenario === "busy") {
-        assert.equal(await exists(current), false, `${scenario} must not move the legacy state root`);
-        assert.equal(await readFile(join(legacy, "t3code.json"), "utf8"), '{"token":"legacy-fixture"}\n');
-        assert.equal(await exists(legacyPlist), true);
-      }
-      if (preflightFails) {
-        assert.match(result.stderr, /fixture runtime preflight failure/);
-        assert.deepEqual(calls, [], "preflight failure must not stop the existing service");
-      } else if (scenario === "busy") {
-        assert.match(result.stderr, /runtime was left unchanged/);
-        assert.deepEqual(
-          calls.map((args) => args[0]),
-          ["bootout", "print"],
-        );
-        assert.match(calls[0]![1]!, /com\.simeo\.codex-deck\.watcher$/);
-      } else if (scenario === "no-ready") {
-        assert.match(result.stderr, /did not acquire its lock and confirm startup/);
-        assert.doesNotMatch(result.stdout, /installed and watcher running/);
-        assert.ok(calls.some((args) => args[0] === "bootstrap"));
-        assert.ok(calls.some((args) => args[0] === "print"));
-      } else if (scenario === "live") {
-        assert.match(result.stdout, /installed and watcher running/);
-        assert.match(result.stdout, /Moved Agent Deck data/);
-        assert.equal(
-          await readFile(join(root, "legacy-during-connect"), "utf8"),
-          "true",
-          "the state root must not move while a T3 connect command holds its lock",
-        );
-        assert.deepEqual(
-          calls.slice(0, 2).map((args) => args[0]),
-          ["bootout", "bootout"],
-        );
-        assert.match(calls[0]![1]!, /com\.simeo\.codex-deck\.watcher$/);
-        assert.match(calls[1]![1]!, /com\.xonika9\.agent-deck\.watcher$/);
-        assert.equal(await readFile(join(root, "watcher-exited"), "utf8"), "exited");
-        await assert.rejects(readFile(join(current, "watcher.lock/pid")));
-        assert.equal(await exists(legacy), false, "the legacy state root is moved, not copied");
-        assert.equal(await exists(legacyPlist), false, "the old LaunchAgent plist is removed");
-        assert.equal(await exists(join(current, "codex-deck-macos.mjs")), false, "the old runtime is removed");
-        assert.equal(await exists(join(current, "agent-deck-macos.mjs")), true);
-        assert.match(
-          await readFile(join(root, "Library/LaunchAgents/com.xonika9.agent-deck.watcher.plist"), "utf8"),
-          /<string>com\.xonika9\.agent-deck\.watcher<\/string>[\s\S]*AgentDeck\/watcher-launch\.sh/,
-        );
-        assert.equal(await readFile(join(current, "t3code.json"), "utf8"), '{"token":"legacy-fixture"}\n');
-        assert.equal(await readFile(join(current, "icons/FAST.svg"), "utf8"), "<svg/>");
-        assert.equal(
-          JSON.parse(await readFile(join(current, "host.json"), "utf8")).hostId,
-          "8d3c8f7e-4b4e-4a49-9c43-2d1b1f6d1a10",
-        );
-        assert.equal((await stat(current)).mode & 0o777, 0o700);
-        for (const name of ["t3code.json", "opencode-identity.key"]) {
-          assert.equal((await stat(join(current, name))).mode & 0o777, 0o600, `${name} keeps its private mode`);
-        }
-      } else if (scenario === "both") {
-        assert.match(result.stdout, /installed and watcher running/);
-        assert.match(result.stderr, /Both .*CodexDeck and .*AgentDeck exist/);
-        assert.equal(await readFile(join(legacy, "t3code.json"), "utf8"), '{"token":"stale-fixture"}\n');
-        assert.equal(await readFile(join(current, "t3code.json"), "utf8"), '{"token":"legacy-fixture"}\n');
-      } else {
-        assert.match(result.stderr, /partially failed after stopping the old service/);
-        assert.deepEqual(
-          calls.map((args) => args[0]),
-          ["bootout", "bootout", "bootstrap"],
-        );
-      }
-    }
+      }),
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1724,11 +1776,7 @@ test("macOS launcher rejects discovery redirects and accepts a valid loopback fi
   const root = await realpath(await mkdtemp(join(tmpdir(), "codex-launcher-redirect-")));
   context.after(() => rm(root, { recursive: true, force: true }));
   const runtime = join(root, "runtime.mjs");
-  await build({
-    entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-    outfile: runtime,
-    ...buildOptions("macos", true),
-  });
+  await writeMacosRuntime(runtime);
   const app = join(root, "Codex.app");
   await mkdir(join(app, "Contents/MacOS"), { recursive: true });
   await writeFile(
@@ -1855,11 +1903,7 @@ test("macOS Codex termination treats ESRCH as exited, propagates EPERM, and neve
     );
     await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
     const runtime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: runtime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(runtime);
     const mockPath = join(root, "mock.mjs");
     await writeFile(
       mockPath,
@@ -2046,11 +2090,7 @@ test("macOS launcher atomic state writes clean temporaries on failure and succee
     await mkdir(fixtureNode, { recursive: true });
     await symlink(process.execPath, join(fixtureNode, "node"));
     const fixtureRuntime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: fixtureRuntime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(fixtureRuntime);
     const mockPath = join(root, "mock.mjs");
     await writeFile(
       mockPath,
@@ -2221,11 +2261,7 @@ test("macOS launcher parses real ps output under a non-English locale", {
     );
     await writeFile(join(app, "Contents/MacOS/Codex"), "fixture executable");
     const runtime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: runtime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(runtime);
     const mockPath = join(root, "mock.mjs");
     const psLocalesPath = join(root, "ps-locales.json");
     await writeFile(
@@ -2294,11 +2330,7 @@ test("macOS launcher aborts legacy state migration when T3 connect lock stays ac
     await mkdir(fixtureNode, { recursive: true });
     await symlink(process.execPath, join(fixtureNode, "node"));
     const fixtureRuntime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: fixtureRuntime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(fixtureRuntime);
     const support = join(root, "Library/Application Support");
     const legacy = join(support, "CodexDeck");
     const current = join(support, "AgentDeck");
@@ -2384,11 +2416,7 @@ test("macOS watcher refuses symlink and FIFO watcher.log targets without overwri
   const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-log-hardening-")));
   try {
     const runtime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: runtime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(runtime);
     const mockPath = join(root, "mock.mjs");
     await writeFile(
       mockPath,
@@ -2503,11 +2531,7 @@ test("macOS launcher runtime staging enforces mode 0700, ignores stale PID temp 
     await mkdir(fixtureNode, { recursive: true });
     await symlink(process.execPath, join(fixtureNode, "node"));
     const fixtureRuntime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: fixtureRuntime,
-      ...buildOptions("macos", true),
-    });
+    await writeMacosRuntime(fixtureRuntime);
     const stateRoot = join(root, "Library/Application Support/AgentDeck");
     const launchAgents = join(root, "Library/LaunchAgents");
     await mkdir(stateRoot, { recursive: true, mode: 0o700 });
@@ -2679,9 +2703,6 @@ test("macOS launcher waits for a stopped current watcher to exit before bootstra
   skip: process.platform !== "darwin",
 }, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "codex-watcher-reinstall-")));
-  const spawnedChildren = new Set<ReturnType<typeof spawn>>();
-  const trackedWatcherPids = new Set<number>();
-  const newWatcherPidPath = join(root, "new-watcher.pid");
   const isPidAlive = (pid: number): boolean => {
     try {
       process.kill(pid, 0);
@@ -2712,28 +2733,9 @@ test("macOS launcher waits for a stopped current watcher to exit before bootstra
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
   };
-  const readTrackedWatcherPid = async (): Promise<number | null> => {
-    const pid = Number((await readFile(newWatcherPidPath, "utf8").catch(() => "")).trim());
-    if (!Number.isInteger(pid) || pid <= 0) return null;
-    trackedWatcherPids.add(pid);
-    return pid;
-  };
   try {
-    const fixtureNode = join(root, ".nvm/versions/node/v24.0.0/bin");
-    await mkdir(fixtureNode, { recursive: true });
-    await symlink(process.execPath, join(fixtureNode, "node"));
     const fixtureRuntime = join(root, "runtime.mjs");
-    await build({
-      entryPoints: [fileURLToPath(new URL("../launcher/macos/agent-deck-macos.ts", import.meta.url))],
-      outfile: fixtureRuntime,
-      ...buildOptions("macos", true),
-    });
-
-    const stateRoot = join(root, "Library/Application Support/AgentDeck");
-    const launchAgents = join(root, "Library/LaunchAgents");
-    await mkdir(stateRoot, { recursive: true, mode: 0o700 });
-    await mkdir(launchAgents, { recursive: true });
-    const installedRuntime = join(stateRoot, "agent-deck-macos.mjs");
+    await writeMacosRuntime(fixtureRuntime);
 
     const oldWatcherSource = `import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -2757,8 +2759,6 @@ setInterval(() => {}, 10_000);
 `;
 
     const mockPath = join(root, "mock.mjs");
-    const callsPath = join(root, "calls.json");
-    const bootstrapStatePath = join(root, "bootstrap-state.json");
     await writeFile(
       mockPath,
       `
@@ -2880,161 +2880,234 @@ setInterval(() => {}, 10_000);
       `,
     );
 
-    const runInstall = async (extraEnv: Record<string, string>) => {
-      await writeFile(callsPath, "[]");
-      await rm(bootstrapStatePath, { force: true });
-      await rm(newWatcherPidPath, { force: true });
-      const child = spawn(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
-        env: {
-          ...process.env,
-          HOME: root,
-          FIXTURE_STATE_ROOT: stateRoot,
-          CALLS_PATH: callsPath,
-          BOOTSTRAP_STATE_PATH: bootstrapStatePath,
-          FIXTURE_RUNTIME: fixtureRuntime,
-          NEW_WATCHER_PID_PATH: newWatcherPidPath,
-          ...extraEnv,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      spawnedChildren.add(child);
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (chunk) => {
-        stdout += chunk;
-      });
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk;
-      });
-      const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
-      try {
-        const { code, signal } = await new Promise<{ code: number | null; signal: string | null }>((resolve) => {
-          child.once("close", (code, signal) => resolve({ code, signal }));
+    const withScenarioRoot = async (
+      tag: string,
+      fn: (ctx: {
+        scenarioRoot: string;
+        stateRoot: string;
+        installedRuntime: string;
+        callsPath: string;
+        bootstrapStatePath: string;
+        spawnedChildren: Set<ReturnType<typeof spawn>>;
+        runInstall: (extraEnv: Record<string, string>) => Promise<{
+          status: number | null;
+          signal: string | null;
+          stdout: string;
+          stderr: string;
+        }>;
+        spawnOldWatcher: (mode: "delayed-exit" | "ignore") => Promise<{
+          child: ReturnType<typeof spawn>;
+          exitedPath: string;
+        }>;
+      }) => Promise<void>,
+    ) => {
+      const scenarioRoot = await realpath(await mkdtemp(join(tmpdir(), `codex-watcher-reinstall-${tag}-`)));
+      const spawnedChildren = new Set<ReturnType<typeof spawn>>();
+      const trackedWatcherPids = new Set<number>();
+      const stateRoot = join(scenarioRoot, "Library/Application Support/AgentDeck");
+      const launchAgents = join(scenarioRoot, "Library/LaunchAgents");
+      const installedRuntime = join(stateRoot, "agent-deck-macos.mjs");
+      const callsPath = join(scenarioRoot, "calls.json");
+      const bootstrapStatePath = join(scenarioRoot, "bootstrap-state.json");
+      const newWatcherPidPath = join(scenarioRoot, "new-watcher.pid");
+      const readTrackedWatcherPid = async (): Promise<number | null> => {
+        const pid = Number((await readFile(newWatcherPidPath, "utf8").catch(() => "")).trim());
+        if (!Number.isInteger(pid) || pid <= 0) return null;
+        trackedWatcherPids.add(pid);
+        return pid;
+      };
+      const runInstall = async (extraEnv: Record<string, string>) => {
+        await writeFile(callsPath, "[]");
+        await rm(bootstrapStatePath, { force: true });
+        await rm(newWatcherPidPath, { force: true });
+        const child = spawn(process.execPath, ["--import", mockPath, fixtureRuntime, "install"], {
+          env: {
+            ...process.env,
+            HOME: scenarioRoot,
+            FIXTURE_STATE_ROOT: stateRoot,
+            CALLS_PATH: callsPath,
+            BOOTSTRAP_STATE_PATH: bootstrapStatePath,
+            FIXTURE_RUNTIME: fixtureRuntime,
+            NEW_WATCHER_PID_PATH: newWatcherPidPath,
+            ...extraEnv,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
         });
-        return { status: code, signal, stdout, stderr };
-      } finally {
-        clearTimeout(timer);
-        spawnedChildren.delete(child);
-        const watcherPid = await readTrackedWatcherPid();
-        if (watcherPid !== null) {
-          await stopWatcherPid(watcherPid);
-          if (!isPidAlive(watcherPid)) trackedWatcherPids.delete(watcherPid);
+        spawnedChildren.add(child);
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+        try {
+          const { code, signal } = await new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+            child.once("close", (code, signal) => resolve({ code, signal }));
+          });
+          return { status: code, signal, stdout, stderr };
+        } finally {
+          clearTimeout(timer);
+          spawnedChildren.delete(child);
+          const watcherPid = await readTrackedWatcherPid();
+          if (watcherPid !== null) {
+            await stopWatcherPid(watcherPid);
+            if (!isPidAlive(watcherPid)) trackedWatcherPids.delete(watcherPid);
+          }
+          await rm(join(stateRoot, "watcher.lock"), { recursive: true, force: true });
         }
-        await rm(join(stateRoot, "watcher.lock"), { recursive: true, force: true });
+      };
+      const spawnOldWatcher = async (mode: "delayed-exit" | "ignore") => {
+        await writeFile(installedRuntime, oldWatcherSource, { mode: 0o700 });
+        const readyPath = join(scenarioRoot, `old-ready-${tag}`);
+        const exitedPath = join(scenarioRoot, `old-exited-${tag}`);
+        const child = spawn(process.execPath, [installedRuntime, stateRoot, readyPath, exitedPath, mode], {
+          stdio: "ignore",
+        });
+        spawnedChildren.add(child);
+        const deadline = Date.now() + 10_000;
+        while (
+          !(await stat(readyPath).then(
+            () => true,
+            () => false,
+          ))
+        ) {
+          if (child.exitCode !== null) throw new Error(`old watcher exited early with code ${child.exitCode}`);
+          if (Date.now() >= deadline) throw new Error("old watcher did not create watcher.lock in time");
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        return { child, exitedPath };
+      };
+      try {
+        const fixtureNode = join(scenarioRoot, ".nvm/versions/node/v24.0.0/bin");
+        await mkdir(fixtureNode, { recursive: true });
+        await symlink(process.execPath, join(fixtureNode, "node"));
+        await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+        await mkdir(launchAgents, { recursive: true });
+        await fn({
+          scenarioRoot,
+          stateRoot,
+          installedRuntime,
+          callsPath,
+          bootstrapStatePath,
+          spawnedChildren,
+          runInstall,
+          spawnOldWatcher,
+        });
+      } finally {
+        for (const child of spawnedChildren) {
+          if (child.exitCode === null) child.kill("SIGKILL");
+        }
+        await readTrackedWatcherPid();
+        for (const pid of trackedWatcherPids) {
+          await stopWatcherPid(pid);
+        }
+        await rm(scenarioRoot, { recursive: true, force: true });
       }
     };
 
-    const spawnOldWatcher = async (mode: "delayed-exit" | "ignore", tag: string) => {
-      await writeFile(installedRuntime, oldWatcherSource, { mode: 0o700 });
-      const readyPath = join(root, `old-ready-${tag}`);
-      const exitedPath = join(root, `old-exited-${tag}`);
-      const child = spawn(process.execPath, [installedRuntime, stateRoot, readyPath, exitedPath, mode], {
-        stdio: "ignore",
-      });
-      spawnedChildren.add(child);
-      const deadline = Date.now() + 10_000;
-      while (
-        !(await stat(readyPath).then(
-          () => true,
-          () => false,
-        ))
-      ) {
-        if (child.exitCode !== null) throw new Error(`old watcher exited early with code ${child.exitCode}`);
-        if (Date.now() >= deadline) throw new Error("old watcher did not create watcher.lock in time");
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      return { child, exitedPath };
-    };
-
-    // 1. Old current watcher takes ~350 ms after launchctl bootout to release watcher.lock and exit.
-    const delayed = await spawnOldWatcher("delayed-exit", "delayed");
-    const delayedResult = await runInstall({
-      OLD_WATCHER_PID: String(delayed.child.pid),
-      OLD_EXITED_PATH: delayed.exitedPath,
-    });
-    assert.equal(delayedResult.status, 0, delayedResult.stderr || delayedResult.stdout);
-    assert.match(delayedResult.stdout, /LaunchAgent installed and watcher running/);
-    if (delayed.child.exitCode === null) {
-      await once(delayed.child, "exit", { signal: AbortSignal.timeout(5_000) });
-    }
-    assert.equal(delayed.child.exitCode, 0, "old watcher must have exited cleanly");
-    spawnedChildren.delete(delayed.child);
-    const bootstrapState = JSON.parse(await readFile(bootstrapStatePath, "utf8")) as {
-      oldPidAlive: boolean;
-      oldPsCommand: string;
-      oldExited: boolean;
-      lockExists: boolean;
-      runtimeUpdated: boolean;
-    };
-    assert.equal(bootstrapState.oldExited, true, "install must wait for delayed old watcher shutdown before bootstrap");
-    assert.equal(bootstrapState.oldPidAlive, false, "old watcher PID must be gone before launchctl bootstrap");
-    assert.equal(
-      bootstrapState.oldPsCommand.includes("agent-deck-macos.mjs"),
-      false,
-      "ps must no longer report the old watcher before launchctl bootstrap",
-    );
-    assert.equal(bootstrapState.lockExists, false, "old watcher.lock must be released before launchctl bootstrap");
-    assert.equal(bootstrapState.runtimeUpdated, true, "new runtime must be staged before launchctl bootstrap");
-
-    // 2. Corrupt lock and unrelated live PID (PID reuse) must not stall or block reinstall.
     const oldLockTime = new Date(Date.now() - 60_000);
-    await mkdir(join(stateRoot, "watcher.lock"), { recursive: true, mode: 0o700 });
-    await writeFile(join(stateRoot, "watcher.lock/pid"), "not-a-pid\n", { mode: 0o600 });
-    await utimes(join(stateRoot, "watcher.lock"), oldLockTime, oldLockTime);
-    const corruptResult = await runInstall({});
-    assert.equal(corruptResult.status, 0, corruptResult.stderr || corruptResult.stdout);
-    assert.match(corruptResult.stdout, /LaunchAgent installed and watcher running/);
-
-    const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 10_000)"], { stdio: "ignore" });
-    spawnedChildren.add(unrelated);
-    try {
-      assert.ok(unrelated.pid);
-      await mkdir(join(stateRoot, "watcher.lock"), { recursive: true, mode: 0o700 });
-      await writeFile(join(stateRoot, "watcher.lock/pid"), `${unrelated.pid}\n`, { mode: 0o600 });
-      await utimes(join(stateRoot, "watcher.lock"), oldLockTime, oldLockTime);
-      const unrelatedResult = await runInstall({});
-      assert.equal(unrelatedResult.status, 0, unrelatedResult.stderr || unrelatedResult.stdout);
-      assert.match(unrelatedResult.stdout, /LaunchAgent installed and watcher running/);
-    } finally {
-      unrelated.kill("SIGKILL");
-      await once(unrelated, "exit").catch(() => {});
-      spawnedChildren.delete(unrelated);
-    }
-
-    // 3. A stuck current watcher that ignores SIGTERM aborts install after the bounded timeout before staging/bootstrap.
-    const stuck = await spawnOldWatcher("ignore", "stuck");
-    try {
-      const stuckResult = await runInstall({
-        OLD_WATCHER_PID: String(stuck.child.pid),
-        OLD_EXITED_PATH: stuck.exitedPath,
-        FAST_TIMEOUT: "true",
-      });
-      assert.equal(stuckResult.status, 1, stuckResult.stderr || stuckResult.stdout);
-      assert.match(stuckResult.stderr, new RegExp(`The old watcher \\(PID ${stuck.child.pid}\\) did not exit\\.`));
-      const calls = JSON.parse(await readFile(callsPath, "utf8")) as string[][];
-      assert.equal(
-        calls.some((args) => args[0] === "bootstrap"),
-        false,
-        "launchctl bootstrap must not run when the old watcher fails to exit",
-      );
-      assert.equal(
-        await readFile(installedRuntime, "utf8"),
-        oldWatcherSource,
-        "existing runtime must remain untouched when waiting for old watcher exit times out",
-      );
-    } finally {
-      stuck.child.kill("SIGKILL");
-      await once(stuck.child, "exit").catch(() => {});
-      spawnedChildren.delete(stuck.child);
-    }
+    await Promise.all([
+      // 1. Old current watcher takes ~350 ms after launchctl bootout to release watcher.lock and exit.
+      withScenarioRoot("delayed", async ({ bootstrapStatePath, spawnedChildren, runInstall, spawnOldWatcher }) => {
+        const delayed = await spawnOldWatcher("delayed-exit");
+        const delayedResult = await runInstall({
+          OLD_WATCHER_PID: String(delayed.child.pid),
+          OLD_EXITED_PATH: delayed.exitedPath,
+        });
+        assert.equal(delayedResult.status, 0, delayedResult.stderr || delayedResult.stdout);
+        assert.match(delayedResult.stdout, /LaunchAgent installed and watcher running/);
+        if (delayed.child.exitCode === null) {
+          await once(delayed.child, "exit", { signal: AbortSignal.timeout(5_000) });
+        }
+        assert.equal(delayed.child.exitCode, 0, "old watcher must have exited cleanly");
+        spawnedChildren.delete(delayed.child);
+        const bootstrapState = JSON.parse(await readFile(bootstrapStatePath, "utf8")) as {
+          oldPidAlive: boolean;
+          oldPsCommand: string;
+          oldExited: boolean;
+          lockExists: boolean;
+          runtimeUpdated: boolean;
+        };
+        assert.equal(
+          bootstrapState.oldExited,
+          true,
+          "install must wait for delayed old watcher shutdown before bootstrap",
+        );
+        assert.equal(bootstrapState.oldPidAlive, false, "old watcher PID must be gone before launchctl bootstrap");
+        assert.equal(
+          bootstrapState.oldPsCommand.includes("agent-deck-macos.mjs"),
+          false,
+          "ps must no longer report the old watcher before launchctl bootstrap",
+        );
+        assert.equal(bootstrapState.lockExists, false, "old watcher.lock must be released before launchctl bootstrap");
+        assert.equal(bootstrapState.runtimeUpdated, true, "new runtime must be staged before launchctl bootstrap");
+      }),
+      // 2. Corrupt lock must not stall or block reinstall.
+      withScenarioRoot("corrupt", async ({ stateRoot, runInstall }) => {
+        await mkdir(join(stateRoot, "watcher.lock"), { recursive: true, mode: 0o700 });
+        await writeFile(join(stateRoot, "watcher.lock/pid"), "not-a-pid\n", { mode: 0o600 });
+        await utimes(join(stateRoot, "watcher.lock"), oldLockTime, oldLockTime);
+        const corruptResult = await runInstall({});
+        assert.equal(corruptResult.status, 0, corruptResult.stderr || corruptResult.stdout);
+        assert.match(corruptResult.stdout, /LaunchAgent installed and watcher running/);
+      }),
+      // 3. Unrelated live PID (PID reuse) must not stall or block reinstall.
+      withScenarioRoot("unrelated", async ({ stateRoot, spawnedChildren, runInstall }) => {
+        const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 10_000)"], { stdio: "ignore" });
+        spawnedChildren.add(unrelated);
+        try {
+          assert.ok(unrelated.pid);
+          await mkdir(join(stateRoot, "watcher.lock"), { recursive: true, mode: 0o700 });
+          await writeFile(join(stateRoot, "watcher.lock/pid"), `${unrelated.pid}\n`, { mode: 0o600 });
+          await utimes(join(stateRoot, "watcher.lock"), oldLockTime, oldLockTime);
+          const unrelatedResult = await runInstall({});
+          assert.equal(unrelatedResult.status, 0, unrelatedResult.stderr || unrelatedResult.stdout);
+          assert.match(unrelatedResult.stdout, /LaunchAgent installed and watcher running/);
+        } finally {
+          unrelated.kill("SIGKILL");
+          await once(unrelated, "exit").catch(() => {});
+          spawnedChildren.delete(unrelated);
+        }
+      }),
+      // 4. A stuck current watcher that ignores SIGTERM aborts install after the bounded timeout before staging/bootstrap.
+      withScenarioRoot(
+        "stuck",
+        async ({ installedRuntime, callsPath, spawnedChildren, runInstall, spawnOldWatcher }) => {
+          const stuck = await spawnOldWatcher("ignore");
+          try {
+            const stuckResult = await runInstall({
+              OLD_WATCHER_PID: String(stuck.child.pid),
+              OLD_EXITED_PATH: stuck.exitedPath,
+              FAST_TIMEOUT: "true",
+            });
+            assert.equal(stuckResult.status, 1, stuckResult.stderr || stuckResult.stdout);
+            assert.match(
+              stuckResult.stderr,
+              new RegExp(`The old watcher \\(PID ${stuck.child.pid}\\) did not exit\\.`),
+            );
+            const calls = JSON.parse(await readFile(callsPath, "utf8")) as string[][];
+            assert.equal(
+              calls.some((args) => args[0] === "bootstrap"),
+              false,
+              "launchctl bootstrap must not run when the old watcher fails to exit",
+            );
+            assert.equal(
+              await readFile(installedRuntime, "utf8"),
+              oldWatcherSource,
+              "existing runtime must remain untouched when waiting for old watcher exit times out",
+            );
+          } finally {
+            stuck.child.kill("SIGKILL");
+            await once(stuck.child, "exit").catch(() => {});
+            spawnedChildren.delete(stuck.child);
+          }
+        },
+      ),
+    ]);
   } finally {
-    for (const child of spawnedChildren) {
-      if (child.exitCode === null) child.kill("SIGKILL");
-    }
-    await readTrackedWatcherPid();
-    for (const pid of trackedWatcherPids) {
-      await stopWatcherPid(pid);
-    }
     await rm(root, { recursive: true, force: true });
   }
 });
