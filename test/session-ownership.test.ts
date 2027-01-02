@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import fs, { appendFile, mkdir, mkdtemp, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import fs, { appendFile, mkdir, mkdtemp, rename, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -283,8 +284,15 @@ for (const failure of ["open error", "short read"] as const) {
       if (failNextRead) {
         failNextRead = false;
         const originalRead = handle.read.bind(handle);
-        context.mock.method(handle, "read", async (buffer: Buffer, offset: number, length: number, position: number) =>
-          originalRead(buffer, offset, Math.floor(length / 2), position),
+        let truncated = false;
+        context.mock.method(
+          handle,
+          "read",
+          async (buffer: Buffer, offset: number, length: number, position: number) => {
+            if (truncated) return { bytesRead: 0, buffer };
+            truncated = true;
+            return originalRead(buffer, offset, Math.floor(length / 2), position);
+          },
         );
       }
       return handle;
@@ -311,13 +319,20 @@ for (const failure of ["open error", "short read"] as const) {
 test("a short read ending on a valid record without a newline is recognized and reread next time", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "codex-deck-short-tail-"));
   const originalOpen = fs.open;
-  let reads = 0;
+  let opens = 0;
   const mockedOpen = context.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+    opens += 1;
+    const attempt = opens;
     const handle = await originalOpen(...args);
     const originalRead = handle.read.bind(handle);
+    let truncated = false;
     context.mock.method(handle, "read", async (buffer: Buffer, offset: number, length: number, position: number) => {
-      reads += 1;
-      return originalRead(buffer, offset, reads === 1 ? length - 1 : length, position);
+      if (attempt === 1) {
+        if (truncated) return { bytesRead: 0, buffer };
+        truncated = true;
+        return originalRead(buffer, offset, length - 1, position);
+      }
+      return originalRead(buffer, offset, length, position);
     });
     return handle;
   });
@@ -333,9 +348,11 @@ test("a short read ending on a valid record without a newline is recognized and 
     const index = new CodexSessionOwnershipIndex([root], 0);
     const value = snapshotFor(threadId, false);
     assert.equal((await index.annotate(value, now)).slots[0]!.status, "complete");
-    assert.equal(reads, 1);
+    assert.equal(opens, 1);
     assert.equal((await index.annotate(value, now + 1)).slots[0]!.status, "complete");
-    assert.equal(reads, 2, "a short tail read is recognized but not cached");
+    assert.equal(opens, 2, "a short tail read is recognized but not cached");
+    assert.equal((await index.annotate(value, now + 2)).slots[0]!.status, "complete");
+    assert.equal(opens, 2, "the complete reread is cached");
   } finally {
     mockedOpen.mock.restore();
     syncBuiltinESMExports();
@@ -1234,4 +1251,236 @@ test("fork during a newly discovered rollout read inherits only committed owners
   assert.equal(rescanned.hostSessions?.find((item) => item.threadId === committed)?.workStartRevision, 0);
   assert.equal(rescanned.activeCatalog?.candidates[0]?.ownedByHost, false);
   assert.equal(committedReads, 1, "the fork reuses the fully committed successful tail after a real rescan");
+});
+
+test("high-count rollout reads bound peak concurrent open descriptors to the batch size", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-bounded-fd-"));
+  const now = Date.parse("2026-07-21T20:00:00.000Z");
+  const totalFiles = 160;
+  const ids = Array.from(
+    { length: totalFiles },
+    (_, index) => `40000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+  );
+  const originalOpen = fs.open;
+  let openNow = 0;
+  let peakOpen = 0;
+  let totalOpens = 0;
+  const mockedOpen = context.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+    const handle = await originalOpen(...args);
+    openNow += 1;
+    totalOpens += 1;
+    if (openNow > peakOpen) peakOpen = openNow;
+    const originalRead = handle.read.bind(handle);
+    context.mock.method(handle, "read", async (...values: Parameters<typeof handle.read>) => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return originalRead(...values);
+    });
+    const originalClose = handle.close.bind(handle);
+    let closed = false;
+    context.mock.method(handle, "close", async () => {
+      try {
+        return await originalClose();
+      } finally {
+        if (!closed) {
+          closed = true;
+          openNow -= 1;
+        }
+      }
+    });
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const [index, id] of ids.entries()) {
+      const path = join(root, `rollout-now-${id}.jsonl`);
+      await writeFile(
+        path,
+        `{"timestamp":"2026-07-21T20:00:00.000Z","type":"event_msg","payload":{"type":"${index % 2 ? "task_complete" : "task_started"}"}}\n`,
+      );
+      await utimes(path, now / 1000, (now - totalFiles + index) / 1000);
+    }
+    const value = snapshot();
+    value.activeCatalog = {
+      complete: true,
+      candidates: ids.map((id, catalogIndex) => ({
+        threadKey: `local:${id}`,
+        conversationId: id,
+        title: `Session ${catalogIndex}`,
+        status: "working",
+        selected: false,
+        catalogIndex,
+      })),
+    };
+    const annotated = await new CodexSessionOwnershipIndex([root], 0).annotate(value, now + 1);
+    assert.equal(totalOpens, totalFiles);
+    assert.equal(openNow, 0, "all opened descriptors must be closed");
+    assert.ok(peakOpen >= 2 && peakOpen <= 16, `expected peak concurrent FDs in [2, 16], observed ${peakOpen}`);
+    assert.equal(annotated.hostSessions?.length, 128);
+    assert.deepEqual(
+      annotated.activeCatalog?.candidates.map((candidate) => [candidate.ownedByHost, candidate.status]),
+      ids.map((_, index) => [true, index % 2 ? "complete" : "working"]),
+    );
+  } finally {
+    mockedOpen.mock.restore();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("annotate rejects symlinked rollouts and does not block on FIFOs, including TOCTOU swaps before open", {
+  skip: process.platform === "win32",
+  timeout: 5_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-special-files-"));
+  const sessionsDir = join(root, "sessions");
+  const secretTarget = join(root, "secret-target.jsonl");
+  const staticLinkId = "50000000-0000-4000-8000-000000000001";
+  const staticFifoId = "50000000-0000-4000-8000-000000000002";
+  const racedLinkId = "50000000-0000-4000-8000-000000000003";
+  const racedFifoId = "50000000-0000-4000-8000-000000000004";
+  const validId = "50000000-0000-4000-8000-000000000005";
+  const racedLinkPath = join(sessionsDir, `rollout-now-${racedLinkId}.jsonl`);
+  const racedFifoPath = join(sessionsDir, `rollout-now-${racedFifoId}.jsonl`);
+  const originalOpen = fs.open;
+  let swapLink = true;
+  let swapFifo = true;
+  let fifoReadCalls = 0;
+  const mockedOpen = context.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+    if (swapLink && String(args[0]) === racedLinkPath) {
+      swapLink = false;
+      await unlink(racedLinkPath);
+      await symlink(secretTarget, racedLinkPath);
+    }
+    if (swapFifo && String(args[0]) === racedFifoPath) {
+      swapFifo = false;
+      await unlink(racedFifoPath);
+      execFileSync("/usr/bin/mkfifo", [racedFifoPath]);
+    }
+    const handle = await originalOpen(...args);
+    if (String(args[0]) === racedFifoPath) {
+      const originalRead = handle.read.bind(handle);
+      context.mock.method(handle, "read", async (...values: Parameters<typeof handle.read>) => {
+        fifoReadCalls += 1;
+        return originalRead(...values);
+      });
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    await mkdir(sessionsDir, { recursive: true });
+    await writeFile(secretTarget, '{"type":"event_msg","payload":{"type":"task_started"}}\n');
+    await symlink(secretTarget, join(sessionsDir, `rollout-now-${staticLinkId}.jsonl`));
+    execFileSync("/usr/bin/mkfifo", [join(sessionsDir, `rollout-now-${staticFifoId}.jsonl`)]);
+    await writeFile(racedLinkPath, "{}\n");
+    await writeFile(racedFifoPath, "{}\n");
+    await writeFile(
+      join(sessionsDir, `rollout-now-${validId}.jsonl`),
+      '{"type":"event_msg","payload":{"type":"task_started"}}\n',
+    );
+    const value = snapshot();
+    value.slots[0] = { ...value.slots[0]!, threadKey: `local:${staticLinkId}`, selected: false };
+    value.slots[1] = { ...value.slots[1]!, threadKey: `local:${staticFifoId}`, selected: false };
+    value.slots[2] = { ...value.slots[2]!, threadKey: `local:${racedLinkId}`, selected: false };
+    value.slots[3] = { ...value.slots[3]!, threadKey: `local:${racedFifoId}`, selected: false };
+    value.slots[4] = { ...value.slots[4]!, threadKey: `local:${validId}`, selected: false };
+    const now = Date.now();
+    const index = new CodexSessionOwnershipIndex([sessionsDir], 0);
+    const annotated = await index.annotate(value, now);
+
+    assert.equal(annotated.slots[0]!.ownedByHost, false);
+    assert.equal(annotated.slots[0]!.status, "idle");
+    assert.equal(annotated.slots[1]!.ownedByHost, false);
+    assert.equal(annotated.slots[1]!.status, "idle");
+    assert.equal(annotated.slots[2]!.status, "idle", "TOCTOU symlink must not follow target");
+    assert.equal(annotated.slots[3]!.status, "idle", "TOCTOU FIFO must fail closed without blocking");
+    assert.equal(fifoReadCalls, 0, "non-regular descriptor must be rejected before read");
+    assert.equal(annotated.slots[4]!.ownedByHost, true);
+    assert.equal(annotated.slots[4]!.status, "working");
+
+    await unlink(racedLinkPath);
+    await unlink(racedFifoPath);
+    await writeFile(racedLinkPath, '{"type":"event_msg","payload":{"type":"task_complete"}}\n');
+    await writeFile(racedFifoPath, '{"type":"event_msg","payload":{"type":"task_complete"}}\n');
+    const recovered = await index.annotate(value, now + 1);
+    assert.equal(recovered.slots[2]!.status, "complete", "failed symlink read must not be cached");
+    assert.equal(recovered.slots[3]!.status, "complete", "failed FIFO read must not be cached");
+  } finally {
+    mockedOpen.mock.restore();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("multi-chunk short reads reassemble the bounded tail accurately and cache the valid signature", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-deck-multi-chunk-"));
+  const threadId = "60000000-0000-4000-8000-000000000001";
+  const path = join(root, `rollout-now-${threadId}.jsonl`);
+  const startedAt = Date.parse("2026-07-21T20:00:00.000Z");
+  const completedAt = Date.parse("2026-07-21T20:00:05.000Z");
+  const padding = `${"p".repeat(520 * 1024)}\n`;
+  const userLine = `${JSON.stringify({
+    timestamp: new Date(startedAt).toISOString(),
+    type: "event_msg",
+    payload: { type: "user_message" },
+  })}\n`;
+  const tokenLine = `${JSON.stringify({
+    type: "event_msg",
+    payload: {
+      type: "token_count",
+      info: {
+        last_token_usage: { total_tokens: 72_000 },
+        model_context_window: 100_000,
+      },
+    },
+  })}\n`;
+  const completeLine = `${JSON.stringify({
+    timestamp: new Date(completedAt).toISOString(),
+    type: "event_msg",
+    payload: { type: "task_complete" },
+  })}\n`;
+  const originalOpen = fs.open;
+  let opens = 0;
+  let readCalls = 0;
+  const mockedOpen = context.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+    opens += 1;
+    const handle = await originalOpen(...args);
+    const originalRead = handle.read.bind(handle);
+    context.mock.method(handle, "read", async (buffer: Buffer, offset: number, length: number, position: number) => {
+      readCalls += 1;
+      // 131_000 * 4 = 524_000, leaving 288 bytes in the final chunk across the tail JSON records.
+      return originalRead(buffer, offset, Math.min(length, 131_000), position);
+    });
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    await writeFile(path, padding + userLine + tokenLine + completeLine);
+    const index = new CodexSessionOwnershipIndex([root], 0);
+    const value = snapshotFor(threadId, false);
+    const first = await index.annotate(value, completedAt + 1_000);
+    const session = first.hostSessions?.find((candidate) => candidate.threadId === threadId);
+    assert.equal(opens, 1);
+    assert.equal(readCalls, 5, "tail read must loop across multiple short-read chunks");
+    assert.equal(session?.status, "complete");
+    assert.equal(session?.activityAt, completedAt);
+    assert.equal(session?.workStartedAt, startedAt);
+    assert.equal(session?.workStartRevision, Buffer.byteLength(padding));
+    assert.equal(session?.completionRevision, Buffer.byteLength(padding + userLine + tokenLine));
+    assert.equal(session?.contextUsedPercent, 72);
+    assert.equal(first.slots[0]!.status, "complete");
+    assert.equal(first.slots[0]!.workStartedAt, startedAt);
+    assert.equal(first.slots[0]!.contextUsedPercent, 72);
+
+    const second = await index.annotate(value, completedAt + 2_000);
+    assert.equal(opens, 1, "completed multi-chunk read must cache its valid signature");
+    assert.equal(readCalls, 5);
+    assert.equal(second.slots[0]!.status, "complete");
+    assert.equal(second.slots[0]!.workStartedAt, startedAt);
+    assert.equal(second.slots[0]!.contextUsedPercent, 72);
+  } finally {
+    mockedOpen.mock.restore();
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
 });

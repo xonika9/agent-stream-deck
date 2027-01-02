@@ -1,5 +1,5 @@
-import type { Stats } from "node:fs";
-import { open, readdir, stat } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isAttentionStatus, isCompletionStatus, type HostSessionPresence, type MicroSnapshot } from "#agents";
@@ -12,6 +12,7 @@ const SESSION_ACTIVITY_WINDOW_MS = 15 * 60_000;
 const WORK_START_RETENTION_MS = 24 * 60 * 60_000;
 const MAX_RETAINED_WORK_STARTS = 512;
 const MAX_CACHED_SESSION_STATUSES = 512;
+const MAX_CONCURRENT_ROLLOUT_READS = 16;
 
 type SessionStatus = Pick<
   HostSessionPresence,
@@ -183,7 +184,8 @@ export class CodexSessionOwnershipIndex {
       const resolved = await Promise.all(
         batch.map(async ({ threadId, path }) => {
           try {
-            const info = await stat(path);
+            const info = await lstat(path);
+            if (!info.isFile()) return null;
             return { threadId, path, activityAt: info.mtimeMs, signature: sessionFileSignature(info) };
           } catch {
             return null;
@@ -206,33 +208,38 @@ export class CodexSessionOwnershipIndex {
     const contextParsed = new Set<string>();
     const nextParsedStatuses = new Map<string, CachedSessionStatus>();
     const retainedWorkStarts = new Map(this.retainedWorkStarts);
-    const presence = await Promise.all(
-      filesToRead.map(async ({ threadId, path, activityAt: fileActivityAt, signature }) => {
-        const shouldRead = now - fileActivityAt <= SESSION_ACTIVITY_WINDOW_MS || trackedSessions.has(threadId);
-        let recentStatus: SessionStatus = { status: "idle" };
-        if (shouldRead) {
-          const cached = this.parsedSessionStatuses.get(path);
-          const parsed = cached?.signature === signature ? cached : await readRecentSessionStatus(path);
-          if (parsed) {
-            recentStatus = parsed.status;
-            if (parsed.signature === signature && nextParsedStatuses.size < MAX_CACHED_SESSION_STATUSES) {
-              nextParsedStatuses.set(path, parsed);
+    const presence: HostSessionPresence[] = [];
+    for (let index = 0; index < filesToRead.length; index += MAX_CONCURRENT_ROLLOUT_READS) {
+      const batch = filesToRead.slice(index, index + MAX_CONCURRENT_ROLLOUT_READS);
+      const batchPresence = await Promise.all(
+        batch.map(async ({ threadId, path, activityAt: fileActivityAt, signature }) => {
+          const shouldRead = now - fileActivityAt <= SESSION_ACTIVITY_WINDOW_MS || trackedSessions.has(threadId);
+          let recentStatus: SessionStatus = { status: "idle" };
+          if (shouldRead) {
+            const cached = this.parsedSessionStatuses.get(path);
+            const parsed = cached?.signature === signature ? cached : await readRecentSessionStatus(path);
+            if (parsed) {
+              recentStatus = parsed.status;
+              if (parsed.signature === signature && nextParsedStatuses.size < MAX_CACHED_SESSION_STATUSES) {
+                nextParsedStatuses.set(path, parsed);
+              }
             }
           }
-        }
-        if (shouldRead) contextParsed.add(threadId);
-        const { activityAt, ...status } = recentStatus;
-        const observedWorkStart = workStartFields(recentStatus);
-        const prior = retainedWorkStarts.get(threadId);
-        if (observedWorkStart && (prior == null || observedWorkStart.workStartRevision >= prior.workStartRevision)) {
-          retainedWorkStarts.set(threadId, { ...observedWorkStart, lastSeenAt: now });
-        }
-        const retained = retainedWorkStarts.get(threadId);
-        const workStart =
-          retained && now - retained.lastSeenAt <= WORK_START_RETENTION_MS ? workStartFields(retained) : null;
-        return { threadId, activityAt: activityAt ?? fileActivityAt, ...status, ...(workStart ?? {}) };
-      }),
-    );
+          if (shouldRead) contextParsed.add(threadId);
+          const { activityAt, ...status } = recentStatus;
+          const observedWorkStart = workStartFields(recentStatus);
+          const prior = retainedWorkStarts.get(threadId);
+          if (observedWorkStart && (prior == null || observedWorkStart.workStartRevision >= prior.workStartRevision)) {
+            retainedWorkStarts.set(threadId, { ...observedWorkStart, lastSeenAt: now });
+          }
+          const retained = retainedWorkStarts.get(threadId);
+          const workStart =
+            retained && now - retained.lastSeenAt <= WORK_START_RETENTION_MS ? workStartFields(retained) : null;
+          return { threadId, activityAt: activityAt ?? fileActivityAt, ...status, ...(workStart ?? {}) };
+        }),
+      );
+      presence.push(...batchPresence);
+    }
     this.sessionIds = next;
     this.retainedWorkStarts = retainedWorkStarts;
     this.trackedSessionPresence = new Map(presence.map((session) => [session.threadId, session]));
@@ -435,14 +442,22 @@ function readTailSessionState(buffer: Buffer, baseOffset: number, minimumStart: 
 
 async function readRecentSessionStatus(path: string): Promise<CachedSessionStatus | null> {
   try {
-    const handle = await open(path, "r");
+    const noFollow = "O_NOFOLLOW" in constants ? constants.O_NOFOLLOW : 0;
+    const nonBlocking = "O_NONBLOCK" in constants ? constants.O_NONBLOCK : 0;
+    const handle = await open(path, constants.O_RDONLY | noFollow | nonBlocking);
     try {
       const info = await handle.stat();
+      if (!info.isFile()) return null;
       const length = Math.min(info.size, 512 * 1024);
       const buffer = Buffer.alloc(length);
       const baseOffset = Math.max(0, info.size - length);
-      const { bytesRead } = await handle.read(buffer, 0, length, baseOffset);
-      const data = buffer.subarray(0, bytesRead);
+      let offset = 0;
+      while (offset < length) {
+        const { bytesRead } = await handle.read(buffer, offset, length - offset, baseOffset + offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      const data = buffer.subarray(0, offset);
       const minimumStart = firstCompleteRecordStart(data, baseOffset);
       const { lifecycle, completionRevision, activityAt, workStartedAt, workStartRevision } = readTailSessionState(
         data,
@@ -451,7 +466,7 @@ async function readRecentSessionStatus(path: string): Promise<CachedSessionStatu
       );
       const contextUsedPercent = readContextUsedPercent(data, minimumStart);
       const workStart = workStartedAt != null && workStartRevision != null ? { workStartedAt, workStartRevision } : {};
-      const signature = bytesRead === length ? sessionFileSignature(info) : "";
+      const signature = offset === length ? sessionFileSignature(info) : "";
       if (lifecycle === "working")
         return {
           signature,
@@ -478,7 +493,7 @@ async function readRecentSessionStatus(path: string): Promise<CachedSessionStatu
         status: { status: "idle", ...(contextUsedPercent != null ? { contextUsedPercent } : {}), ...workStart },
       };
     } finally {
-      await handle.close();
+      await handle.close().catch(() => undefined);
     }
   } catch {
     return null;
