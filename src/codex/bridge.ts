@@ -2,10 +2,9 @@ import { fetchDiscoveryJson, isDebugPort, validateDebuggerSocketUrl } from "./di
 import { buildModuleDiscoveryExpression } from "./module-discovery.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
 import { join, win32 } from "node:path";
 import WebSocket from "ws";
+import { readBoundedRegularFile } from "../runtime/file-read.js";
 import { agentDeckStateRoot } from "../runtime/paths.js";
 import { OFFICIAL_KEYCAP_IDS, type OfficialKeycapId } from "./keycaps.js";
 import {
@@ -738,33 +737,13 @@ async function scanWindowsDebugPort(
   throw new Error("Codex wurde nicht über den Micro-Aktivierungsstarter geöffnet.");
 }
 
-async function readBoundedStateFile(path: string, maxBytes = STATE_FILE_MAX_BYTES): Promise<string | undefined> {
-  const entry = await lstat(path);
-  if (entry.isSymbolicLink() || !entry.isFile() || entry.size > maxBytes) return undefined;
-  const noFollow = "O_NOFOLLOW" in constants ? constants.O_NOFOLLOW : 0;
-  const nonBlocking = "O_NONBLOCK" in constants ? constants.O_NONBLOCK : 0;
-  const handle = await open(path, constants.O_RDONLY | noFollow | nonBlocking);
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > maxBytes || stat.dev !== entry.dev || stat.ino !== entry.ino) return undefined;
-    const buffer = Buffer.alloc(maxBytes + 1);
-    let total = 0;
-    while (total < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-    }
-    if (total > maxBytes) return undefined;
-    return buffer.subarray(0, total).toString("utf8");
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-}
-
 async function readPortFile(): Promise<number | null> {
   try {
-    const content = await readBoundedStateFile(join(agentDeckStateRoot(), "codex-micro-bridge.json"));
-    if (content === undefined) return null;
+    const content = await readBoundedRegularFile(
+      join(agentDeckStateRoot(), "codex-micro-bridge.json"),
+      STATE_FILE_MAX_BYTES,
+    );
+    if (content === null) return null;
     const data = JSON.parse(content) as { port?: unknown };
     return validPort(Number(data.port));
   } catch {
@@ -774,8 +753,11 @@ async function readPortFile(): Promise<number | null> {
 
 async function readMacCodexExecutablePath(): Promise<string | null | undefined> {
   try {
-    const content = await readBoundedStateFile(join(agentDeckStateRoot(), "watcher-state.json"));
-    if (content === undefined) return undefined;
+    const content = await readBoundedRegularFile(
+      join(agentDeckStateRoot(), "watcher-state.json"),
+      STATE_FILE_MAX_BYTES,
+    );
+    if (content === null) return undefined;
     return macCodexExecutablePathFromWatcherState(content);
   } catch {
     return undefined;

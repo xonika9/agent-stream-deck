@@ -400,6 +400,7 @@
                       "@elgato/streamdeck/**",
                       "!../runtime/paths.js",
                       "!../runtime/host-identity.js",
+                      "!../runtime/file-read.js",
                       "*:*",
                       "*:*/**",
                       "!node:*",
@@ -625,7 +626,8 @@
                       "!#agents",
                       "!#stream-deck",
                       "!#usage",
-                      "!../runtime/paths.js"
+                      "!../runtime/paths.js",
+                      "!../runtime/file-read.js"
                     ],
                     "message": "Use the exact public #area entry; relative imports stay inside their owner."
                   }

@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { mkdir, open, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { CodexHost } from "#agents";
+import { readBoundedRegularFile } from "./file-read.js";
 import { agentDeckStateRoot } from "./paths.js";
 
 const MAX_HOST_FILE_BYTES = 64 * 1024;
@@ -48,7 +48,7 @@ export async function getOrCreateHostIdentity(path = hostFile()): Promise<CodexH
 
 export async function readHostIdentity(path = hostFile()): Promise<CodexHost | null> {
   try {
-    const raw = await readBoundedRegularFile(path);
+    const raw = await readBoundedRegularFile(path, MAX_HOST_FILE_BYTES);
     if (raw === null) return null;
     const value = JSON.parse(raw) as Partial<CodexHost>;
     if (!isUuid(value.hostId) || typeof value.hostName !== "string" || !value.hostName.trim()) return null;
@@ -67,39 +67,12 @@ export async function readHostIdentity(path = hostFile()): Promise<CodexHost | n
 
 async function readCodexVersion(path: string): Promise<string | undefined> {
   try {
-    const raw = await readBoundedRegularFile(path);
+    const raw = await readBoundedRegularFile(path, MAX_HOST_FILE_BYTES);
     if (raw === null) return undefined;
     const value = JSON.parse(raw) as { codexVersion?: unknown };
     return normalizeCodexVersion(value.codexVersion);
   } catch {
     return undefined;
-  }
-}
-
-async function readBoundedRegularFile(path: string): Promise<string | null> {
-  const noFollow = "O_NOFOLLOW" in constants ? constants.O_NOFOLLOW : 0;
-  const nonBlocking = "O_NONBLOCK" in constants ? constants.O_NONBLOCK : 0;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(path, constants.O_RDONLY | noFollow | nonBlocking);
-    const info = await handle.stat();
-    const expectedUid = process.platform === "win32" ? undefined : process.getuid?.();
-    if (!info.isFile() || info.size > MAX_HOST_FILE_BYTES || (expectedUid !== undefined && info.uid !== expectedUid)) {
-      return null;
-    }
-    const buffer = Buffer.alloc(MAX_HOST_FILE_BYTES + 1);
-    let length = 0;
-    while (length <= MAX_HOST_FILE_BYTES) {
-      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
-      if (bytesRead === 0) break;
-      length += bytesRead;
-    }
-    if (length > MAX_HOST_FILE_BYTES) return null;
-    return buffer.subarray(0, length).toString("utf8");
-  } catch {
-    return null;
-  } finally {
-    await handle?.close().catch(() => {});
   }
 }
 

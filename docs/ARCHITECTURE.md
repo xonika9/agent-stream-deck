@@ -8,8 +8,9 @@ public `#codex`, `#opencode`, `#t3code`, `#agents`, `#stream-deck`, and `#usage`
 `agents` owns pure task types, identity, selection, and queue rules; the task
 sources do not import each other. OpenCode separates protected discovery, SSH,
 authenticated requests, external session data, and process-local revision state.
-Only shared state paths, local host identity, and the shared bounded HTTP body
-reader (`src/runtime/http.ts`) remain under `src/runtime`.
+Only shared state paths, local host identity, the shared bounded regular-file
+reader (`src/runtime/file-read.ts`), and the shared bounded HTTP body reader
+(`src/runtime/http.ts`) remain under `src/runtime`.
 The launcher imports the SDK-free Codex entry. Its Windows runtime bundles
 internal code while retaining the explicitly allowlisted `ws` dependency.
 

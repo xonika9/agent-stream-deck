@@ -1,7 +1,7 @@
-import { constants, type Stats } from "node:fs";
-import { open } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { readBoundedRegularFile } from "../runtime/file-read.js";
 import { agentDeckStateRoot } from "../runtime/paths.js";
 
 export const TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]{1,8192}={0,2}$/u;
@@ -42,25 +42,20 @@ export async function validateLocalRuntime(config: RecordValue, runtimePath: str
 }
 
 export async function readPrivateConfig(path: string): Promise<RecordValue> {
-  const raw = await readBoundedRegularFile(
+  const raw = await readBoundedLocalFile(
     path,
     MAX_CONFIG_BYTES,
-    (stat) =>
-      stat.isFile() &&
-      stat.nlink === 1 &&
-      stat.size <= MAX_CONFIG_BYTES &&
-      stat.uid === process.getuid?.() &&
-      (stat.mode & 0o077) === 0,
+    (stat) => stat.nlink === 1 && (stat.mode & 0o077) === 0,
     "Unprotected configuration",
   );
   return asRecord(JSON.parse(raw));
 }
 
 export async function readLocalEnvironmentId(runtimePath: string): Promise<string | undefined> {
-  const value = await readBoundedRegularFile(
+  const value = await readBoundedLocalFile(
     join(dirname(runtimePath), "environment-id"),
     MAX_ENVIRONMENT_ID_BYTES,
-    (stat) => stat.isFile() && stat.size <= MAX_ENVIRONMENT_ID_BYTES && stat.uid === process.getuid?.(),
+    undefined,
     "Invalid environment id",
   ).catch(() => "");
   return ENVIRONMENT_ID_PATTERN.exec(value.trim())?.[0];
@@ -84,35 +79,17 @@ function loopbackOrigin(value: unknown): string {
 }
 
 async function readRuntimeFile(path: string): Promise<unknown> {
-  const raw = await readBoundedRegularFile(
-    path,
-    MAX_RUNTIME_BYTES,
-    (stat) => stat.isFile() && stat.size <= MAX_RUNTIME_BYTES && stat.uid === process.getuid?.(),
-    "Invalid runtime",
-  );
+  const raw = await readBoundedLocalFile(path, MAX_RUNTIME_BYTES, undefined, "Invalid runtime");
   return JSON.parse(raw);
 }
 
-async function readBoundedRegularFile(
+async function readBoundedLocalFile(
   path: string,
   limit: number,
-  accept: (stat: Stats) => boolean,
+  accept: ((stat: Stats) => boolean) | undefined,
   message: string,
 ): Promise<string> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await file.stat();
-    if (!accept(stat)) throw new Error(message);
-    const buffer = Buffer.alloc(limit + 1);
-    let length = 0;
-    while (length <= limit) {
-      const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
-      if (bytesRead === 0) break;
-      length += bytesRead;
-    }
-    if (length > limit) throw new Error(message);
-    return buffer.subarray(0, length).toString("utf8");
-  } finally {
-    await file.close();
-  }
+  const raw = await readBoundedRegularFile(path, limit, accept ? { accept } : undefined);
+  if (raw === null) throw new Error(message);
+  return raw;
 }

@@ -283,7 +283,20 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
   }
 
   function identities(context: TestContext, readHost: () => Promise<string>) {
+    const originalLstat = fsPromises.lstat;
     const originalOpen = fsPromises.open;
+    context.mock.method(fsPromises, "lstat", (async (path: unknown) => {
+      if (!String(path).endsWith("host.json")) {
+        throw Object.assign(new Error("isolated fixture file absent"), { code: "ENOENT" });
+      }
+      return {
+        isSymbolicLink: () => false,
+        isFile: () => true,
+        size: 64,
+        dev: 1,
+        ino: 1,
+      };
+    }) as unknown as typeof fsPromises.lstat);
     context.mock.method(fsPromises, "open", (async (path: unknown) => {
       if (!String(path).endsWith("host.json")) {
         throw Object.assign(new Error("isolated fixture file absent"), { code: "ENOENT" });
@@ -293,6 +306,8 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
         stat: async () => ({
           isFile: () => true,
           size: contents.byteLength,
+          dev: 1,
+          ino: 1,
           uid: process.getuid?.() ?? 0,
         }),
         read: async (buffer: Buffer, offset: number, length: number, position: number | null) => {
@@ -305,6 +320,7 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     }) as unknown as typeof fsPromises.open);
     syncBuiltinESMExports();
     context.after(() => {
+      fsPromises.lstat = originalLstat;
       fsPromises.open = originalOpen;
       syncBuiltinESMExports();
     });
