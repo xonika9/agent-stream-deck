@@ -2,6 +2,21 @@
 
 Versions through `0.7.0.2` below are the historical upstream releases by Dazer. Starting with `1.0.0`, releases belong to the xonika9 fork and use its own plugin identity. Releases after `2.2.2` use calendar versions `YY.M.D.N` (UTC date, daily release number).
 
+## 27.1.2.1 - 2027-01-02
+
+### Highlights
+
+- **Hardened SVG, SSH, and local state trust boundaries:** imported local SVG keycaps now strip SVG Tiny `<handler>` elements, `<!DOCTYPE>`/`<!ENTITY>` declarations (including internal subsets), and dangerous SMIL animations (`<set>`, `<animate*>`), restrict `href`/`xlink:href` on `<image>`, `<feImage>`, and `<use>` to local `#fragment` references and safe raster `data:image/*` URIs (preserving external `<a>` links), locate root and nested `<svg>` boundaries across comments/CDATA/processing instructions, align `<svg:style>` recoloring, and keep `<style>` boundary scanning linear-time (`O(N)`) on unclosed CSS comments/quotes and trailing backslashes. OpenCode SSH discovery anchors `OPENCODE_REGISTRATION_BEGIN`/`END` markers to exact whole lines, fails closed on malformed framing, and enforces the 64 KiB UTF-8 limit per block. Shared bounded regular-file reads (`src/runtime/file-read.ts`) unify `O_NOFOLLOW | O_NONBLOCK`, `lstat`/`dev`/`ino`, and non-Windows UID checks across host identity, Codex bridge state, and T3 Code local connection files.
+- **Improved Codex reliability and lighter macOS watcher I/O:** native Codex Agent presses are now recorded before HID dispatch so failed or timed-out dispatches still send matching releases, and `ensureThreadActivated` disconnects stalled CDP sockets on transport or timeout errors. `CodexSessionOwnershipIndex` batches rollout tail reads (`16` concurrent files max) to prevent `EMFILE` descriptor spikes under launchd limits, switches metadata probes to `lstat`, and hardens rollout reads with Windows-safe `O_NOFOLLOW | O_NONBLOCK`, regular-file checks, and short-read loops. The macOS watcher skips redundant atomic rewrites of `watcher-state.json` when the serialized policy state has not changed.
+- **Faster, more deterministic test suite and accurate T3 docs:** parallelized isolated scenarios in `macos-launcher`, `t3code-connect`, `plugin-icons`, and `dependency-runtime` tests (cutting full `npm test` wall-clock time roughly in half without weakening assertions), replaced a timing-racy `drain()` wait in `source-isolation` tests with bounded deterministic gates, added direct trust-boundary unit tests for OpenCode session parsing, T3 Code local connections, and the shared file reader, and reconciled `docs/T3CODE_COMPATIBILITY.md` with the server-side `omitIdleSubagents=1&omitOlderSettled=1` shell query parameters.
+
+### Compatibility
+
+- Reinstall the macOS launcher (`start-agent-deck.sh install` from the new macOS archive) to pick up the reduced `watcher-state.json` disk writes.
+- Local SVG keycap `<image>`, `<feImage>`, and `<use>` tags must now use local `#fragment` references or raster `data:image/*` URIs; external `http:`/`https:`/`file:` links on those graphics elements are stripped while `<a>` links remain unchanged.
+- Profiles, saved settings, existing Codex / OpenCode / T3 Code connections, and plugin/action UUIDs (including legacy `rate-limit-reset`) are unchanged.
+- Automated checks (clean `npm ci`, lint, boundaries, typecheck, version check, unit/integration suite with two Windows-only skips, plugin validation, packaging, ZIP integrity tests, `SHA256SUMS.txt` verification, and release audit) passed on macOS in an isolated copy. Live Stream Deck app, physical Stream Deck hardware, native Windows execution, and live remote SSH hosts were not tested for this release.
+
 ## 27.1.1.1 - 2027-01-01
 
 ### Highlights
