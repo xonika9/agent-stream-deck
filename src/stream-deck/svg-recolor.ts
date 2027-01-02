@@ -259,7 +259,7 @@ function decodeCssEscapes(text: string, inString: boolean): string {
   return result;
 }
 
-function scanCssString(css: string, start: number): number {
+function scanClosedCssString(css: string, start: number): { end: number; closed: boolean } {
   const quote = css[start]!;
   let index = start + 1;
   while (index < css.length) {
@@ -268,11 +268,15 @@ function scanCssString(css: string, start: number): number {
       index += css[index + 1] === "\r" && css[index + 2] === "\n" ? 3 : 2;
       continue;
     }
-    if (character === quote) return index + 1;
-    if (isCssNewline(character)) return index;
+    if (character === quote) return { end: index + 1, closed: true };
+    if (isCssNewline(character)) return { end: index, closed: false };
     index++;
   }
-  return css.length;
+  return { end: css.length, closed: false };
+}
+
+function scanCssString(css: string, start: number): number {
+  return scanClosedCssString(css, start).end;
 }
 
 function stripCssComments(css: string): string {
@@ -754,7 +758,7 @@ function isDangerousSmilTag(tag: string): boolean {
   return false;
 }
 
-function findStyleClose(
+function findStyleCloseXmlOnly(
   markup: string,
   start: number,
   name: string,
@@ -762,27 +766,61 @@ function findStyleClose(
   const closeTag = /<\s*\/\s*([A-Za-z][\w:.-]*)\s*>/y;
   let index = start;
   while (index < markup.length) {
+    const tagStart = markup.indexOf("<", index);
+    if (tagStart < 0) return undefined;
+    const raw = rawMarkupTerminator(markup, tagStart);
+    if (raw) {
+      const end = markup.indexOf(raw.terminator, tagStart + raw.openingLength);
+      if (end < 0) return undefined;
+      index = end + raw.terminator.length;
+      continue;
+    }
+    closeTag.lastIndex = tagStart;
+    const closeMatch = closeTag.exec(markup);
+    if (closeMatch && closeMatch[1]!.toLowerCase() === name) {
+      return { bodyEnd: tagStart, closeEnd: tagStart + closeMatch[0].length };
+    }
+    index = tagStart + 1;
+  }
+  return undefined;
+}
+
+function findStyleClose(
+  markup: string,
+  start: number,
+  name: string,
+): { bodyEnd: number; closeEnd: number } | undefined {
+  const closeTag = /<\s*\/\s*([A-Za-z][\w:.-]*)\s*>/y;
+  let index = start;
+  let noMoreCommentClose = false;
+  let unclosedDoubleQuoteUntil = 0;
+  let unclosedSingleQuoteUntil = 0;
+  while (index < markup.length) {
     const character = markup[index]!;
     if (character === "/" && markup[index + 1] === "*") {
-      const commentEnd = markup.indexOf("*/", index + 2);
-      if (commentEnd >= 0) {
-        index = commentEnd + 2;
-        continue;
+      if (!noMoreCommentClose) {
+        const commentEnd = markup.indexOf("*/", index + 2);
+        if (commentEnd >= 0) {
+          index = commentEnd + 2;
+          continue;
+        }
+        noMoreCommentClose = true;
       }
       index += 2;
       continue;
     }
     if (character === '"' || character === "'") {
-      const stringEnd = scanCssString(markup, index);
-      if (stringEnd > index + 1 && markup[stringEnd - 1] === character) {
-        index = stringEnd;
-        continue;
+      const unclosedUntil = character === '"' ? unclosedDoubleQuoteUntil : unclosedSingleQuoteUntil;
+      if (index >= unclosedUntil) {
+        const scanned = scanClosedCssString(markup, index);
+        if (scanned.closed) {
+          index = scanned.end;
+          continue;
+        }
+        if (character === '"') unclosedDoubleQuoteUntil = scanned.end;
+        else unclosedSingleQuoteUntil = scanned.end;
       }
       index++;
-      continue;
-    }
-    if (character === "\\") {
-      index += index + 1 < markup.length ? 2 : 1;
       continue;
     }
     if (character === "<") {
@@ -801,7 +839,7 @@ function findStyleClose(
     }
     index++;
   }
-  return undefined;
+  return findStyleCloseXmlOnly(markup, start, name);
 }
 
 function skipStrippedElement(markup: string, start: number, name: string): number | undefined {

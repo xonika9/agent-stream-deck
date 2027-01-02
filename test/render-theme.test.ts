@@ -741,4 +741,36 @@ test("imported SVGs recolor prefixed style elements and styles containing closin
   assert.doesNotMatch(stringOutput, /<script\b/i);
   assert.match(stringOutput, /\.a\{fill:#F2F2EE\}/);
   assert.equal(stringOutput.match(/<\/style>/gi)?.length, 1);
+
+  const trailingBackslash =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    "<style>.a{fill:#000}\\</style>" +
+    '<path class="a" d="M2 2h20v20H2z" fill="#000"/>' +
+    "</svg>";
+  const trailingBackslashOutput = decode(trailingBackslash, "dark");
+  assert.match(trailingBackslashOutput, /<style>\.a\{fill:#F2F2EE\}\\<\/style>/);
+  assert.match(trailingBackslashOutput, /<path class="a" d="M2 2h20v20H2z" fill="#F2F2EE"\/>/);
+
+  const unclosedComments =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    `<style>${"/*a".repeat(20_000)}</style>` +
+    '<path d="M2 2h20v20H2z" fill="#000"/>' +
+    "</svg>";
+  const start = performance.now();
+  const unclosedCommentsOutput = decode(unclosedComments, "dark");
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 1000, `expected linear-time style scan, took ${elapsedMs.toFixed(1)}ms`);
+  assert.match(unclosedCommentsOutput, /<style><\/style>/);
+  assert.match(unclosedCommentsOutput, /<path d="M2 2h20v20H2z" fill="#F2F2EE"\/>/);
+
+  const unclosedQuotes =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    `<style>.a{fill:#000} ${'"\\'.repeat(20_000)}</style>` +
+    '<path d="M2 2h20v20H2z" fill="#000"/>' +
+    "</svg>";
+  const quoteStart = performance.now();
+  const unclosedQuotesOutput = decode(unclosedQuotes, "dark");
+  const quoteElapsedMs = performance.now() - quoteStart;
+  assert.ok(quoteElapsedMs < 1000, `expected linear-time quote scan, took ${quoteElapsedMs.toFixed(1)}ms`);
+  assert.match(unclosedQuotesOutput, /<path d="M2 2h20v20H2z" fill="#F2F2EE"\/>/);
 });
