@@ -146,6 +146,7 @@ function findMarkupDeclarationEnd(markup: string, start: number): number {
 }
 
 const STRIPPED_ELEMENTS = new Set(["script", "foreignobject", "handler"]);
+const RESTRICTED_HREF_ELEMENTS = new Set(["image", "feimage", "use"]);
 const SMIL_ELEMENTS = new Set(["set", "animate", "animatecolor", "animatemotion", "animatetransform"]);
 const SMIL_VALUE_ATTRIBUTES = new Set(["from", "to", "by", "values"]);
 const NAMED_CHARACTER_REFERENCES: Record<string, string> = {
@@ -201,7 +202,7 @@ function stripControlAndWhitespace(value: string): string {
   return result;
 }
 
-function isDangerousHref(value: string): boolean {
+function isDangerousHref(value: string, restrictExternal = false): boolean {
   const normalized = stripControlAndWhitespace(decodeXmlCharacterReferences(value)).toLowerCase();
   if (
     normalized.startsWith("javascript:") ||
@@ -212,6 +213,9 @@ function isDangerousHref(value: string): boolean {
   }
   if (normalized.startsWith("data:")) {
     return !SAFE_DATA_IMAGE_HREF.test(normalized);
+  }
+  if (restrictExternal) {
+    return !normalized.startsWith("#");
   }
   return false;
 }
@@ -624,10 +628,10 @@ function markupTagIsSelfClosing(tag: string): boolean {
   return /\/\s*>$/.test(tag);
 }
 
-function dangerousAttribute(name: string, value: string): boolean {
+function dangerousAttribute(name: string, value: string, restrictExternalHref = false): boolean {
   const lower = name.toLowerCase();
   if (lower.startsWith("on")) return true;
-  if (lower === "href" || lower.endsWith(":href")) return isDangerousHref(value);
+  if (lower === "href" || lower.endsWith(":href")) return isDangerousHref(value, restrictExternalHref);
   if (CSS_URL_ATTRIBUTES.has(lower)) {
     return containsDangerousCssValue(stripCssComments(decodeXmlCharacterReferences(value)));
   }
@@ -635,6 +639,7 @@ function dangerousAttribute(name: string, value: string): boolean {
 }
 
 function sanitizeTagAttributes(tag: string): string {
+  const restrictExternalHref = RESTRICTED_HREF_ELEMENTS.has(markupLocalName(markupTagName(tag)));
   let index = 1;
   while (index < tag.length && !/[\s/>]/.test(tag[index]!)) index++;
   let output = tag.slice(0, index);
@@ -692,7 +697,7 @@ function sanitizeTagAttributes(tag: string): string {
       if (sanitizedStyle !== undefined) {
         output += `${pendingWhitespace}${name}${afterName}=${afterEquals}${sanitizedStyle}`;
       }
-    } else if (!dangerousAttribute(name, value)) {
+    } else if (!dangerousAttribute(name, value, restrictExternalHref)) {
       output += `${pendingWhitespace}${name}${afterName}=${afterEquals}${quotedValue}`;
     }
     pendingWhitespace = "";

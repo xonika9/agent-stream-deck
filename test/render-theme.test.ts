@@ -774,3 +774,28 @@ test("imported SVGs recolor prefixed style elements and styles containing closin
   assert.ok(quoteElapsedMs < 1000, `expected linear-time quote scan, took ${quoteElapsedMs.toFixed(1)}ms`);
   assert.match(unclosedQuotesOutput, /<path d="M2 2h20v20H2z" fill="#F2F2EE"\/>/);
 });
+
+test("imported SVG restricts external href on image, feImage, and use while preserving anchors and local refs", () => {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">' +
+    '<defs><path id="dot" d="M2 2h4v4H2z" fill="#000"/></defs>' +
+    '<image href="https://example.test/a.png" width="4" height="4"/>' +
+    '<image xlink:href="http://example.test/b.png" width="4" height="4"/>' +
+    '<feImage href="file:///etc/passwd"/>' +
+    '<use href="//evil.test/s.svg#dot"/>' +
+    '<use xlink:href="other.svg#dot"/>' +
+    '<use href="#dot"/>' +
+    '<image href="data:image/png;base64,iVBORw0KGgo=" width="4" height="4"/>' +
+    '<a xlink:href="https://example.test"><path d="M8 8h8v8H8z" fill="#000"/></a>' +
+    "</svg>";
+  const output = decodeURIComponent(
+    renderImportedKeycap(svg, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""),
+  );
+  assert.doesNotMatch(output, /example\.test\/[ab]\.png/i);
+  assert.doesNotMatch(output, /file:\/\/\/etc\/passwd/i);
+  assert.doesNotMatch(output, /evil\.test/i);
+  assert.doesNotMatch(output, /other\.svg#dot/i);
+  assert.match(output, /<use href="#dot"\/>/);
+  assert.match(output, /<image href="data:image\/png;base64,iVBORw0KGgo="/);
+  assert.match(output, /<a xlink:href="https:\/\/example\.test">/);
+});
