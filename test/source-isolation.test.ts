@@ -378,12 +378,24 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
     let firstWork: Promise<unknown> | undefined;
     context.after(async () => {
       old.resolve();
-      firstList.resolve();
-      secondList.resolve();
       await Promise.allSettled([firstWork, currentWork]);
       for (const socket of server.clients) socket.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
+    const waitForList = async (reached: Promise<void>, work: Promise<unknown>) => {
+      let guard: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          reached,
+          work,
+          new Promise<void>((resolve) => {
+            guard = setTimeout(resolve, 2_500);
+          }),
+        ]);
+      } finally {
+        clearTimeout(guard);
+      }
+    };
     await writeBridgeState(port);
     context.mock.method(globalThis, "fetch", async (input: unknown) => {
       if (String(input).endsWith("/json/list")) {
@@ -409,13 +421,13 @@ if (!process.env.DECK_SOURCE_TEST_HOME) {
       () => "retired",
     );
     firstWork = first;
-    await firstList.promise;
+    await waitForList(firstList.promise, first);
     assert.equal(lists, 1, "the first discovery is observably held");
     bridge.close();
     const current = bridge.refresh();
     currentWork = current;
     void current.catch(() => {});
-    await secondList.promise;
+    await waitForList(secondList.promise, current);
     assert.equal(lists, 2, "restart must not join the retired discovery");
     await current;
     old.resolve();
