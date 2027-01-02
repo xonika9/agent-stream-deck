@@ -1,5 +1,5 @@
 import type { Registration, SshServer } from "./contracts.js";
-import { MAX_SSH_SERVERS } from "./limits.js";
+import { MAX_SSH_SERVERS, REGISTRATION_LIMIT } from "./limits.js";
 import { isRecord, boundedString, positiveInteger } from "./validation.js";
 
 export function parseRegistration(bytes: Buffer, remote = false): Registration | null {
@@ -41,9 +41,11 @@ export function parseRemoteRegistration(output: string): Registration | null {
   if (statusLines.length !== 1) return null;
   const status = statusLines[0]?.slice("OPENCODE_SERVICE_STATUS=".length);
   if (!status || status === "stopped") return null;
-  const expression = /OPENCODE_REGISTRATION_BEGIN\r?\n([\s\S]*?)\r?\nOPENCODE_REGISTRATION_END/gu;
-  for (const match of output.matchAll(expression)) {
-    const parsed = parseRegistration(Buffer.from(match[1] ?? ""), true);
+  const registrationBlocks = remoteBlocks(output, "OPENCODE_REGISTRATION");
+  if (!registrationBlocks) return null;
+  for (const block of registrationBlocks) {
+    if (Buffer.byteLength(block, "utf8") > REGISTRATION_LIMIT) continue;
+    const parsed = parseRegistration(Buffer.from(block, "utf8"), true);
     if (parsed?.url === status) return parsed;
   }
   const pairOutput = remoteBlock(output, "OPENCODE_PAIR", 32 * 1024);
@@ -79,24 +81,30 @@ export function parseRemoteRegistration(output: string): Registration | null {
   );
 }
 
-export function remoteBlock(output: string, name: string, maximumBytes: number): string | null {
+function remoteBlocks(output: string, name: string): string[] | null {
   const lines = output.replace(/\r\n/gu, "\n").split("\n");
   const opening = `${name}_BEGIN`;
   const closing = `${name}_END`;
+  const blocks: string[] = [];
   let start = -1;
-  let end = -1;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     if (line === opening) {
       if (start >= 0) return null;
       start = index;
     } else if (line === closing) {
-      if (end >= 0) return null;
-      end = index;
+      if (start < 0 || index <= start + 1) return null;
+      blocks.push(lines.slice(start + 1, index).join("\n"));
+      start = -1;
     }
   }
-  if (start < 0 || end <= start + 1) return null;
-  const content = lines.slice(start + 1, end).join("\n");
+  return start < 0 ? blocks : null;
+}
+
+export function remoteBlock(output: string, name: string, maximumBytes: number): string | null {
+  const blocks = remoteBlocks(output, name);
+  if (blocks?.length !== 1) return null;
+  const content = blocks[0]!;
   return Buffer.byteLength(content, "utf8") <= maximumBytes ? content : null;
 }
 

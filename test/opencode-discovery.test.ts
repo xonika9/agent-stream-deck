@@ -430,6 +430,281 @@ test("parseRemoteRegistration matches status URLs and prefers registration block
   }
 });
 
+test("parseRemoteRegistration requires whole-line registration markers and ignores prefixed, suffixed, or padded lines", () => {
+  const real = validRegistration({ url: "http://127.0.0.1:4096", password: "real-password", pid: 77 });
+  const spoofed = validRegistration({ url: "http://127.0.0.1:4096", password: "spoofed-password", pid: 99 });
+  const realJson = JSON.stringify(real);
+  const spoofedJson = JSON.stringify(spoofed);
+  const validStatus = JSON.stringify({ version: "2.0.6", pid: 88 });
+
+  for (const [label, begin, end] of [
+    ["prefixed begin", "PREFIX_OPENCODE_REGISTRATION_BEGIN", "OPENCODE_REGISTRATION_END"],
+    ["suffixed begin", "OPENCODE_REGISTRATION_BEGIN_SUFFIX", "OPENCODE_REGISTRATION_END"],
+    ["prefixed end", "OPENCODE_REGISTRATION_BEGIN", "PREFIX_OPENCODE_REGISTRATION_END"],
+    ["suffixed end", "OPENCODE_REGISTRATION_BEGIN", "OPENCODE_REGISTRATION_END_SUFFIX"],
+    ["prefixed begin and suffixed end", "PREFIX_OPENCODE_REGISTRATION_BEGIN", "OPENCODE_REGISTRATION_END_SUFFIX"],
+    ["space-padded markers", " OPENCODE_REGISTRATION_BEGIN", "OPENCODE_REGISTRATION_END "],
+    ["tab-padded markers", "\tOPENCODE_REGISTRATION_BEGIN", "OPENCODE_REGISTRATION_END\t"],
+  ] as const) {
+    assert.equal(
+      parseRemoteRegistration(["OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096", begin, realJson, end].join("\n")),
+      null,
+      label,
+    );
+  }
+
+  assert.deepEqual(
+    parseRemoteRegistration(
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "PREFIX_OPENCODE_REGISTRATION_BEGIN",
+        spoofedJson,
+        "OPENCODE_REGISTRATION_END_SUFFIX",
+        " OPENCODE_REGISTRATION_BEGIN",
+        spoofedJson,
+        "OPENCODE_REGISTRATION_END ",
+        "OPENCODE_REGISTRATION_BEGIN",
+        realJson,
+        "OPENCODE_REGISTRATION_END",
+        "OPENCODE_REGISTRATION_BEGIN_SUFFIX",
+        "PREFIX_OPENCODE_REGISTRATION_END",
+      ].join("\n"),
+    ),
+    {
+      id: "managed",
+      url: "http://127.0.0.1:4096",
+      password: "real-password",
+      version: "2.0.5",
+      pid: 77,
+    },
+  );
+
+  assert.deepEqual(
+    parseRemoteRegistration(
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "PREFIX_OPENCODE_REGISTRATION_BEGIN",
+        spoofedJson,
+        "OPENCODE_REGISTRATION_END_SUFFIX",
+        "OPENCODE_PAIR_BEGIN",
+        "Password pair-password",
+        "OPENCODE_PAIR_END",
+        "OPENCODE_PAIR_STATUS_BEGIN",
+        validStatus,
+        "OPENCODE_PAIR_STATUS_END",
+      ].join("\n"),
+    ),
+    {
+      id: undefined,
+      url: "http://127.0.0.1:4096",
+      password: "pair-password",
+      version: "2.0.6",
+      pid: 88,
+    },
+  );
+});
+
+test("parseRemoteRegistration fails closed on nested, unclosed, stray, or adjacent registration markers", () => {
+  const realJson = JSON.stringify(
+    validRegistration({ url: "http://127.0.0.1:4096", password: "real-password", pid: 77 }),
+  );
+  const pairFallback = [
+    "OPENCODE_PAIR_BEGIN",
+    "Password fallback-password",
+    "OPENCODE_PAIR_END",
+    "OPENCODE_PAIR_STATUS_BEGIN",
+    JSON.stringify({ version: "2.0.6", pid: 88 }),
+    "OPENCODE_PAIR_STATUS_END",
+  ];
+
+  const cases: Array<[string, string[]]> = [
+    [
+      "nested begin swallowing genuine block",
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_BEGIN",
+        "motd banner",
+        "OPENCODE_REGISTRATION_BEGIN",
+        realJson,
+        "OPENCODE_REGISTRATION_END",
+      ],
+    ],
+    [
+      "nested begin with extra end",
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_BEGIN",
+        "OPENCODE_REGISTRATION_BEGIN",
+        realJson,
+        "OPENCODE_REGISTRATION_END",
+        "OPENCODE_REGISTRATION_END",
+      ],
+    ],
+    [
+      "unclosed begin alone",
+      ["OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096", "OPENCODE_REGISTRATION_BEGIN", realJson],
+    ],
+    [
+      "unclosed begin after valid block",
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_BEGIN",
+        realJson,
+        "OPENCODE_REGISTRATION_END",
+        "OPENCODE_REGISTRATION_BEGIN",
+        "trailing garbage",
+      ],
+    ],
+    ["stray end alone", ["OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096", realJson, "OPENCODE_REGISTRATION_END"]],
+    [
+      "stray end before valid block",
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_END",
+        "OPENCODE_REGISTRATION_BEGIN",
+        realJson,
+        "OPENCODE_REGISTRATION_END",
+      ],
+    ],
+    [
+      "stray end after valid block",
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_BEGIN",
+        realJson,
+        "OPENCODE_REGISTRATION_END",
+        "OPENCODE_REGISTRATION_END",
+      ],
+    ],
+    [
+      "adjacent begin and end without separator line",
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_BEGIN",
+        "OPENCODE_REGISTRATION_END",
+        "OPENCODE_REGISTRATION_BEGIN",
+        realJson,
+        "OPENCODE_REGISTRATION_END",
+      ],
+    ],
+  ];
+
+  for (const [label, lines] of cases) {
+    assert.equal(parseRemoteRegistration(lines.join("\n")), null, label);
+    assert.equal(parseRemoteRegistration([...lines, ...pairFallback].join("\n")), null, `${label} with pair fallback`);
+  }
+});
+
+test("parseRemoteRegistration enforces 65536-byte UTF-8 registration block cap and handles CRLF and EOF blocks", () => {
+  const base = JSON.stringify(validRegistration({ url: "http://127.0.0.1:4096", pad: "" }));
+  const remaining = 65_536 - Buffer.byteLength(base, "utf8");
+
+  const exactAscii = JSON.stringify(validRegistration({ url: "http://127.0.0.1:4096", pad: "x".repeat(remaining) }));
+  const oversizedAscii = JSON.stringify(
+    validRegistration({ url: "http://127.0.0.1:4096", pad: "x".repeat(remaining + 1) }),
+  );
+  assert.equal(Buffer.byteLength(exactAscii, "utf8"), 65_536);
+  assert.equal(Buffer.byteLength(oversizedAscii, "utf8"), 65_537);
+
+  assert.equal(
+    parseRemoteRegistration(
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_BEGIN",
+        exactAscii,
+        "OPENCODE_REGISTRATION_END",
+      ].join("\n"),
+    )?.pid,
+    42,
+  );
+  assert.equal(
+    parseRemoteRegistration(
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_BEGIN",
+        oversizedAscii,
+        "OPENCODE_REGISTRATION_END",
+      ].join("\n"),
+    ),
+    null,
+  );
+
+  // Multi-byte UTF-8 characters ("é" = 2 UTF-8 bytes, 1 UTF-16 code unit) verify byte-length enforcement.
+  const multiByteCount = Math.floor(remaining / 2);
+  const remainder = remaining % 2;
+  const exactUtf8 = JSON.stringify(
+    validRegistration({
+      url: "http://127.0.0.1:4096",
+      pad: `${"é".repeat(multiByteCount)}${"a".repeat(remainder)}`,
+    }),
+  );
+  const oversizedUtf8 = JSON.stringify(
+    validRegistration({
+      url: "http://127.0.0.1:4096",
+      pad: `${"é".repeat(multiByteCount)}${"a".repeat(remainder + 1)}`,
+    }),
+  );
+  assert.equal(Buffer.byteLength(exactUtf8, "utf8"), 65_536);
+  assert.equal(Buffer.byteLength(oversizedUtf8, "utf8"), 65_537);
+  assert.ok(oversizedUtf8.length < 65_536);
+
+  assert.equal(
+    parseRemoteRegistration(
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_BEGIN",
+        exactUtf8,
+        "OPENCODE_REGISTRATION_END",
+      ].join("\n"),
+    )?.pid,
+    42,
+  );
+  assert.equal(
+    parseRemoteRegistration(
+      [
+        "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+        "OPENCODE_REGISTRATION_BEGIN",
+        oversizedUtf8,
+        "OPENCODE_REGISTRATION_END",
+      ].join("\n"),
+    ),
+    null,
+  );
+
+  // Oversized block is skipped without blocking a subsequent valid registration block;
+  // multiple valid blocks work with CRLF and EOF without trailing newline.
+  const fallbackValid = validRegistration({ url: "http://127.0.0.1:4096", password: "later-valid", pid: 91 });
+  const other = validRegistration({ url: "http://127.0.0.1:4097", password: "other-password", pid: 55 });
+  for (const eol of ["\n", "\r\n"] as const) {
+    const transcript = [
+      "OPENCODE_SERVICE_STATUS=http://127.0.0.1:4096",
+      "OPENCODE_REGISTRATION_BEGIN",
+      "",
+      "OPENCODE_REGISTRATION_END",
+      "OPENCODE_REGISTRATION_BEGIN",
+      oversizedUtf8,
+      "OPENCODE_REGISTRATION_END",
+      "OPENCODE_REGISTRATION_BEGIN",
+      JSON.stringify(other),
+      "OPENCODE_REGISTRATION_END",
+      "OPENCODE_REGISTRATION_BEGIN",
+      JSON.stringify(fallbackValid),
+      "OPENCODE_REGISTRATION_END",
+    ].join(eol);
+    assert.deepEqual(
+      parseRemoteRegistration(transcript),
+      {
+        id: "managed",
+        url: "http://127.0.0.1:4096",
+        password: "later-valid",
+        version: "2.0.5",
+        pid: 91,
+      },
+      JSON.stringify(eol),
+    );
+  }
+});
+
 test("parseRemoteRegistration validates pair fallback ANSI stripping, password tokens, status JSON, and block limits", () => {
   const validStatus = JSON.stringify({ version: "2.0.6", pid: 88 });
   for (const url of [
