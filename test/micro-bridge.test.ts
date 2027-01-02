@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { WebSocketServer } from "ws";
+import { type WebSocket, WebSocketServer } from "ws";
 // @ts-expect-error Build options are shared with plain ESM release scripts.
 import { buildOptions } from "../scripts/build-options.mjs";
 import test from "node:test";
@@ -1983,9 +1983,11 @@ test("direct off-six and pinned dispatch send exact thread keys and release rema
     dispatch: (type: string, payload: object, handler: string) => Promise<void>;
     ensureThreadActivated: () => Promise<void>;
   };
+  let failDispatch = false;
   internal.refresh = async () => base;
   internal.dispatch = async (_type, payload) => {
     events.push(payload);
+    if (failDispatch) throw new Error("fixture direct dispatch failed");
   };
   internal.ensureThreadActivated = async () => {
     throw new Error("DOM fallback must not run");
@@ -1994,15 +1996,167 @@ test("direct off-six and pinned dispatch send exact thread keys and release rema
 
   await bridge.sendAgent(5, 1, exact);
   await bridge.sendAgent(5, 0, exact);
+  const exactSignal = new AbortController().signal;
+  await bridge.sendAgent(5, 1, exact, exactSignal);
+  await bridge.sendAgent(5, 0, exact, exactSignal);
 
   base.agentSource = "pinned";
   const pinned = base.slots[2]!.threadKey!;
   await bridge.sendAgent(2, 1, pinned);
   await bridge.sendAgent(2, 0, pinned);
+  const pinnedSignal = new AbortController().signal;
+  await bridge.sendAgent(2, 1, pinned, pinnedSignal);
+  await bridge.sendAgent(2, 0, pinned, pinnedSignal);
+
+  failDispatch = true;
+  const failedPinnedSignal = new AbortController().signal;
+  await assert.rejects(bridge.sendAgent(2, 1, pinned, failedPinnedSignal), /fixture direct dispatch failed/);
+  await bridge.sendAgent(2, 0, pinned, failedPinnedSignal);
+
   assert.deepEqual(events, [
     { event: { key: "AG05", act: 1, slot: 5, threadKey: exact } },
+    { event: { key: "AG05", act: 1, slot: 5, threadKey: exact } },
+    { event: { key: "AG02", act: 1, slot: 2, threadKey: pinned } },
+    { event: { key: "AG02", act: 1, slot: 2, threadKey: pinned } },
     { event: { key: "AG02", act: 1, slot: 2, threadKey: pinned } },
   ]);
+});
+
+test("ensureThreadActivated disconnects on evaluate timeout or transport error and preserves the socket on missing or failed results", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-activation-disconnect-"));
+  const originalHome = process.env.HOME;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  const threadKey = "local:10000000-0000-4000-8000-000000000201";
+  const nativeSnapshot: MicroSnapshot = {
+    slots: [
+      { id: 0, threadKey, title: "Task 0", status: "idle", selected: false },
+      { id: 1, threadKey: null, title: null, status: "off", selected: false },
+      { id: 2, threadKey: null, title: null, status: "off", selected: false },
+      { id: 3, threadKey: null, title: null, status: "off", selected: false },
+      { id: 4, threadKey: null, title: null, status: "off", selected: false },
+      { id: 5, threadKey: null, title: null, status: "off", selected: false },
+    ],
+    layout: {
+      version: 1,
+      slots: {
+        ACT06: { keycapId: "FAST" },
+        ACT07: { keycapId: "APPR" },
+        ACT08: { keycapId: "REJ" },
+        ACT09: { keycapId: "SPLIT" },
+        ACT10_ACT11: { keycapId: "CODEX" },
+        ACT12: { keycapId: "CODEX" },
+      },
+      analogStick: { up: {}, right: {}, down: {}, left: {} },
+    },
+    agentSource: "recent",
+    lightingAutoOff: "3-minutes",
+    theme: "dark",
+  };
+
+  let port = 0;
+  let connections = 0;
+  let activationMode: "missing" | "failed" | "cdp-error" | "timeout" = "missing";
+  let onActivationRequest: (() => void) | undefined;
+  let currentSocket: WebSocket | undefined;
+  const server = createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      request.url === "/json/list"
+        ? JSON.stringify([
+            { type: "page", url: "app://-/index.html", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/main` },
+          ])
+        : "{}",
+    );
+  });
+  const sockets = new WebSocketServer({ server });
+  sockets.on("connection", (socket) => {
+    connections++;
+    currentSocket = socket;
+    socket.on("message", (raw) => {
+      const request = JSON.parse(String(raw)) as { id: number; params?: { expression?: string } };
+      const expression = request.params?.expression ?? "";
+      if (expression.includes("codex-micro-slot-signals-")) {
+        socket.send(JSON.stringify({ id: request.id, result: { result: { value: nativeSnapshot } } }));
+        return;
+      }
+      if (expression.includes("codex-micro-hid-event")) {
+        socket.send(JSON.stringify({ id: request.id, result: { result: { value: true } } }));
+        return;
+      }
+      onActivationRequest?.();
+      if (activationMode === "timeout") return;
+      if (activationMode === "cdp-error") {
+        socket.send(JSON.stringify({ id: request.id, error: { message: "fixture activation transport error" } }));
+        return;
+      }
+      socket.send(JSON.stringify({ id: request.id, result: { result: { value: activationMode } } }));
+    });
+  });
+
+  process.env.HOME = directory;
+  process.env.LOCALAPPDATA = join(directory, "localappdata");
+  const bridge = new CodexMicroRendererBridge(() => {});
+  context.after(async () => {
+    bridge.close();
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+    server.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  port = (server.address() as AddressInfo).port;
+  const stateRoot = agentDeckStateRoot();
+  await mkdir(stateRoot, { recursive: true });
+  await writeFile(join(stateRoot, "codex-micro-bridge.json"), JSON.stringify({ port }));
+
+  activationMode = "missing";
+  const missingSignal = new AbortController().signal;
+  await assert.rejects(bridge.sendAgent(0, 1, threadKey, missingSignal), /not present in this host's loaded sidebar/);
+  await bridge.sendAgent(0, 0, threadKey, missingSignal);
+  assert.equal(connections, 1, "a missing activation result preserves the open socket");
+
+  activationMode = "failed";
+  const failedSignal = new AbortController().signal;
+  await assert.rejects(bridge.sendAgent(0, 1, threadKey, failedSignal), /did not activate the requested thread/);
+  await bridge.sendAgent(0, 0, threadKey, failedSignal);
+  assert.equal(connections, 1, "a failed activation result preserves the open socket");
+
+  activationMode = "cdp-error";
+  const cdpErrorClosed = once(currentSocket!, "close");
+  const cdpErrorSignal = new AbortController().signal;
+  await assert.rejects(bridge.sendAgent(0, 1, threadKey, cdpErrorSignal), /fixture activation transport error/);
+  await cdpErrorClosed;
+  await bridge.sendAgent(0, 0, threadKey, cdpErrorSignal);
+  assert.equal(connections, 2, "a transport error during activation disconnects and forces a fresh socket");
+
+  activationMode = "timeout";
+  const timeoutClosed = once(currentSocket!, "close");
+  const timeoutSignal = new AbortController().signal;
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let activationStarted!: () => void;
+    const activationSeen = new Promise<void>((resolve) => {
+      activationStarted = resolve;
+    });
+    onActivationRequest = activationStarted;
+    const timedOutPress = bridge.sendAgent(0, 1, threadKey, timeoutSignal);
+    await activationSeen;
+    onActivationRequest = undefined;
+    context.mock.timers.tick(5_000);
+    await assert.rejects(timedOutPress, /Codex-Runtime-Antwort hat zu lange gedauert\./);
+  } finally {
+    onActivationRequest = undefined;
+    context.mock.timers.reset();
+  }
+  await timeoutClosed;
+  await bridge.sendAgent(0, 0, threadKey, timeoutSignal);
+  assert.equal(connections, 3, "an evaluation timeout during activation disconnects and forces a fresh socket");
 });
 
 async function dispatchedMessages(

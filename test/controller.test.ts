@@ -2176,7 +2176,7 @@ type BridgeInternals = {
   ensureThreadActivated: () => Promise<void>;
 };
 
-for (const outcome of ["release", "disappear", "error", "activation-error"] as const) {
+for (const outcome of ["release", "disappear", "error", "dispatch-error", "activation-error"] as const) {
   test(`delayed native Agent refresh preserves captured phases on ${outcome}`, async (context) => {
     const deck = createDeck();
     // The real bridge owns the refresh/dispatch phases under test; its renderer transport has no public seam.
@@ -2199,6 +2199,7 @@ for (const outcome of ["release", "disappear", "error", "activation-error"] as c
     const phases: number[] = [];
     internals.dispatch = async (_type, payload) => {
       phases.push(payload.event.act);
+      if (outcome === "dispatch-error" && payload.event.act === 1) throw new Error("fixture dispatch failed");
     };
     internals.ensureThreadActivated = async () => {
       if (outcome === "activation-error") throw new Error("fixture activation failed");
@@ -2209,13 +2210,21 @@ for (const outcome of ["release", "disappear", "error", "activation-error"] as c
     assert.deepEqual(phases, []);
     if (outcome === "disappear") deck.controller.unregisterAgent({ id: "slow" });
     finish();
-    if (outcome === "error" || outcome === "activation-error") {
-      await assert.rejects(down, /fixture (refresh|activation) failed/);
+    if (outcome === "error" || outcome === "dispatch-error" || outcome === "activation-error") {
+      const expectedError =
+        outcome === "error"
+          ? /fixture refresh failed/
+          : outcome === "dispatch-error"
+            ? /fixture dispatch failed/
+            : /fixture activation failed/;
+      await assert.rejects(down, expectedError);
       await up;
     } else await Promise.all([down, up]);
     assert.deepEqual(
       phases,
-      outcome === "release" || outcome === "disappear" || outcome === "activation-error" ? [1, 0] : [],
+      outcome === "release" || outcome === "disappear" || outcome === "dispatch-error" || outcome === "activation-error"
+        ? [1, 0]
+        : [],
     );
   });
 }

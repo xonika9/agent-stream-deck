@@ -145,12 +145,12 @@ export class CodexMicroRendererBridge {
       if (plan.slot !== slot) {
         this.log(`Agent slot ${slot + 1} changed before dispatch; using current native slot ${plan.slot + 1}.`);
       }
+      if (act === 1 && signal) this.agentPresses.set(signal, plan);
       await this.dispatch("codex-micro-hid-event", {
         event: { key: `AG0${plan.slot}`, act, slot: plan.slot, threadKey: plan.threadKey },
       });
       this.checkGeneration(generation);
       if (act === 0) return;
-      if (signal) this.agentPresses.set(signal, plan);
     } else {
       if (act === 0) return;
       this.log(`Selecting Codex task for Micro slot ${plan.slot + 1} by its exact native thread identity.`);
@@ -167,9 +167,17 @@ export class CodexMicroRendererBridge {
   }
 
   private async ensureThreadActivated(threadKey: string): Promise<void> {
-    const result = await this.evaluate<"active" | "opened" | "missing" | "failed">(
-      buildEnsureThreadActivatedExpression(threadKey),
-    );
+    const generation = this.generation;
+    let result: "active" | "opened" | "missing" | "failed";
+    try {
+      result = await this.evaluate<"active" | "opened" | "missing" | "failed">(
+        buildEnsureThreadActivatedExpression(threadKey),
+      );
+      this.checkGeneration(generation);
+    } catch (error) {
+      if (generation === this.generation) this.disconnect();
+      throw error;
+    }
     if (result === "active" || result === "opened") return;
     if (result === "missing") {
       throw new Error(
