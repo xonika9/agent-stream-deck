@@ -627,3 +627,118 @@ test("imported SVGs neutralize CDATA closing-tag breakout inside style elements"
   assert.doesNotMatch(output, /<script\b/i);
   assert.match(output, /\.a\{fill:#F2F2EE\}/);
 });
+
+test("imported SVGs strip dangerous SMIL animations while preserving benign animations", () => {
+  const decode = (icon: string) =>
+    decodeURIComponent(renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const icon =
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:svg="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    '<defs><linearGradient id="grad"><stop stop-color="#000"/></linearGradient></defs>' +
+    '<a><set attributeName="href" to="javascript:alert(1)"/><rect width="2" height="2"/></a>' +
+    '<use href="#grad"><animate attributeName="xlink:href" values="#grad; javascript:alert(2)" dur="1s"/></use>' +
+    '<svg:set attributeName="&#104;ref" to="data:text/html,&lt;script&gt;alert(3)&lt;/script&gt;"/>' +
+    '<set attributeName="onclick" to="alert(4)"/>' +
+    '<animate attributeName="&#111;nload" to="alert(5)"><desc>hidden-smil</desc></animate>' +
+    '<set attributeName="style" to="fill: url(https://evil.test/style.svg)"/>' +
+    '<animate attributeName="fill" values="#000; url(https://evil.test/fill.svg)" dur="1s"/>' +
+    '<animate attributeName="fill" values="/*; url(https://evil.test/comment-split.svg); */" dur="1s"/>' +
+    '<animateColor attributeName="stroke" from="url(#grad)" to="url(javascript:alert(6))" dur="1s"/>' +
+    '<set attributeName="filter" to="url(&#104;ttps://evil.test/filter.svg)"/>' +
+    '<set attributeName="behavior" to="url(xss.htc)"/>' +
+    '<circle cx="12" cy="12" r="5" fill="#000">' +
+    '<animate attributeName="opacity" from="0.2" to="1" dur="1.5s" repeatCount="indefinite" onbegin="alert(7)"/>' +
+    '<animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="2s" repeatCount="indefinite"/>' +
+    '<animate attributeName="fill" values="url(#grad); #1683FF" dur="2s"/>' +
+    "</circle>" +
+    "</svg>";
+  const output = decode(icon);
+  assert.doesNotMatch(
+    output,
+    /javascript:|evil\.test|alert\(|hidden-smil|xss\.htc|data:text\/html|onbegin|onclick|onload|attributeName="href"|attributeName="xlink:href"|attributeName="style"|attributeName="behavior"|attributeName="filter"/i,
+  );
+  assert.match(output, /<animate attributeName="opacity" from="0\.2" to="1" dur="1\.5s" repeatCount="indefinite"\/>/);
+  assert.match(
+    output,
+    /<animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="2s" repeatCount="indefinite"\/>/,
+  );
+  assert.match(output, /<animate attributeName="fill" values="url\(#grad\); #1683FF" dur="2s"\/>/);
+  assert.match(output, /<circle cx="12" cy="12" r="5" fill="#F2F2EE">/);
+});
+
+test("imported SVGs strip SVG Tiny handler elements and DTD declarations", () => {
+  const decode = (icon: string) =>
+    decodeURIComponent(renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const icon =
+    '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">' +
+    '<!DOCTYPE svg [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> <!ENTITY tricky "]"> <!-- ] --> ]>' +
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    '<!ENTITY inline "bad">' +
+    '<handler type="application/ecmascript" ev:event="load">alert(1)</handler>' +
+    "<HANDLER>alert(2)</HANDLER>" +
+    '<svg:handler ev:event="click"><![CDATA[</svg:handler>alert(3)]]></svg:handler>' +
+    '<handler ev:event="load"/>' +
+    '<path d="M2 2h20v20H2z" fill="#000"/>' +
+    "</svg>";
+  const output = decode(icon);
+  assert.doesNotMatch(output, /<!DOCTYPE|<!ENTITY|xxe|tricky|handler|alert\(/i);
+  assert.doesNotMatch(output, /\]>/);
+  assert.match(output, /<path d="M2 2h20v20H2z" fill="#F2F2EE"\/>/);
+});
+
+test("imported SVGs skip comments, CDATA, and processing instructions when locating SVG boundaries", () => {
+  const decode = (icon: string) =>
+    decodeURIComponent(renderImportedKeycap(icon, "dark").replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const icon =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    "<?xml-stylesheet title=\"<svg viewBox='0 0 1 1'>\"?>" +
+    '<!-- exported from <svg viewBox="0 0 1 1"> editor -->' +
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    "<!-- </svg> <svg> -->" +
+    "<![CDATA[</svg><svg>]]>" +
+    "<?note </svg> <svg> ?>" +
+    '<path d="M2 2h20v20H2z" fill="#000"/>' +
+    "</svg>";
+  const output = decode(icon);
+  assert.match(output, /<!-- <\/svg> <svg> -->/);
+  assert.match(output, /<!\[CDATA\[<\/svg><svg>\]\]>/);
+  assert.match(output, /<\?note <\/svg> <svg> \?>/);
+  assert.match(output, /<path d="M2 2h20v20H2z" fill="#F2F2EE"\/>/);
+
+  const nestedPrefixed =
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    '<g><svg:svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg:svg></g>' +
+    "</svg>";
+  assert.throws(() => renderImportedKeycap(nestedPrefixed, "dark"), /nested SVG/i);
+});
+
+test("imported SVGs recolor prefixed style elements and styles containing closing-tag text in comments or strings", () => {
+  const decode = (icon: string, theme: "light" | "dark" = "dark") =>
+    decodeURIComponent(renderImportedKeycap(icon, theme).replace(/^data:image\/svg\+xml;charset=utf8,/, ""));
+  const prefixed =
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    '<svg:style>.a{fill:#000;stroke:white;background:url("https://evil.test/x.png")}</svg:style>' +
+    '<path class="a" d="M2 2h20v20H2z"/>' +
+    "</svg>";
+  const prefixedOutput = decode(prefixed, "dark");
+  assert.doesNotMatch(prefixedOutput, /evil\.test/i);
+  assert.match(prefixedOutput, /<svg:style>\.a\{fill:#F2F2EE;stroke:#F2F2EE;\}<\/svg:style>/);
+
+  const commentClose =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    "<style>/* </style> */ .a{fill:#000}</style>" +
+    '<path class="a" d="M2 2h20v20H2z"/>' +
+    "</svg>";
+  const commentOutput = decode(commentClose, "dark");
+  assert.match(commentOutput, /<style>\s*\.a\{fill:#F2F2EE\}<\/style>/);
+  assert.equal(commentOutput.match(/<\/style>/gi)?.length, 1);
+
+  const stringClose =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' +
+    '<style>.note{content:"</style><script>alert(1)</script>"} .a{fill:#000}</style>' +
+    '<path class="a" d="M2 2h20v20H2z"/>' +
+    "</svg>";
+  const stringOutput = decode(stringClose, "dark");
+  assert.doesNotMatch(stringOutput, /<script\b/i);
+  assert.match(stringOutput, /\.a\{fill:#F2F2EE\}/);
+  assert.equal(stringOutput.match(/<\/style>/gi)?.length, 1);
+});

@@ -3,7 +3,7 @@ import { clampPercent, usageLabel } from "#usage";
 import type { UsageOverviewLayout } from "#usage";
 import { providerMarkForSource, renderProviderMark } from "./provider-marks.js";
 import {
-  findMarkupTagEnd,
+  extractRootSvg,
   MONOCHROME_PAINT,
   readRootPresentation,
   recolorPaintMarkup,
@@ -248,16 +248,12 @@ function keycapSheen(surface: SurfacePalette, theme: ThemeMode): string {
 
 export function renderImportedKeycap(svg: string, theme: ThemeMode = "light"): string {
   const sanitized = sanitizeSvgMarkup(svg);
-  const rootOpen = /<svg\b/i.exec(sanitized);
-  const rootTagEnd = rootOpen ? findMarkupTagEnd(sanitized, rootOpen.index + rootOpen[0].length) : -1;
-  if (!rootOpen || rootTagEnd < 0) throw new Error("The imported SVG has no usable viewBox.");
-  const rootAttributes = sanitized.slice(rootOpen.index + rootOpen[0].length, rootTagEnd);
+  const root = extractRootSvg(sanitized);
+  if (!root) throw new Error("The imported SVG has no usable viewBox.");
+  const { rootAttributes, body, hasNestedSvg } = root;
   const viewBox = rootAttributes.match(/\bviewBox\s*=\s*["']([^"']+)["']/i)?.[1];
-  const bodyStart = rootTagEnd + 1;
-  const closeMatch = /<\/svg\s*>/i.exec(sanitized.slice(bodyStart));
-  const body = closeMatch ? sanitized.slice(bodyStart, bodyStart + closeMatch.index) : "";
   if (!viewBox || !body || !/^[\d.\s-]+$/.test(viewBox)) throw new Error("The imported SVG has no usable viewBox.");
-  if (/<svg\b/i.test(body)) throw new Error("The imported SVG contains nested SVG content.");
+  if (hasNestedSvg) throw new Error("The imported SVG contains nested SVG content.");
   const values = viewBox.trim().split(/\s+/).map(Number);
   if (values.length !== 4) throw new Error("The imported SVG viewBox is invalid.");
   const [minX = 0, minY = 0, width = 0, height = 0] = values;

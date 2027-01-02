@@ -99,7 +99,55 @@ function rawMarkupTerminator(markup: string, start: number): { terminator: strin
   return undefined;
 }
 
-const STRIPPED_ELEMENTS = new Set(["script", "foreignobject"]);
+function findMarkupDeclarationEnd(markup: string, start: number): number {
+  let quote = "";
+  let bracketDepth = 0;
+  let index = start + 2;
+  while (index < markup.length) {
+    const character = markup[index]!;
+    if (quote) {
+      if (character === quote) quote = "";
+      index++;
+      continue;
+    }
+    if (markup.startsWith("<!--", index)) {
+      const end = markup.indexOf("-->", index + 4);
+      if (end < 0) return -1;
+      index = end + 3;
+      continue;
+    }
+    if (markup.startsWith("<?", index)) {
+      const end = markup.indexOf("?>", index + 2);
+      if (end < 0) return -1;
+      index = end + 2;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      index++;
+      continue;
+    }
+    if (character === "[") {
+      bracketDepth++;
+      index++;
+      continue;
+    }
+    if (character === "]") {
+      if (bracketDepth > 0) bracketDepth--;
+      index++;
+      continue;
+    }
+    if (character === ">" && bracketDepth === 0) {
+      return index;
+    }
+    index++;
+  }
+  return -1;
+}
+
+const STRIPPED_ELEMENTS = new Set(["script", "foreignobject", "handler"]);
+const SMIL_ELEMENTS = new Set(["set", "animate", "animatecolor", "animatemotion", "animatetransform"]);
+const SMIL_VALUE_ATTRIBUTES = new Set(["from", "to", "by", "values"]);
 const NAMED_CHARACTER_REFERENCES: Record<string, string> = {
   amp: "&",
   lt: "<",
@@ -648,6 +696,64 @@ function sanitizeTagAttributes(tag: string): string {
   return output;
 }
 
+function isDangerousSmilTarget(rawTarget: string): boolean {
+  const decoded = decodeXmlCharacterReferences(rawTarget);
+  const normalized = stripControlAndWhitespace(decoded).toLowerCase();
+  const local = markupLocalName(normalized);
+  if (normalized.startsWith("on") || local.startsWith("on")) return true;
+  if (normalized === "href" || local === "href") return true;
+  if (normalized === "style" || local === "style") return true;
+  const cssNormalized = stripControlAndWhitespace(decodeCssEscapes(stripCssComments(decoded), false)).toLowerCase();
+  return DANGEROUS_CSS_PROPERTIES.has(normalized) || DANGEROUS_CSS_PROPERTIES.has(cssNormalized);
+}
+
+function isDangerousSmilValue(rawValue: string, splitList: boolean): boolean {
+  const decoded = decodeXmlCharacterReferences(rawValue);
+  const candidates = splitList ? [decoded, ...decoded.split(";")] : [decoded];
+  for (const candidate of candidates) {
+    if (isDangerousHref(candidate)) return true;
+    if (containsDangerousCssValue(stripCssComments(candidate))) return true;
+  }
+  return false;
+}
+
+function isDangerousSmilTag(tag: string): boolean {
+  let index = 1;
+  while (index < tag.length && /\s/.test(tag[index]!)) index++;
+  while (index < tag.length && !/[\s/>]/.test(tag[index]!)) index++;
+  while (index < tag.length) {
+    const character = tag[index]!;
+    if (character === ">" || character === "/") return false;
+    if (/\s/.test(character)) {
+      index++;
+      continue;
+    }
+    const nameStart = index;
+    while (index < tag.length && !/[\s=/>]/.test(tag[index]!)) index++;
+    const lowerName = tag.slice(nameStart, index).toLowerCase();
+    while (index < tag.length && /\s/.test(tag[index]!)) index++;
+    if (tag[index] !== "=") continue;
+    index++;
+    while (index < tag.length && /\s/.test(tag[index]!)) index++;
+    let value = "";
+    const quote = tag[index];
+    if (quote === '"' || quote === "'") {
+      index++;
+      const valueStart = index;
+      while (index < tag.length && tag[index] !== quote) index++;
+      value = tag.slice(valueStart, index);
+      if (tag[index] === quote) index++;
+    } else {
+      const valueStart = index;
+      while (index < tag.length && !/[\s/>]/.test(tag[index]!)) index++;
+      value = tag.slice(valueStart, index);
+    }
+    if (lowerName === "attributename" && isDangerousSmilTarget(value)) return true;
+    if (SMIL_VALUE_ATTRIBUTES.has(lowerName) && isDangerousSmilValue(value, lowerName === "values")) return true;
+  }
+  return false;
+}
+
 function findStyleClose(
   markup: string,
   start: number,
@@ -656,21 +762,44 @@ function findStyleClose(
   const closeTag = /<\s*\/\s*([A-Za-z][\w:.-]*)\s*>/y;
   let index = start;
   while (index < markup.length) {
-    const tagStart = markup.indexOf("<", index);
-    if (tagStart < 0) return undefined;
-    const raw = rawMarkupTerminator(markup, tagStart);
-    if (raw) {
-      const end = markup.indexOf(raw.terminator, tagStart + raw.openingLength);
-      if (end < 0) return undefined;
-      index = end + raw.terminator.length;
+    const character = markup[index]!;
+    if (character === "/" && markup[index + 1] === "*") {
+      const commentEnd = markup.indexOf("*/", index + 2);
+      if (commentEnd >= 0) {
+        index = commentEnd + 2;
+        continue;
+      }
+      index += 2;
       continue;
     }
-    closeTag.lastIndex = tagStart;
-    const closeMatch = closeTag.exec(markup);
-    if (closeMatch && closeMatch[1]!.toLowerCase() === name) {
-      return { bodyEnd: tagStart, closeEnd: tagStart + closeMatch[0].length };
+    if (character === '"' || character === "'") {
+      const stringEnd = scanCssString(markup, index);
+      if (stringEnd > index + 1 && markup[stringEnd - 1] === character) {
+        index = stringEnd;
+        continue;
+      }
+      index++;
+      continue;
     }
-    index = tagStart + 1;
+    if (character === "\\") {
+      index += index + 1 < markup.length ? 2 : 1;
+      continue;
+    }
+    if (character === "<") {
+      const raw = rawMarkupTerminator(markup, index);
+      if (raw) {
+        const end = markup.indexOf(raw.terminator, index + raw.openingLength);
+        if (end < 0) return undefined;
+        index = end + raw.terminator.length;
+        continue;
+      }
+      closeTag.lastIndex = index;
+      const closeMatch = closeTag.exec(markup);
+      if (closeMatch && closeMatch[1]!.toLowerCase() === name) {
+        return { bodyEnd: index, closeEnd: index + closeMatch[0].length };
+      }
+    }
+    index++;
   }
   return undefined;
 }
@@ -719,12 +848,21 @@ export function sanitizeSvgMarkup(markup: string): string {
       index = end + raw.terminator.length;
       continue;
     }
+    if (markup.startsWith("<!", tagStart)) {
+      const declEnd = findMarkupDeclarationEnd(markup, tagStart);
+      if (declEnd < 0) return output;
+      index = declEnd + 1;
+      continue;
+    }
     const tagEnd = findMarkupTagEnd(markup, tagStart + 1);
     if (tagEnd < 0) return output + markup.slice(tagStart);
     const tag = markup.slice(tagStart, tagEnd + 1);
     const name = markupTagName(tag);
     const localName = markupLocalName(name);
-    if (STRIPPED_ELEMENTS.has(localName)) {
+    const stripElement =
+      STRIPPED_ELEMENTS.has(localName) ||
+      (SMIL_ELEMENTS.has(localName) && !markupTagIsClosing(tag) && isDangerousSmilTag(tag));
+    if (stripElement) {
       index = tagEnd + 1;
       if (!markupTagIsClosing(tag) && !markupTagIsSelfClosing(tag)) {
         const end = skipStrippedElement(markup, index, name);
@@ -733,7 +871,7 @@ export function sanitizeSvgMarkup(markup: string): string {
       }
       continue;
     }
-    const opening = tag.startsWith("<!") ? tag : sanitizeTagAttributes(tag);
+    const opening = sanitizeTagAttributes(tag);
     index = tagEnd + 1;
     if (localName === "style" && !markupTagIsClosing(tag) && !markupTagIsSelfClosing(tag)) {
       const close = findStyleClose(markup, index, name);
@@ -751,6 +889,94 @@ export function sanitizeSvgMarkup(markup: string): string {
     output += opening;
   }
   return output;
+}
+
+export interface ExtractedRootSvg {
+  rootAttributes: string;
+  body: string;
+  hasNestedSvg: boolean;
+}
+
+export function extractRootSvg(markup: string): ExtractedRootSvg | undefined {
+  let index = 0;
+  let rootName = "";
+  let rootAttributes = "";
+  let bodyStart = -1;
+  while (index < markup.length) {
+    const tagStart = markup.indexOf("<", index);
+    if (tagStart < 0) return undefined;
+    const raw = rawMarkupTerminator(markup, tagStart);
+    if (raw) {
+      const end = markup.indexOf(raw.terminator, tagStart + raw.openingLength);
+      if (end < 0) return undefined;
+      index = end + raw.terminator.length;
+      continue;
+    }
+    if (markup.startsWith("<!", tagStart)) {
+      const declEnd = findMarkupDeclarationEnd(markup, tagStart);
+      if (declEnd < 0) return undefined;
+      index = declEnd + 1;
+      continue;
+    }
+    const tagEnd = findMarkupTagEnd(markup, tagStart + 1);
+    if (tagEnd < 0) return undefined;
+    const tag = markup.slice(tagStart, tagEnd + 1);
+    const name = markupTagName(tag);
+    if (markupLocalName(name) === "svg" && !markupTagIsClosing(tag)) {
+      if (markupTagIsSelfClosing(tag)) return undefined;
+      const openNameMatch = /^<\s*[A-Za-z][\w:.-]*/.exec(tag);
+      rootName = name;
+      rootAttributes = openNameMatch ? tag.slice(openNameMatch[0].length, -1) : "";
+      bodyStart = tagEnd + 1;
+      index = bodyStart;
+      break;
+    }
+    index = tagEnd + 1;
+  }
+  if (bodyStart < 0) return undefined;
+
+  let depth = 1;
+  let hasNestedSvg = false;
+  while (index < markup.length) {
+    const tagStart = markup.indexOf("<", index);
+    if (tagStart < 0) return undefined;
+    const raw = rawMarkupTerminator(markup, tagStart);
+    if (raw) {
+      const end = markup.indexOf(raw.terminator, tagStart + raw.openingLength);
+      if (end < 0) return undefined;
+      index = end + raw.terminator.length;
+      continue;
+    }
+    if (markup.startsWith("<!", tagStart)) {
+      const declEnd = findMarkupDeclarationEnd(markup, tagStart);
+      if (declEnd < 0) return undefined;
+      index = declEnd + 1;
+      continue;
+    }
+    const tagEnd = findMarkupTagEnd(markup, tagStart + 1);
+    if (tagEnd < 0) return undefined;
+    const tag = markup.slice(tagStart, tagEnd + 1);
+    const name = markupTagName(tag);
+    if (markupLocalName(name) === "svg") {
+      if (markupTagIsClosing(tag)) {
+        if (name === rootName || depth > 1) {
+          depth--;
+          if (depth === 0) {
+            return {
+              rootAttributes,
+              body: markup.slice(bodyStart, tagStart),
+              hasNestedSvg,
+            };
+          }
+        }
+      } else {
+        hasNestedSvg = true;
+        if (!markupTagIsSelfClosing(tag)) depth++;
+      }
+    }
+    index = tagEnd + 1;
+  }
+  return undefined;
 }
 
 function recolorStyleBlock(css: string, glyphColor: string): string {
@@ -863,14 +1089,16 @@ export function recolorPaintMarkup(markup: string, glyphColor: string): string {
     const tagEnd = findMarkupTagEnd(markup, tagStart + 1);
     if (tagEnd < 0) return output + markup.slice(tagStart);
     const tag = markup.slice(tagStart, tagEnd + 1);
+    const name = markupTagName(tag);
+    const localName = markupLocalName(name);
     output += tag.startsWith("<!") ? tag : recolorTagAttributes(tag, glyphColor);
     index = tagEnd + 1;
-    if (/^<style(?:\s|>)/i.test(tag) && !/\/>\s*$/.test(tag)) {
-      const closeMatch = /<\/style\s*>/i.exec(markup.slice(index));
-      if (!closeMatch) return output + recolorStyleBlock(markup.slice(index), glyphColor);
-      output += recolorStyleBlock(markup.slice(index, index + closeMatch.index), glyphColor);
-      output += closeMatch[0];
-      index += closeMatch.index + closeMatch[0].length;
+    if (localName === "style" && !markupTagIsClosing(tag) && !markupTagIsSelfClosing(tag)) {
+      const close = findStyleClose(markup, index, name);
+      if (!close) return output + recolorStyleBlock(markup.slice(index), glyphColor);
+      output += recolorStyleBlock(markup.slice(index, close.bodyEnd), glyphColor);
+      output += markup.slice(close.bodyEnd, close.closeEnd);
+      index = close.closeEnd;
     }
   }
   return output;
